@@ -12,7 +12,6 @@ import {
 
 export interface PersonaAgentOption {
   agentId: string;
-  voiceAgentId?: string;
   name: string;
   avatarUrl?: string;
 }

@@ -4,7 +4,6 @@ import * as React from "react";
 import {
   ArrowUpIcon,
   SquareIcon,
-  PhoneXIcon,
   PaperclipIcon,
   XIcon,
   UploadSimpleIcon,
@@ -21,73 +20,12 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-// Same "start voice mode" glyph NotebookChat.js's ComposerForm uses (a
-// waveform, not a generic microphone) — inlined to match it exactly rather
-// than substituting a similar-but-different icon from phosphor's set.
-// VoiceTab's "Start voice call" button renders this; the composer itself no
-// longer shows a voice-mode toggle (nothing in the Playground wires it, so
-// it was a dead button), so VoiceModeIcon lives here only as a shared glyph.
-function VoiceModeIcon(props: React.SVGProps<SVGSVGElement>) {
-  return (
-    <svg
-      width="16"
-      height="16"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={2}
-      strokeLinecap="round"
-      {...props}
-    >
-      <path d="M2 10v3" />
-      <path d="M6 6v11" />
-      <path d="M10 3v18" />
-      <path d="M14 8v8" />
-      <path d="M18 5v14" />
-      <path d="M22 10v3" />
-    </svg>
-  );
-}
-
-/**
- * Auto-resizing composer. The trailing action row is ALWAYS present, so the
- * composer keeps one steady height whether it is idle, streaming text, or
- * mid-voice-call — dropping the row when a surface has no voice button used
- * to shrink the idle composer into a short stub, so it is never conditionally
- * unmounted. Which action the row shows is computed by the caller:
- *
- *   streaming   → stop generating
- *   voice live  → stop the call, or send the typed text into the call
- *   default     → send message (dimmed until there is text to send)
- *
- * The idle send slot doubles as the voice-mode toggle when `onStartVoice` is
- * passed: with no text typed there is nothing to send, so that same slot
- * shows the waveform glyph instead of a permanently-dimmed arrow — one
- * control, not a separate always-on button bolted above the composer.
- *
-
- * The empty-state send is dimmed with `pointer-events-none` + reduced opacity
- * rather than a native `disabled` attribute — InputGroup greys out its WHOLE
- * contents via `has-disabled` when any child is disabled, which would wash
- * out the text field too.
- *
- * Deliberately no custom rounding/background overrides here — `InputGroup`/
- * `InputGroupButton` already carry this app's actual look (sharp
- * `rounded-none` everywhere, `Button`'s own variant colors), stacking a
- * borrowed rounded-pill/rounded-full treatment on top of them is exactly
- * what looked inconsistent and over-padded before.
- */
 function ChatComposer({
   value,
   onChange,
   onSend,
   onStop,
-  onStartVoice,
-  onStopVoice,
-  onSendToVoice,
-  onSendImageToVoice,
   isStreaming = false,
-  isVoiceActive = false,
   disabled = false,
   placeholder,
   attachments,
@@ -100,14 +38,7 @@ function ChatComposer({
   onChange: (value: string) => void;
   onSend: () => void;
   onStop?: () => void;
-  /** Shown in the send slot instead of a dimmed arrow whenever the field is empty and idle. */
-  onStartVoice?: () => void;
-  onStopVoice?: () => void;
-  onSendToVoice?: (text: string) => void;
-  /** During a live call, picked/pasted/dropped images go straight into the call (no upload step). */
-  onSendImageToVoice?: (file: File) => void;
   isStreaming?: boolean;
-  isVoiceActive?: boolean;
   disabled?: boolean;
   placeholder?: string;
   attachments?: PersonaAttachment[];
@@ -126,22 +57,13 @@ function ChatComposer({
     (trimmed || hasReadyAttachments) && !isUploadingAttachments && !isStreaming;
 
   const submit = () => {
-    if (!canSend) return;
-    if (isVoiceActive) {
-      if (trimmed) onSendToVoice?.(trimmed);
-    } else if (!isStreaming) {
-      onSend();
-    }
+    if (!canSend || isStreaming) return;
+    onSend();
   };
 
-  const voiceImages = isVoiceActive && !!onSendImageToVoice;
   const addImages = (files: File[]) => {
     if (files.length === 0) return;
-    if (voiceImages) {
-      files.forEach((file) => onSendImageToVoice?.(file));
-    } else if (!isVoiceActive) {
-      onAddAttachments?.(files);
-    }
+    onAddAttachments?.(files);
   };
 
   const handlePaste = (e: React.ClipboardEvent) => {
@@ -224,7 +146,7 @@ function ChatComposer({
       )}
 
       <InputGroup>
-        {!isVoiceActive && attachments && attachments.length > 0 && (
+        {attachments && attachments.length > 0 && (
           <InputGroupAddon align="block-start" className="flex-wrap gap-2 pb-2 pt-1">
             {attachments.map((att) => (
               <div
@@ -293,7 +215,7 @@ function ChatComposer({
               submit();
             }
           }}
-          placeholder={placeholder ?? (isVoiceActive ? "Type to voice…" : "Ask anything…")}
+          placeholder={placeholder ?? "Ask anything…"}
           rows={1}
           disabled={disabled}
           className="max-h-40"
@@ -301,22 +223,16 @@ function ChatComposer({
 
         <InputGroupAddon align="block-end" className="justify-between">
           <div className="flex items-center gap-1.5">
-            {(!isVoiceActive || voiceImages) && (
-              <InputGroupButton
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                aria-label={voiceImages ? "Show an image in the call" : "Attach images"}
-                title={voiceImages ? "Show an image in the call" : undefined}
-                disabled={
-                  disabled ||
-                  (!voiceImages && (isStreaming || (attachments?.length ?? 0) >= 4))
-                }
-                onClick={() => fileInputRef.current?.click()}
-              >
-                <PaperclipIcon className="size-4" />
-              </InputGroupButton>
-            )}
+            <InputGroupButton
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label="Attach images"
+              disabled={disabled || isStreaming || (attachments?.length ?? 0) >= 4}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <PaperclipIcon className="size-4" />
+            </InputGroupButton>
             {attachmentError && (
               <span className="text-[11px] text-destructive truncate max-w-[200px]" title={attachmentError}>
                 {attachmentError}
@@ -334,33 +250,6 @@ function ChatComposer({
                 onClick={onStop}
               >
                 <SquareIcon weight="fill" />
-              </InputGroupButton>
-            ) : isVoiceActive ? (
-              <div className="flex items-center gap-1.5">
-                {trimmed ? (
-                  <InputGroupButton type="submit" variant="default" size="icon-sm" aria-label="Send to voice">
-                    <ArrowUpIcon />
-                  </InputGroupButton>
-                ) : null}
-                <InputGroupButton
-                  type="button"
-                  variant="destructive"
-                  size="icon-sm"
-                  aria-label="Stop voice"
-                  onClick={onStopVoice}
-                >
-                  <PhoneXIcon />
-                </InputGroupButton>
-              </div>
-            ) : !trimmed && !hasReadyAttachments && onStartVoice ? (
-              <InputGroupButton
-                type="button"
-                variant="outline"
-                size="icon-sm"
-                aria-label="Start voice call"
-                onClick={onStartVoice}
-              >
-                <VoiceModeIcon className="size-4" />
               </InputGroupButton>
             ) : (
               <InputGroupButton
@@ -382,4 +271,4 @@ function ChatComposer({
   );
 }
 
-export { ChatComposer, VoiceModeIcon };
+export { ChatComposer };

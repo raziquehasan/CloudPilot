@@ -39,7 +39,6 @@ import { TodoChecklist } from "./todo-checklist";
 import { SubagentSheet } from "./subagent-sheet";
 import { MemoryWorkspaceDialog } from "./memory-workspace-dialog";
 import { SandboxTerminalDialog } from "./sandbox-terminal-dialog";
-import { VoiceIndicator } from "./voice-indicator";
 import { AgentPicker, type PersonaAgentOption } from "./agent-picker";
 import { flattenSubagentActivity } from "./message-grouping";
 import {
@@ -47,7 +46,6 @@ import {
   type PersonaMessage,
   type PersonaStreamingEvent,
   type PersonaTodo,
-  PersonaVoiceTranscriptLine,
 } from "@personaai/react";
 import {
   usePersonaChatWidget,
@@ -79,53 +77,6 @@ function NewChatIcon(props: React.SVGProps<SVGSVGElement>) {
   );
 }
 
-
-/**
- * Images the user shared during the live call (useVoice().sendImage), newest
- * last — sending ones dimmed with a spinner, refused ones marked with the
- * server's reason on hover.
- */
-function VoiceImagesStrip({ transcript }: { transcript: PersonaVoiceTranscriptLine[] }) {
-  const images = transcript.flatMap((line) => line.attachments ?? []).slice(-6);
-  if (!images.length) return null;
-
-  return (
-    <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
-      {images.map((image) => (
-        <div
-          key={image.id}
-          title={image.error?.message ?? image.name ?? "Shared image"}
-          className={cn(
-            "relative size-14 shrink-0 overflow-hidden rounded-md border bg-muted shadow-xs",
-            image.status === "rejected" ? "border-destructive" : "border-border"
-          )}
-        >
-          {image.previewUrl && (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src={image.previewUrl}
-              alt={image.name ?? "Shared image"}
-              className={cn(
-                "size-full object-cover",
-                image.status === "sending" && "opacity-50"
-              )}
-            />
-          )}
-          {image.status === "sending" && (
-            <div className="absolute inset-0 flex items-center justify-center">
-              <Spinner className="size-4 text-primary" />
-            </div>
-          )}
-          {image.status === "rejected" && (
-            <div className="absolute inset-0 flex items-center justify-center bg-destructive/80 px-0.5 text-center text-[9px] font-semibold leading-tight text-destructive-foreground">
-              Not sent
-            </div>
-          )}
-        </div>
-      ))}
-    </div>
-  );
-}
 
 export interface PersonaChatViewClassNames {
   root?: string;
@@ -190,8 +141,6 @@ export interface PersonaChatViewProps extends UsePersonaChatWidgetOptions {
   threadListFooter?: React.ReactNode;
   /** @default true */
   showComposer?: boolean;
-  /** Renders a "start voice call" button + the live voice-state orb. @default true */
-  showVoice?: boolean;
   /** Renders a "Files" button that opens the active Agent's memory + workspace files (read/write/delete). @default true */
   showFiles?: boolean;
   /** Renders a "Terminal" button — only shown when the active Agent has `sandboxEnabled: true` — replaying its live `execute` tool calls. @default true */
@@ -238,10 +187,7 @@ export interface PersonaChatViewProps extends UsePersonaChatWidgetOptions {
  */
 export function PersonaChatView({
   agentId,
-  voiceAgentId,
   chatAgentVersion,
-  voiceAgentVersion,
-  voiceEnvironment,
   threadId,
   onThreadChange,
   agents,
@@ -261,10 +207,8 @@ export function PersonaChatView({
   onThreadListCollapsedChange,
   threadListFooter,
   showComposer = true,
-  showVoice = true,
   showFiles = true,
   showTerminal = true,
-  showConnections = true,
   headerActions,
   theme,
   classNames = {},
@@ -280,11 +224,6 @@ export function PersonaChatView({
   // whatever re-renders the prop came from.
   const [selectedAgentId, setSelectedAgentId] = React.useState(agentId);
   const canShowAgentPicker = !!agents && agents.length > 1;
-
-  const currentAgentOption = React.useMemo(() => {
-    return agents?.find((a) => a.agentId === selectedAgentId);
-  }, [agents, selectedAgentId]);
-  const activeVoiceAgentId = currentAgentOption?.voiceAgentId || voiceAgentId;
 
   const {
     activeThreadId,
@@ -310,19 +249,13 @@ export function PersonaChatView({
     presentedFile,
     dismissPresentedFile,
     sandboxCommands,
-    voice,
-    isVoiceActive,
     attachments,
   } = usePersonaChatWidget({
     agentId: selectedAgentId,
-    voiceAgentId: activeVoiceAgentId,
     chatAgentVersion,
-    voiceAgentVersion,
-    voiceEnvironment,
     threadId,
     onThreadChange,
     onEvent,
-    enableVoice: showVoice,
   });
 
   // Opening a thread started with another Agent (deep link, sidebar, browser
@@ -856,26 +789,12 @@ export function PersonaChatView({
               classNames.composer
             )}
           >
-            {/* Only occupies space while a call is actually live — the idle
-                "start voice" control lives inside the composer's own send
-                slot below, not as a separate row. */}
-            {showVoice && isVoiceActive && (
-              <div className="mb-2 flex flex-col items-center justify-center">
-                <VoiceIndicator state={voice.state} size={200} />
-                <VoiceImagesStrip transcript={voice.transcript} />
-              </div>
-            )}
             <ChatComposer
               value={input}
               onChange={setInput}
               onSend={() => void handleSend()}
               onStop={stop}
-              onStartVoice={showVoice ? () => void voice.start() : undefined}
-              onStopVoice={voice.stop}
-              onSendToVoice={voice.sendText}
-              onSendImageToVoice={(file) => void voice.sendImage(file)}
               isStreaming={isStreaming}
-              isVoiceActive={isVoiceActive}
               placeholder={placeholder}
               attachments={attachments.attachments}
               onAddAttachments={attachments.add}
