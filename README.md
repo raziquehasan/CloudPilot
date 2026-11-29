@@ -399,7 +399,7 @@ Repository: <https://github.com/raziquehasan/CloudPilot>
 
 **Raiyan Hasan**
 
-- Built the **AI Chatbot Assistant** (bottom-right floating FAB, dockable right-side sidebar, and `/dashboard/ai-assistant` view) powered by **Persona AI** (<https://persona.hasanraiyan.me>).
+- Built the **AI Chatbot Assistant** (bottom-right floating FAB and dockable right-side sidebar) powered by **Persona AI** (<https://persona.hasanraiyan.me>).
 
 ## License
 
