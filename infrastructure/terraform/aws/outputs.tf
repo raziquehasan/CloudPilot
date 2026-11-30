@@ -17,3 +17,13 @@ output "ssh_username" {
   description = "Default SSH username for the Canonical Ubuntu AMI."
   value       = "ubuntu"
 }
+
+output "aws_inventory_role_arn" {
+  description = "Read-only EC2 inventory role ARN, or null when disabled."
+  value       = one(aws_iam_role.inventory[*].arn)
+}
+
+output "aws_inventory_instance_profile_name" {
+  description = "Read-only inventory instance profile name, or null when disabled."
+  value       = one(aws_iam_instance_profile.inventory[*].name)
+}

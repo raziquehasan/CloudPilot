@@ -53,9 +53,11 @@ resource "aws_instance" "host" {
   associate_public_ip_address = true
   monitoring                  = false
   source_dest_check           = true
+  iam_instance_profile        = one(aws_iam_instance_profile.inventory[*].name)
 
   metadata_options {
     http_endpoint               = "enabled"
+    http_protocol_ipv6          = "disabled"
     http_tokens                 = "required"
     http_put_response_hop_limit = 1
     instance_metadata_tags      = "disabled"

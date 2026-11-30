@@ -8,3 +8,6 @@ admin_ipv4_cidr = ""
 # Public web access is opt-in. Leave disabled during foundation validation.
 enable_public_http  = false
 enable_public_https = false
+
+# Enable only after the host and Docker metadata isolation checks in README.md.
+enable_aws_inventory_role = false

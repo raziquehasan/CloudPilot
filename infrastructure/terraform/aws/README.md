@@ -36,10 +36,35 @@ At review, expect one EC2 instance, one security group, one SSH rule and one out
 ## Access and lifecycle
 
 - SSH accepts the administrator's single IPv4 `/32`. Public HTTP and HTTPS default to disabled. Public ingress does not include PostgreSQL, Redis, Docker API, Prometheus, Grafana, or application-internal ports.
-- IMDSv2 is required with hop limit 1. Detailed monitoring is disabled. The host has no IAM instance profile. Outbound IPv4 is allowed for software updates and development traffic.
+- IMDSv2 is required with hop limit 1, and IPv6 metadata is disabled. Detailed monitoring is disabled. The host has no IAM instance profile by default. Outbound IPv4 is allowed for software updates and development traffic.
 - The encrypted 30 GB gp3 root disk uses 3,000 IOPS and 125 MiB/s. It is deleted on instance termination, including termination during replacement. Back up data before termination or replacement. Stopping keeps the volume and its billing intact.
 - Expect the automatically assigned IPv4 address to change after stop and start. Recheck the live address before connecting as `ubuntu`.
 - Monitor the initial 30 GB testing allocation with `df -h /` and, once Docker is installed separately, `docker system df`.
+
+## Phase 6.10.2 EC2 inventory role
+
+`enable_aws_inventory_role` defaults to `false`. Enabling it creates an EC2-only role, an inline policy, and an instance profile, then associates the profile with the existing host. The ten explicitly listed EC2 Describe actions require account-level resource scope. `aws:RequestedRegion` limits the API endpoint to the configured region. `DescribeRegions` can still return other region names through that endpoint. The role has no IAM, billing, mutation, or access-key permissions. It can read infrastructure and tags across the account in the allowed region, so tags must never contain secrets.
+
+### Metadata isolation before attachment
+
+IMDSv2 and hop limit 1 remain baseline controls. An instance profile makes temporary credentials reachable by processes that can access host IMDS. Host-network containers, a host proxy, and host compromise can bypass the protection provided by the hop limit. Keep the profile disabled until the following controls are implemented and tested in a separately approved host change.
+
+1. Block workload traffic to `169.254.169.254/32` and `fd00:ec2::254/128` ahead of generic allow rules. For rootful bridge networking, enforce this in `DOCKER-USER` with Docker's iptables backend, or in a host nftables forward hook that applies before Docker's forwarding rules. Cover every workload bridge, including future networks. Keep IPv6 IMDS disabled.
+2. Restrict host-originated metadata traffic to the designated systemd inventory service identity, using a dedicated service UID or cgroup and host output filtering. Cover proxies and rootless networking that originate traffic from the host. Do not expose an IMDS proxy or pass host AWS credentials into workload environments, images, or mounts.
+3. Enforce isolated workload networking. Reject host networking, privileged mode, host namespace sharing, Docker socket mounts, host filesystem mounts, and capabilities that could alter networking or escape isolation. Apply equivalent controls to any build process on the host.
+4. Persist the firewall configuration and order workload startup after its verification. Test from each supported workload network and from the permitted host service. Workloads must be unable to obtain an IMDSv2 token, and the permitted identity must be able to run the intended inventory call without logging tokens or credentials. Recheck after Docker restarts, host reboots, and firewall or networking changes.
+
+These controls are a design for the next host security phase. Terraform in this phase configures the IAM resources and EC2 metadata options only. Host root remains trusted. Keep untrusted customer workloads off this shared host until isolation is available.
+
+For plan review, use the initialization commands above, then run the commands below from this Terraform directory. This command-line override is for reviewing the opt-in diff without editing local inputs.
+
+```powershell
+& $tf plan -input=false -var=enable_aws_inventory_role=true -out=cloudpilot-iam-review.tfplan
+if ($LASTEXITCODE -ne 0) { throw "Terraform plan failed." }
+& $tf show -no-color cloudpilot-iam-review.tfplan
+```
+
+Inspect the full plan for the three IAM resources and an in-place update to `aws_instance.host`. Stop for review if any action would replace the host or change unrelated infrastructure. The existing Canonical AMI lookup can independently propose replacement when the upstream image changes.
 
 ### Manual cost control after approved provisioning
 

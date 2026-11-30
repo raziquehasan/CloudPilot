@@ -1,3 +1,10 @@
+variable "enable_aws_inventory_role" {
+  description = "Attach the EC2 read-only inventory role after metadata isolation is verified."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
 variable "vpc_id" {
   description = "Existing Sydney default VPC ID."
   type        = string

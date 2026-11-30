@@ -9,8 +9,12 @@ terraform {
   }
 }
 
+locals {
+  aws_region = "ap-southeast-2"
+}
+
 provider "aws" {
-  region  = "ap-southeast-2"
+  region  = local.aws_region
   profile = "default"
 
   default_tags {
