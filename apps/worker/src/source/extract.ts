@@ -60,6 +60,7 @@ export interface SafeExtractionResult {
 }
 
 interface ParsedHeader {
+  mode: number;
   name: string;
   size: number;
   typeFlag: string;
@@ -307,6 +308,7 @@ function parseHeader(
       ? `${prefix}/${name}`
       : name,
 
+    mode: parseOctal(header, 100, 8),
     size: parseOctal(
       header,
       124,
@@ -1033,6 +1035,7 @@ export async function extractTarGzSafely(
   const writeRegularFile = async (
     segments: string[],
     size: number,
+    mode: number,
   ): Promise<void> => {
     if (size > limits.maxFileBytes) {
       throw new SourcePreparationError(
@@ -1087,7 +1090,7 @@ export async function extractTarGzSafely(
       handle = await open(
         target,
         "wx",
-        FILE_MODE,
+        FILE_MODE | (mode & 0o100),
       );
     } catch (error) {
       if (isAlreadyExists(error)) {
@@ -1346,6 +1349,7 @@ export async function extractTarGzSafely(
         await writeRegularFile(
           segments,
           effectiveSize,
+          parsed.mode,
         );
 
         // Padding must use the effective PAX size.

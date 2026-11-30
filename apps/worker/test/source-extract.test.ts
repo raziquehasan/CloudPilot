@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 
 import {
   mkdir,
@@ -13,7 +15,8 @@ import {
 } from "node:fs/promises";
 
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { prepareBuildContext } from "../src/build/build-context.ts";
 
 import {
   SourcePreparationError,
@@ -39,6 +42,7 @@ const limits = {
 
 interface TarEntry {
   name: string;
+  mode?: number;
   body?: Buffer;
   typeFlag?: string;
   linkName?: string;
@@ -63,12 +67,13 @@ function header(
   size: number,
   typeFlag: string,
   linkName = "",
+  mode = 0o644,
 ): Buffer {
   const buffer = Buffer.alloc(BLOCK);
 
   buffer.write(name, 0, 100, "utf8");
 
-  octal(0o644, 8).copy(buffer, 100);
+  octal(mode, 8).copy(buffer, 100);
   octal(0, 8).copy(buffer, 108);
   octal(0, 8).copy(buffer, 116);
   octal(size, 12).copy(buffer, 124);
@@ -113,6 +118,7 @@ function buildTar(entries: TarEntry[]): Buffer {
         typeFlag === "5" ? 0 : body.length,
         typeFlag,
         entry.linkName ?? "",
+        entry.mode,
       ),
     );
 
@@ -176,6 +182,102 @@ async function writeArchive(
 
   return archivePath;
 }
+
+test("stages readable nested source while keeping extraction and secret modes private", async () => {
+  await withTempDir(async (dir) => {
+    const sourceDir = join(dir, "out");
+    const archivePath = await writeArchive(dir, [
+      { name: "Dockerfile", body: Buffer.from("FROM node:22-alpine\n") },
+      { name: "src/nested/server.js", body: Buffer.from("module.exports = 200;\n"), mode: 0o666 },
+      { name: "bin/start", body: Buffer.from("#!/bin/sh\n"), mode: 0o4775 },
+      { name: ".env.local", body: Buffer.from("DEMO=fixture\n") },
+      { name: "credentials/token", body: Buffer.from("fixture\n") },
+    ]);
+    await extractTarGzSafely({ archivePath, destinationDir: sourceDir, limits });
+
+    const context = await prepareBuildContext({
+      stage: true, sourceDir, dockerfilePath: null, buildContextPath: null,
+      maxContextBytes: limits.maxExtractedBytes, maxFileCount: limits.maxFileCount,
+    });
+    try {
+      assert.notEqual(context.contextDir, sourceDir);
+      assert.equal(await readFile(join(context.contextDir, "src/nested/server.js"), "utf8"),
+        "module.exports = 200;\n");
+      if (process.platform !== "win32") {
+        const mode = async (path: string) => (await lstat(path)).mode & 0o7777;
+        assert.equal(await mode(join(sourceDir, "src/nested")), 0o700);
+        assert.equal(await mode(join(sourceDir, "src/nested/server.js")), 0o600);
+        assert.equal(await mode(join(sourceDir, "bin/start")), 0o700);
+        assert.equal(await mode(dirname(context.contextDir)), 0o700);
+        assert.equal(await mode(join(context.contextDir, "src/nested")), 0o755);
+        assert.equal(await mode(join(context.contextDir, "src/nested/server.js")), 0o644);
+        assert.equal(await mode(join(context.contextDir, "bin/start")), 0o755);
+        assert.equal(await mode(join(context.contextDir, ".env.local")), 0o600);
+        assert.equal(await mode(join(context.contextDir, "credentials")), 0o700);
+        assert.equal(await mode(join(context.contextDir, "credentials/token")), 0o600);
+      }
+    } finally {
+      await context.cleanup?.();
+    }
+    await assert.rejects(lstat(context.contextDir), { code: "ENOENT" });
+  });
+});
+
+test("a Docker image built from extracted source serves HTTP 200 as UID 1000", {
+  skip: process.env.CLOUDPILOT_TEST_DOCKER !== "1",
+  timeout: 180_000,
+}, async () => {
+  await withTempDir(async (dir) => {
+    const sourceDir = join(dir, "out");
+    const archivePath = await writeArchive(dir, [
+      { name: "Dockerfile", body: Buffer.from(
+        'FROM node:22-alpine\nWORKDIR /app\nCOPY . .\nUSER node\nCMD ["node", "src/server.js"]\n',
+      ) },
+      { name: "src/nested/status.js", body: Buffer.from("module.exports = 200;\n") },
+      { name: "src/server.js", body: Buffer.from(
+        'const assert = require("node:assert/strict");\n' +
+        'const http = require("node:http");\n' +
+        'assert.equal(process.getuid(), 1000);\n' +
+        'const status = require("./nested/status");\n' +
+        'const server = http.createServer((_, response) => response.writeHead(status).end("ok"));\n' +
+        'server.listen(0, "127.0.0.1", async () => {\n' +
+        '  const response = await fetch("http://127.0.0.1:" + server.address().port);\n' +
+        '  assert.equal(response.status, 200);\n' +
+        '  assert.equal(await response.text(), "ok");\n' +
+        '  console.log("UID 1000 returned HTTP 200");\n' +
+        '  server.close();\n' +
+        '});\n',
+      ) },
+    ]);
+    await extractTarGzSafely({ archivePath, destinationDir: sourceDir, limits });
+    const context = await prepareBuildContext({
+      stage: true, sourceDir, dockerfilePath: null, buildContextPath: null,
+      maxContextBytes: limits.maxExtractedBytes, maxFileCount: limits.maxFileCount,
+    });
+    const id = randomUUID();
+    const container = `cloudpilot-permission-test-${id}`;
+    const tag = `cloudpilot-permission-test:${id}`;
+    try {
+      execFileSync("docker", ["build", "--network", "none", "-t", tag, context.contextDir], {
+        timeout: 120_000, stdio: "pipe",
+      });
+      const output = execFileSync("docker", [
+        "run", "--name", container, "--rm", "--network", "none", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges", tag,
+      ], { encoding: "utf8", timeout: 30_000 });
+      assert.match(output, /UID 1000 returned HTTP 200/);
+    } finally {
+      for (const args of [["rm", "-f", container], ["image", "rm", tag]]) {
+        try {
+          execFileSync("docker", args, { stdio: "ignore", timeout: 15_000 });
+        } catch {
+          // The container or image may already be absent.
+        }
+      }
+      await context.cleanup?.();
+    }
+  });
+});
 
 // --------------------------------------------------
 // Structured error assertions

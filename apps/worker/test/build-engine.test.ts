@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -372,10 +372,11 @@ test("build context enforces a size limit", async () => {
 test("build engine returns a verified artifact on success", async () => {
   await withTempDir(async (root) => {
     await writeFile(join(root, "Dockerfile"), "FROM scratch\n");
+    let stagedContext: string | undefined;
 
     const result = await runBuild({
       trustedRepository: true,
-        sourceDir: root,
+      sourceDir: root,
       projectId,
       deploymentId: "22222222-2222-2222-2222-222222222222",
       resolvedCommitSha: sha,
@@ -391,13 +392,18 @@ test("build engine returns a verified artifact on success", async () => {
         maxFileCount: 100,
         maxLogBytes: 1024 * 1024,
       },
-      executor: new MockExecutor(),
+      executor: new MockExecutor({
+        onBuild: request => { stagedContext = request.contextDir; },
+      }),
       signal: new AbortController().signal,
     });
 
     assert.equal(result.imageTag, `cloudpilot/project-${projectId}:${sha}-${deploymentId}-1`);
     assert.equal(result.imageId, ("sha256:" + "b".repeat(64)));
     assert.ok(result.logEntries.length > 0);
+    assert.ok(stagedContext);
+    assert.notEqual(stagedContext, root);
+    await assert.rejects(lstat(stagedContext), { code: "ENOENT" });
   });
 });
 

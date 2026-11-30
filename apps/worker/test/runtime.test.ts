@@ -39,6 +39,107 @@ import {
   probeTcp,
 } from "../src/runtime/runtime-readiness.js";
 import { readDockerRuntimeCapabilities } from "../src/runtime/docker-runtime-client.js";
+import type { RuntimeExecutor } from "../src/runtime/runtime-executor.js";
+import type { Job } from "bullmq";
+import type { QueueJob } from "@cloudpilot/queue";
+
+test("a container that exits during startup settles the runtime and deployment as failed", async (t) => {
+  const originalEnv = { ...process.env };
+  Object.assign(process.env, {
+    DATABASE_URL: "postgresql://test:test@127.0.0.1:1/cloudpilot_test",
+    RUNTIME_ENABLED: "true",
+    DEPLOYMENT_LOGS_ENABLED: "false",
+    LOG_STREAMING_ENABLED: "false",
+    LOG_RUNTIME_COLLECTION_ENABLED: "false",
+    ENVIRONMENT_VARIABLE_ENCRYPTION_KEY: "",
+    AUTO_RECOVERY_ENABLED: "false",
+  });
+  t.after(() => {
+    for (const key of Object.keys(process.env)) {
+      if (!(key in originalEnv)) delete process.env[key];
+    }
+    Object.assign(process.env, originalEnv);
+  });
+
+  const { prisma } = await import("@cloudpilot/database");
+  const { processRuntimeJob } = await import("../src/processors/runtime.processor.js");
+
+  const runtimeInstanceId = randomUUID();
+  const payload = runtimeJobSchema.parse({
+    kind: "runtime",
+    workspaceId: randomUUID(), projectId: randomUUID(), deploymentId: randomUUID(),
+    buildId: randomUUID(), runtimeInstanceId, correlationId: runtimeInstanceId,
+  });
+  const jobId = randomUUID();
+  const imageId = `sha256:${"a".repeat(64)}`;
+  const containerId = "b".repeat(64);
+  const identity = t.mock.fn(async (_request: { data: { status: string } }) => ({ count: 1 }));
+  const deploymentUpdate = t.mock.fn(async (request: { where: object; data: object }) =>
+    ({ count: "CANCELLED" === (request.data as { status: string }).status ? 0 : 1 }));
+  const runtimeUpdate = t.mock.fn(async (_request: { where: object; data: object }) => ({ count: 1 }));
+  const audit = t.mock.fn(async (_request: { data: object }) => ({}));
+  const tx = {
+    deployment: { updateMany: deploymentUpdate },
+    deploymentRuntimeInstance: {
+      updateManyAndReturn: async () => [{ id: payload.runtimeInstanceId, runtimeAttempt: 1 }],
+      updateMany: runtimeUpdate,
+    },
+    auditLog: { create: audit },
+  };
+  // Prisma model methods are provided by a proxy. Replace the delegates
+  // for the duration of this test to keep every database operation local.
+  const delegates = {
+    deploymentOutboxEvent: { findFirst: async () => ({ jobId }) },
+    deploymentBuild: { findFirst: async () => ({ id: payload.buildId, imageId, imageTag: null }) },
+    deployment: { findFirst: async () => ({
+      status: "BUILD_SUCCEEDED", environment: "test", project: { repository: null },
+    }) },
+    deploymentRuntimeInstance: { updateMany: identity },
+    $transaction: async (fn: (transaction: typeof tx) => Promise<unknown>) => fn(tx),
+  };
+  const originalDelegates = Object.fromEntries(Object.keys(delegates).map((key) => [
+    key, Reflect.get(prisma, key),
+  ]));
+  Object.assign(prisma, delegates);
+  t.after(() => { Object.assign(prisma, originalDelegates); });
+  const executor = {
+    inspectImage: async () => ({ exists: true, imageId }),
+    probe: async () => ({ available: true }),
+    ensureNetwork: async () => {},
+    createContainer: async ({ name, networkName }) => ({
+      containerId, containerName: name, networkName, hostPort: 0,
+    }),
+    startContainer: async () => {},
+    inspectContainer: async () => ({
+      exists: true, running: false, state: "exited", exitCode: 1, containerId,
+      imageId, hostPort: null,
+    }),
+  } satisfies Pick<RuntimeExecutor, "inspectImage" | "ensureNetwork" | "createContainer" | "startContainer">
+    & { probe: () => Promise<object>; inspectContainer: () => Promise<object> };
+
+  await assert.rejects(processRuntimeJob(
+    { id: jobId } as Job<QueueJob>, payload, new AbortController().signal,
+    { executor: executor as RuntimeExecutor },
+  ), /CONTAINER_START_FAILED/);
+  const persistedIdentity = identity.mock.calls[0]?.arguments[0];
+  assert.equal(persistedIdentity?.data.status, "STARTING");
+  const runtime = runtimeUpdate.mock.calls[0]?.arguments[0] as {
+    where: { executionLeaseToken: string }; data: Record<string, unknown>;
+  };
+  assert.ok(runtime.where.executionLeaseToken);
+  assert.equal(runtime.data.status, "FAILED");
+  assert.equal(runtime.data.failureCode, "CONTAINER_START_FAILED");
+  assert.equal(runtime.data.executionLeaseToken, null);
+  const deployment = deploymentUpdate.mock.calls.at(-1)?.arguments[0] as {
+    where: { status: string }; data: Record<string, unknown>;
+  };
+  assert.equal(deployment.where.status, "DEPLOYING");
+  assert.equal(deployment.data.status, "FAILED");
+  assert.equal(deployment.data.failureCode, "RUNTIME_FAILED");
+  assert.ok(deployment.data.finishedAt instanceof Date);
+  assert.equal((audit.mock.calls.at(-1)?.arguments[0].data as { action: string }).action,
+    "DEPLOYMENT_RUNTIME_FAILED");
+});
 
 test("Docker runtime requires explicit resource limits and a Linux bridge driver", () => {
   const dockerInfo = {

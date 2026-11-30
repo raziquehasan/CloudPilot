@@ -798,6 +798,7 @@ export async function runBuild(
 
   let imageTag: string | null = null;
 
+  let cleanupContext: (() => Promise<void>) | undefined;
   let contextSizeBytes: number | null =
     null;
 
@@ -926,6 +927,7 @@ export async function runBuild(
 
     const context =
       await prepareBuildContext({
+        stage: true,
         sourceDir: input.sourceDir,
 
         dockerfilePath:
@@ -951,6 +953,7 @@ export async function runBuild(
         signal,
       });
 
+    cleanupContext = context.cleanup;
     remainingTime(deadline, signal);
 
     contextSizeBytes =
@@ -1312,6 +1315,7 @@ export async function runBuild(
     );
   } finally {
     acceptingExecutorLogs = false;
+    await cleanupContext?.().catch(() => process.emitWarning("CloudPilot build context cleanup failed."));
 
     if (timer !== undefined) {
       clearTimeout(timer);

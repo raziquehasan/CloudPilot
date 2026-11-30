@@ -20,12 +20,18 @@
  */
 
 import {
+  chmod,
+  copyFile,
   lstat,
+  mkdir,
+  mkdtemp,
   opendir,
   realpath,
+  rm,
 } from "node:fs/promises";
 
-import type { Stats } from "node:fs";
+import { constants, type Stats } from "node:fs";
+import { tmpdir } from "node:os";
 
 import {
   relative,
@@ -61,12 +67,16 @@ const WINDOWS_RESERVED_NAME =
 
 const UNSAFE_PATH_CHARACTERS =
   /[\u0000-\u001f\u007f-\u009f<>:"|?*]/u;
+const PRIVATE_ENTRY =
+  /^(?:\.env(?:$|\.)|\.ssh$|\.aws$|\.gnupg$|\.docker$|\.kube$|\.git$|\.npmrc$|\.netrc$|\.git-credentials$|credentials(?:\.json)?$|secrets?$|id_(?:rsa|dsa|ecdsa|ed25519)$)|\.(?:pem|key|p12|pfx|ppk)$/i;
 
 // ==================================================
 // Public contracts
 // ==================================================
 
 export interface BuildContextInput {
+  /** Stage a private copy with Docker-visible POSIX permissions. */
+  stage?: boolean;
   sourceDir: string;
 
   dockerfilePath: string | null;
@@ -89,6 +99,7 @@ export interface BuildContextInput {
 }
 
 export interface BuildContextResult {
+  cleanup?: () => Promise<void>;
   contextDir: string;
 
   dockerfileAbsolutePath: string;
@@ -639,6 +650,8 @@ async function resolveSourceRoot(
 async function walkContext(
   contextDir: string,
   limits: ContextWalkLimits,
+  stagedContext?: string,
+  privateContext = false,
 ): Promise<ContextWalkResult> {
   let sizeBytes = 0;
 
@@ -653,10 +666,12 @@ async function walkContext(
   const stack: Array<{
     path: string;
     depth: number;
+    privateEntry?: boolean;
   }> = [
     {
       path: contextDir,
       depth: 0,
+      privateEntry: privateContext,
     },
   ];
 
@@ -758,6 +773,10 @@ async function walkContext(
         // Directory handling
         // ------------------------------------------
 
+        const privateEntry = current.privateEntry || PRIVATE_ENTRY.test(entry.name);
+        const stagedPath = stagedContext
+          ? join(stagedContext, relative(contextDir, canonicalEntry))
+          : undefined;
         if (info.isDirectory()) {
           const nextDepth =
             current.depth + 1;
@@ -795,9 +814,15 @@ async function walkContext(
             canonicalEntry,
           );
 
+          if (stagedPath) {
+            const mode = privateEntry ? 0o700 : 0o755;
+            await mkdir(stagedPath, { mode });
+            if (process.platform !== "win32") await chmod(stagedPath, mode);
+          }
           stack.push({
             path: canonicalEntry,
             depth: nextDepth,
+            privateEntry,
           });
 
           continue;
@@ -842,6 +867,15 @@ async function walkContext(
         fileCount += 1;
 
         sizeBytes += info.size;
+
+        if (stagedPath) {
+          await copyFile(canonicalEntry, stagedPath, constants.COPYFILE_EXCL);
+          if (process.platform !== "win32") {
+            const executable = (info.mode & 0o100) !== 0;
+            const mode = privateEntry ? 0o600 : executable ? 0o755 : 0o644;
+            await chmod(stagedPath, mode);
+          }
+        }
       }
     } catch (error) {
       if (error instanceof BuildError) {
@@ -880,6 +914,28 @@ async function walkContext(
  */
 export async function prepareBuildContext(
   input: BuildContextInput,
+): Promise<BuildContextResult> {
+  if (!input.stage) return validateContext(input);
+
+  assertNotCancelled(input.signal);
+  const root = await mkdtemp(join(tmpdir(), "cloudpilot-build-"));
+  const contextDir = join(root, "context");
+  const cleanup = () => rm(root, { recursive: true, force: true, maxRetries: 3 });
+  try {
+    // Only the child directory is sent to Docker. The parent stays private.
+    await mkdir(contextDir, { mode: 0o755 });
+    if (process.platform !== "win32") await chmod(contextDir, 0o755);
+    const context = await validateContext(input, contextDir);
+    return { ...context, cleanup };
+  } catch (error) {
+    await cleanup().catch(() => process.emitWarning("CloudPilot build context cleanup failed."));
+    throw error;
+  }
+}
+
+async function validateContext(
+  input: BuildContextInput,
+  stagedContext?: string,
 ): Promise<BuildContextResult> {
   assertNotCancelled(input.signal);
 
@@ -979,6 +1035,11 @@ export async function prepareBuildContext(
     contextDir,
     dockerfileAbsolutePath,
   ).split(sep).join("/");
+  const privateContext = relative(canonicalSource, contextDir)
+    .split(sep).some((segment) => PRIVATE_ENTRY.test(segment));
+  if (stagedContext && privateContext && process.platform !== "win32") {
+    await chmod(stagedContext, 0o700);
+  }
 
   // ------------------------------------------
   // Validate context resources
@@ -1000,6 +1061,8 @@ export async function prepareBuildContext(
           ? { signal: input.signal }
           : {}),
       },
+      stagedContext,
+      privateContext,
     );
 
   // ------------------------------------------
@@ -1028,10 +1091,10 @@ export async function prepareBuildContext(
   assertNotCancelled(input.signal);
 
   return {
-    contextDir,
+    contextDir: stagedContext ?? contextDir,
 
     dockerfileAbsolutePath:
-      verifiedDockerfile,
+      stagedContext ? join(stagedContext, dockerfileRelativePath) : verifiedDockerfile,
 
     dockerfileRelativePath,
 
