@@ -31,7 +31,7 @@ import {
 } from "../src/build/dockerfile-validator.ts";
 
 import { runBuild } from "../src/build/build-engine.ts";
-import { assertManagedImageTag } from "../src/build/buildkit-client.ts";
+import { assertManagedImageTag, BuildKitExecutor } from "../src/build/buildkit-client.ts";
 
 import type {
   BuilderCapabilities,
@@ -50,6 +50,26 @@ const deploymentId = "22222222-2222-2222-2222-222222222222";
 
 const projectId =
   "11111111-1111-1111-1111-111111111111";
+
+test("BuildKit uses safe network defaults and rejects a frontend override", () => {
+  const executor = new BuildKitExecutor();
+  const request = {
+    contextDir: tmpdir(),
+    dockerfileRelativePath: "Dockerfile",
+    imageTag: generateImageTag({ projectId, deploymentId, resolvedCommitSha: sha, buildAttempt: 1 }),
+    platform: "linux/amd64",
+    buildArgs: {},
+  } as BuildExecutorRequest;
+  const args = executor["buildArgs"](request);
+  assert.ok(args.includes("--network=default"));
+  assert.ok(!args.includes("--allow"));
+  if (process.platform === "linux") {
+    assert.equal(args[args.indexOf("--builder") + 1], "default");
+  }
+  assert.throws(() => executor["buildArgs"]({
+    ...request, buildArgs: { BUILDKIT_SYNTAX: "example.invalid/frontend" },
+  }), expectBuildError("BUILD_POLICY_VIOLATION"));
+});
 
 async function withTempDir(
   fn: (root: string) => Promise<void>,
@@ -247,6 +267,20 @@ test("build policy rejects ssh/secret mounts and remote add", () => {
       ),
     expectBuildError("BUILD_POLICY_VIOLATION"),
   );
+});
+
+test("build policy rejects insecure execution, devices and host-path mounts", () => {
+  for (const flags of [
+    "--security=insecure",
+    "--device=vendor.example/device",
+    "--mount=type=bind,source=/var/run/docker.sock,target=/run/docker.sock",
+    "--mount=type=secret,id=aws",
+  ]) {
+    assert.throws(
+      () => validateBuildPolicy(`FROM scratch\nRUN ${flags} echo hi`, defaultBuildPolicy),
+      expectBuildError("BUILD_POLICY_VIOLATION"),
+    );
+  }
 });
 
 test("build policy accepts a clean multi-stage Dockerfile", () => {

@@ -1,0 +1,15 @@
+[Unit]
+Description=CloudPilot host and workload EC2 metadata isolation
+DefaultDependencies=no
+After=local-fs.target nftables.service
+Before=docker.service docker.socket shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpilot-apply-metadata-firewall
+ExecReload=/usr/local/sbin/cloudpilot-apply-metadata-firewall
+RemainAfterExit=yes
+
+[Install]
+RequiredBy=docker.service docker.socket

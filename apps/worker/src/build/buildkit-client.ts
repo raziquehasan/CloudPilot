@@ -41,6 +41,7 @@ import type {
 import type {
   BuildLogStream,
 } from "./build-logs.js";
+import { pinLocalDockerEnvironment } from "../runtime/local-docker.js";
 
 // ==================================================
 // Constants
@@ -220,6 +221,7 @@ function createDockerEnvironment():
   }
 
   environment.DOCKER_BUILDKIT = "1";
+  pinLocalDockerEnvironment(environment);
 
   environment.NO_COLOR = "1";
 
@@ -1154,6 +1156,8 @@ export class BuildKitExecutor
     const args: string[] = [
       "buildx",
       "build",
+      ...(process.platform === "linux" ? ["--builder", "default"] : []),
+      "--network=default",
       "--load",
       "--progress=plain",
       "--platform",
@@ -1179,7 +1183,7 @@ export class BuildKitExecutor
 
     for (const [key, value] of buildArguments) {
       if (
-        !BUILD_ARG_NAME_PATTERN.test(key)
+        !BUILD_ARG_NAME_PATTERN.test(key) || key.toUpperCase() === "BUILDKIT_SYNTAX"
       ) {
         throw policyViolation(
           "A build argument name is invalid.",
@@ -1267,6 +1271,7 @@ export class BuildKitExecutor
           args: [
             "buildx",
             "inspect",
+            ...(process.platform === "linux" ? ["default"] : []),
           ],
 
           timeoutMs:

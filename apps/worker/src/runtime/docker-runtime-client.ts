@@ -46,6 +46,15 @@ import type {
   RuntimeExecutor,
   StreamLogsRequest,
 } from "./runtime-executor.js";
+import { pinLocalDockerEnvironment } from "./local-docker.js";
+
+export const managedContainerSecurityArgs = Object.freeze([
+  "--read-only",
+  "--ipc", "private",
+  "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+  "--cap-drop", "ALL",
+  "--security-opt", "no-new-privileges=true",
+]);
 
 // ==================================================
 // Constants
@@ -459,6 +468,7 @@ function createDockerEnvironment(): NodeJS.ProcessEnv {
     }
   }
 
+  pinLocalDockerEnvironment(environment);
   environment.NO_COLOR = "1";
 
   return environment;
@@ -1988,16 +1998,7 @@ export class DockerRuntimeExecutor
         "--pids-limit",
         String(request.pidsLimit),
 
-        "--read-only",
-
-        "--tmpfs",
-        "/tmp:rw,noexec,nosuid,size=64m",
-
-        "--cap-drop",
-        "ALL",
-
-        "--security-opt",
-        "no-new-privileges=true",
+        ...managedContainerSecurityArgs,
 
         "--log-driver",
         "json-file",

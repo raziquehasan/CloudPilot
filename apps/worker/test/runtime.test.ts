@@ -38,10 +38,36 @@ import {
   buildReadinessUrl,
   probeTcp,
 } from "../src/runtime/runtime-readiness.js";
-import { readDockerRuntimeCapabilities } from "../src/runtime/docker-runtime-client.js";
+import { managedContainerSecurityArgs, readDockerRuntimeCapabilities } from "../src/runtime/docker-runtime-client.js";
 import type { RuntimeExecutor } from "../src/runtime/runtime-executor.js";
 import type { Job } from "bullmq";
 import type { QueueJob } from "@cloudpilot/queue";
+import { pinLocalDockerEnvironment } from "../src/runtime/local-docker.js";
+
+test("managed container arguments lock down IPC, privileges and writes", () => {
+  assert.deepEqual(managedContainerSecurityArgs, [
+    "--read-only",
+    "--ipc", "private",
+    "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+    "--cap-drop", "ALL",
+    "--security-opt", "no-new-privileges=true",
+  ]);
+});
+
+test("Linux Docker commands ignore inherited remote daemon and TLS settings", () => {
+  const env = {
+    DOCKER_HOST: "tcp://remote.example:2376",
+    docker_context: "remote",
+    DOCKER_TLS_VERIFY: "1",
+    DOCKER_CERT_PATH: "/tmp/certs",
+    DOCKER_CONFIG: "/var/lib/cloudpilot-worker/docker",
+  };
+  pinLocalDockerEnvironment(env, "linux");
+  assert.deepEqual(env, {
+    DOCKER_HOST: "unix:///var/run/docker.sock",
+    DOCKER_CONFIG: "/var/lib/cloudpilot-worker/docker",
+  });
+});
 
 test("a container that exits during startup settles the runtime and deployment as failed", async (t) => {
   const originalEnv = { ...process.env };
