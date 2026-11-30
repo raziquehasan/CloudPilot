@@ -38,7 +38,7 @@ At review, expect one EC2 instance, one security group, one SSH rule and one out
 - SSH accepts the administrator's single IPv4 `/32`. Public HTTP and HTTPS default to disabled. Public ingress does not include PostgreSQL, Redis, Docker API, Prometheus, Grafana, or application-internal ports.
 - IMDSv2 is required with hop limit 1, and IPv6 metadata is disabled. Detailed monitoring is disabled. The host has no IAM instance profile by default. Outbound IPv4 is allowed for software updates and development traffic.
 - The encrypted 30 GB gp3 root disk uses 3,000 IOPS and 125 MiB/s. It is deleted on instance termination, including termination during replacement. Back up data before termination or replacement. Stopping keeps the volume and its billing intact.
-- Expect the automatically assigned IPv4 address to change after stop and start. Recheck the live address before connecting as `ubuntu`.
+- Without an Elastic IP, the automatically assigned IPv4 address is released on stop. Recheck the address after starting before connecting as `ubuntu`.
 - Monitor the initial 30 GB testing allocation with `df -h /` and, once Docker is installed separately, `docker system df`.
 
 ## Phase 6.10.2 EC2 inventory role
@@ -65,6 +65,41 @@ if ($LASTEXITCODE -ne 0) { throw "Terraform plan failed." }
 ```
 
 Inspect the full plan for the three IAM resources and an in-place update to `aws_instance.host`. Stop for review if any action would replace the host or change unrelated infrastructure. The existing Canonical AMI lookup can independently propose replacement when the upstream image changes.
+
+## Optional persistent public IPv4
+
+`enable_elastic_ip` defaults to `false`. Enabling it allocates one VPC Elastic IP in Sydney and associates it with the existing Terraform-managed EC2 instance. The instance, EBS, security groups, and SSH settings remain in place. The association replaces any automatically assigned public address. Update DNS records and external IP allowlists that refer to the old address. The Elastic IP persists across stop and start, but SSH still requires a running instance and the existing SSH key.
+
+The EC2 configuration still requests an automatically assigned public IPv4 at launch. Terraform ignores drift on that launch-only attribute for an existing host because the provider can report it as false after EC2 stops and releases its automatic IP. Reconciling that observed value would replace the host. The Elastic IP association is managed separately.
+
+AWS lists **$0.005 USD per hour** for both in-use and idle public IPv4. One allocated Elastic IP costs about **$3.65 USD per 730-hour month**, including while EC2 is stopped or the address is detached. At the 25% compute runtime assumption below, the combined baseline becomes about **$28.38 USD per month** before credits, taxes, and other charges. Disabling the feature and applying its reviewed removal plan disassociates and releases the address, which ends its billing. A released address may be reassigned to another account. [AWS public IPv4 pricing](https://aws.amazon.com/vpc/pricing/)
+
+### Review and activate
+
+Run from the Terraform directory with `$tf` set as above. In the ignored `terraform.tfvars`, set `enable_elastic_ip = true` and keep `enable_aws_inventory_role = false`. Keep these values for future Terraform runs that manage the address.
+
+```powershell
+Start-Process notepad.exe -ArgumentList terraform.tfvars -Wait
+& $tf init -input=false
+if ($LASTEXITCODE -ne 0) { throw "Terraform initialization failed." }
+& $tf plan -input=false -var=enable_aws_inventory_role=false -out=cloudpilot-eip.tfplan
+if ($LASTEXITCODE -ne 0) { throw "Terraform plan failed." }
+& $tf show -no-color cloudpilot-eip.tfplan
+```
+
+Expect only `aws_eip.host[0]` and `aws_eip_association.host[0]` to be created. Stop if the plan includes any other managed resource action, especially a host replacement caused by an independently refreshed AMI. After explicit approval, apply the same saved plan.
+
+```powershell
+& $tf apply -input=false cloudpilot-eip.tfplan
+if ($LASTEXITCODE -ne 0) { throw "Elastic IP activation failed." }
+& $tf output -raw effective_public_ip
+& $tf output -raw elastic_ip_allocation_id
+& $tf output -raw ssh_command
+$instanceId = & $tf output -raw instance_id
+aws ec2 describe-instances --instance-ids $instanceId --region ap-southeast-2 --profile default --query 'Reservations[0].Instances[0].State.Name' --output text --no-cli-pager
+```
+
+The activation plan does not manage power state. Leave the instance stopped for this phase. The Terraform review plan and variable file are Git-ignored.
 
 ### Manual cost control after approved provisioning
 

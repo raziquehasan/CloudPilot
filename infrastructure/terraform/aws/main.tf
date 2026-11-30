@@ -55,6 +55,12 @@ resource "aws_instance" "host" {
   source_dest_check           = true
   iam_instance_profile        = one(aws_iam_instance_profile.inventory[*].name)
 
+  lifecycle {
+    # The provider can report false after EC2 releases the automatic IPv4 on
+    # stop. Retain the launch setting without replacing the existing host.
+    ignore_changes = [associate_public_ip_address]
+  }
+
   metadata_options {
     http_endpoint               = "enabled"
     http_protocol_ipv6          = "disabled"

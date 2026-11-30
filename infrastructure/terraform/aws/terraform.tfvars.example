@@ -11,3 +11,6 @@ enable_public_https = false
 
 # Enable only after the host and Docker metadata isolation checks in README.md.
 enable_aws_inventory_role = false
+
+# Opt in to a persistent public IPv4 address. Charges continue while EC2 is stopped.
+enable_elastic_ip = false

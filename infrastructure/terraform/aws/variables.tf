@@ -1,3 +1,10 @@
+variable "enable_elastic_ip" {
+  description = "Allocate a persistent public IPv4 address for the existing EC2 host."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
 variable "enable_aws_inventory_role" {
   description = "Attach the EC2 read-only inventory role after metadata isolation is verified."
   type        = bool
