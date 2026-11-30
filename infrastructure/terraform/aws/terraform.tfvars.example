@@ -1,0 +1,10 @@
+# Replace with your trusted administrator public IPv4 address.
+admin_ipv4_cidr = ""
+
+# Set exactly one. Leave the other commented out.
+# existing_key_pair_name = "your-existing-sydney-key-pair"
+# ssh_public_key         = "ssh-ed25519 <base64-public-key> optional-comment"
+
+# Public web access is opt-in. Leave disabled during foundation validation.
+enable_public_http  = false
+enable_public_https = false
