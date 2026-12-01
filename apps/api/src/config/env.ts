@@ -368,6 +368,8 @@ function parseCorsOrigins(
 // ==================================================
 
 const envSchema = z.object({
+  AWS_INVENTORY_ENABLED: booleanEnv(false),
+  AWS_INVENTORY_REGION: z.literal("ap-southeast-2").default("ap-southeast-2"),
 
   // ------------------------------------------------
   // API runtime
