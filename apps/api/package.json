@@ -18,6 +18,9 @@
   "type": "module",
   "private": true,
   "dependencies": {
+    "@aws-sdk/client-ec2": "^3.1182.0",
+    "@aws-sdk/client-sts": "^3.1182.0",
+    "@aws-sdk/credential-providers": "^3.1182.0",
     "@cloudpilot/alerting": "*",
     "@cloudpilot/database": "*",
     "@cloudpilot/metrics": "*",
