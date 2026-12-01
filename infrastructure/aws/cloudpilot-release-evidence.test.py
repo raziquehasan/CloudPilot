@@ -1,0 +1,211 @@
+"""Offline collector regressions. Filesystem tests require a disposable Linux root."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location("collector", Path(__file__).with_name("cloudpilot-release-evidence.py"))
+collector = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(collector)
+IDENTITY = {"boot_id": "12345678-1234-1234-1234-123456789abc",
+            "docker_invocation": "1" * 32, "firewall_invocation": "2" * 32}
+NOW = 123456789
+MODE = "deploy"
+GATE = "queue-drain"
+
+
+class EvidenceTests(unittest.TestCase):
+    def record(self):
+        return collector.evidence(GATE, MODE, IDENTITY, "review-1", NOW)
+
+    def test_schema_and_bindings(self):
+        record = self.record()
+        collector.validate_record(record, GATE, MODE, IDENTITY, NOW)
+        for key, bad in (
+            ("gate", "recovery-drain"), ("mode", "rollback"), ("old_sha", "0" * 40),
+            ("new_sha", "0" * 40), ("boot_id", ""), ("docker_invocation", ""),
+            ("firewall_invocation", ""), ("observed_at", True), ("observed_at", NOW + 1),
+            ("observed_at", NOW - 121), ("source", "operator-attestation"), ("verdict", "fail"),
+            ("reference", "private details"), ("secret", "hidden"),
+        ):
+            with self.subTest(key=key), self.assertRaises(collector.Refusal):
+                collector.validate_record({**record, key: bad}, GATE, MODE, IDENTITY, NOW)
+        with self.assertRaises(collector.Refusal):
+            collector.unique_dict([("verdict", "fail"), ("verdict", "pass")])
+
+    @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "Linux root required")
+    def test_atomic_write_conflicts_and_unsafe_targets(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(collector.time, "time", return_value=NOW):
+            root = Path(directory)
+            target = root / f"{GATE}.json"
+            record = self.record()
+            with patch.object(collector.os, "replace", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    collector.publish(root, record, IDENTITY)
+            self.assertEqual(list(root.iterdir()), [])
+            collector.publish(root, record, IDENTITY)
+            self.assertEqual(collector.secure_json(target), record)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(collector.Refusal):
+                collector.publish(root, dict(record, reference="conflicting"), IDENTITY)
+            target.chmod(0o644)
+            with self.assertRaises(collector.Refusal):
+                collector.publish(root, record, IDENTITY)
+            target.chmod(0o600)
+            os.chown(target, 65534, 65534)
+            with self.assertRaises(collector.Refusal):
+                collector.publish(root, record, IDENTITY)
+            target.unlink()
+            target.symlink_to(root / "unrelated")
+            with self.assertRaises(OSError):
+                collector.publish(root, record, IDENTITY)
+            self.assertTrue(target.is_symlink())
+            root.chmod(0o755)
+            with self.assertRaises(collector.Refusal):
+                collector.publish(root, record, IDENTITY)
+
+    def test_missing_flags_and_unverified_barrier_refused(self):
+        for gate in ("effective-flags", "submission-barrier"):
+            with patch.object(collector.os, "geteuid", return_value=0, create=True), patch.object(collector, "publish") as write:
+                with self.assertRaisesRegex(collector.Refusal, "authoritative-observer-unavailable"):
+                    collector.collect("deploy", gate, True)
+                write.assert_not_called()
+
+    def test_queue_observer_protocol_and_missing_keyspace(self):
+        scope = dict(redis_port=6379, redis_db=1, redis_prefix="fixture", redis_username="reader", redis_auth="private")
+        size = len(collector.STATES) + 1
+        response = [n for _ in collector.QUEUES for n in [1] + [0] * (size - 1)]
+        def reply():
+            return "\n".join(['"reader"', '"OK"', '["master",0,[]]', '"OK"'] + ['"QUEUED"'] * len(response) + [json.dumps(response)])
+        with patch.object(collector, "run", side_effect=lambda *_: reply()) as run:
+            self.assertEqual(len(collector.queue_counts(scope)), 30)
+            self.assertIn("LLEN fixture:deployment:wait", run.call_args.args[1])
+            self.assertNotIn("private", " ".join(run.call_args.args[0]))
+            response[0] = 0
+            with self.assertRaisesRegex(collector.Refusal, "missing-queue-metadata"):
+                collector.queue_counts(scope)
+
+    def test_nonempty_queue_and_unstable_pair_refused(self):
+        for first, second, reason in (
+            ({"deployment.active": 1}, {}, "queue-not-drained"),
+            ({"deployment.active": 0}, {"deployment.active": 1}, "unstable-drain-observation"),
+        ):
+            with patch.object(collector.os, "geteuid", return_value=0, create=True), \
+                 patch.object(collector, "scope_identity", return_value=IDENTITY), \
+                 patch.object(collector, "load_scope", return_value={"interval_seconds": 1}), \
+                 patch.object(collector.time, "sleep"), \
+                 patch.object(collector, "queue_counts", side_effect=[first, second]), \
+                 patch.object(collector, "publish") as write:
+                with self.assertRaisesRegex(collector.Refusal, reason):
+                    collector.collect("deploy", GATE, True)
+                write.assert_not_called()
+
+    def test_database_statuses_outbox_and_leases(self):
+        scope = {"expected_workloads": dict.fromkeys(list(collector.DB_TABLES)[:4], 0)}
+        counts = {f"{table}.leases": 0 for table, spec in collector.DB_TABLES.items() if len(spec) > 1}
+        with patch.object(collector, "postgres", return_value=counts) as query:
+            self.assertEqual(collector.database_counts(scope), counts)
+            self.assertIn("deployment_log_notification_outbox", query.call_args.args[0])
+            for key in ("deployments.leases", "deployment_outbox_events.status.PUBLISHING",
+                        "deployment_log_notification_outbox.status.DEAD"):
+                with self.subTest(key=key), self.assertRaises(collector.Refusal):
+                    counts[key] = 1
+                    try:
+                        collector.database_counts(scope)
+                    finally:
+                        counts.pop(key)
+                        if key.endswith(".leases"):
+                            counts[key] = 0
+
+    def test_recovery_leases_and_requests(self):
+        counts = {"deployment_recovery_attempts.leases": 0, "deployment_health_states.leases": 0}
+        with patch.object(collector, "postgres", return_value=counts):
+            self.assertEqual(collector.recovery_counts({}), counts)
+            counts["deployment_recovery_attempts.status.REQUESTED"] = 1
+            with self.assertRaisesRegex(collector.Refusal, "active-or-unknown-recovery"):
+                collector.recovery_counts({})
+            counts["deployment_health_states.leases"] = 1
+            with self.assertRaisesRegex(collector.Refusal, "recovery-leases-present"):
+                collector.recovery_counts({})
+
+    def test_firewall_policy_mismatch(self):
+        document = {"nftables": [{"table": {"family": "inet", "name": "cloudpilot_metadata"}}]}
+        with self.assertRaisesRegex(collector.Refusal, "firewall-policy-mismatch"):
+            collector.nft_policy(document, 2001)
+
+    def test_observer_failures_and_timeouts_are_sanitized(self):
+        for error, reason in (
+            (subprocess.TimeoutExpired("fixture", 8, output="secret"), "observer-timeout"),
+            (subprocess.CalledProcessError(1, "fixture", output="secret"), "observer-command-failed"),
+        ):
+            with patch.object(collector.subprocess, "run", side_effect=error):
+                with self.assertRaisesRegex(collector.Refusal, f"^{reason}$"):
+                    collector.run(["fixture"])
+
+
+@unittest.skipUnless(os.environ.get("CLOUDPILOT_DISPOSABLE_FIXTURE") == "yes",
+                     "requires disposable PostgreSQL and Redis CI services")
+class DisposableServiceTests(unittest.TestCase):
+    def test_read_only_redis_observer(self):
+        port = os.environ["FIXTURE_REDIS_PORT"]
+        arguments = ["redis-cli", "-h", "127.0.0.1", "-p", port]
+        setup = [
+            "ACL SETUSER cloudpilot-reader on >fixture-pass ~offline:* "
+            "-@all +select +multi +exec +exists +llen +zcard +ping +role +acl|whoami",
+            *[f"HSET offline:{name}:meta version fixture" for name in collector.QUEUES],
+        ]
+        subprocess.run(arguments, input="\n".join(setup) + "\n", text=True,
+                       capture_output=True, check=True, timeout=5)
+        scope = dict(redis_port=int(port), redis_db=0, redis_prefix="offline",
+                     redis_username="cloudpilot-reader", redis_auth="fixture-pass")
+        self.assertEqual(set(collector.queue_counts(scope).values()), {0})
+        with self.assertRaises(collector.Refusal):
+            collector.queue_counts(dict(scope, redis_auth="wrong-password"))
+        subprocess.run([*arguments, "LPUSH", "offline:diagnostic:paused", "fixture"],
+                       capture_output=True, check=True, timeout=5)
+        self.assertEqual(collector.queue_counts(scope)["diagnostic.paused"], 1)
+
+    def test_read_only_postgres_observers(self):
+        port = os.environ["FIXTURE_POSTGRES_PORT"]
+        environment = dict(os.environ, PGPASSWORD="fixture-admin")
+        args = ["psql", "-X", "-w", "-h", "127.0.0.1", "-p", port, "-U", "postgres", "-d", "fixture",
+                "-v", "ON_ERROR_STOP=1"]
+        def execute(sql):
+            subprocess.run(args, env=environment, input=sql, text=True,
+                           capture_output=True, check=True, timeout=5)
+        tables = {**collector.DB_TABLES,
+                  collector.RECOVERY_TABLE: ("", "leaseOwnerId", "leaseToken", "leaseExpiresAt"),
+                  "deployment_health_states": ("", "leaseOwnerId", "leaseToken", "leaseExpiresAt")}
+        queries = ["CREATE ROLE cloudpilot_reader LOGIN PASSWORD 'fixture-pass';"]
+        for table, (_, *columns) in tables.items():
+            definitions = ["status text NOT NULL", *[f'"{column}" text' for column in columns]]
+            queries.append(f"CREATE TABLE public.{table} ({', '.join(definitions)});")
+        queries.append("GRANT SELECT ON ALL TABLES IN SCHEMA public TO cloudpilot_reader;")
+        execute("\n".join(queries))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service = root / "service"
+            service.write_text("[cloudpilot-release-observer]\nhost=127.0.0.1\n"
+                               f"port={port}\ndbname=fixture\nuser=cloudpilot_reader\n")
+            password = root / "pass"
+            password.write_text(f"127.0.0.1:{port}:fixture:cloudpilot_reader:fixture-pass\n")
+            service.chmod(0o600)
+            password.chmod(0o600)
+            with patch.object(collector, "PG_SERVICE", service), patch.object(collector, "PG_PASS", password):
+                scope = {"expected_workloads": dict.fromkeys(list(collector.DB_TABLES)[:4], 0)}
+                self.assertEqual(set(collector.database_counts(scope).values()), {0})
+                self.assertEqual(set(collector.recovery_counts({}).values()), {0})
+                execute("INSERT INTO deployment_recovery_attempts (status) VALUES ('RUNNING');"
+                        "INSERT INTO deployment_outbox_events (status) VALUES ('PENDING');")
+                with self.assertRaisesRegex(collector.Refusal, "active-or-unknown-recovery"):
+                    collector.recovery_counts({})
+                with self.assertRaisesRegex(collector.Refusal, "unexpected-database-status"):
+                    collector.database_counts(scope)
+
+
+if __name__ == "__main__":
+    unittest.main()

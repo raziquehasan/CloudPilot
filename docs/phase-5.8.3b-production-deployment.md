@@ -133,7 +133,9 @@ During the approved window, have the assigned evidence owner collect outputs
 from the approved read-only observers and record their verdicts. For a gate
 requiring an observer, use its actual current output and record a private
 reference. Provisioning those observers and approval of their output are
-maintenance prerequisites. The automation ships no production observers.
+maintenance prerequisites. The Phase 5.8.3B.2 collectors cover the three drain gates. Review the
+[collector procedures and unresolved gates](phase-5.8.3b.2-production-evidence-reconciliation.md)
+before authorizing any observation or preparing a production retry.
 
 Use /var/lib/cloudpilot-release-evidence, a root-owned directory with mode
 0700. Publish each verdict atomically as a root-owned regular JSON file with

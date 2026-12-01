@@ -75,17 +75,27 @@ import sys
 import time
 
 path, gate, old_sha, new_sha, mode, max_age, docker_id, firewall_id = sys.argv[1:]
+def unique_dict(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        sys.exit(1)
+    return result
+
 with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
     info = os.fstat(file.fileno())
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600:
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1:
         sys.exit(1)
-    record = json.loads(file.read(4097))
+    raw = file.read(4097)
+    if len(raw) > 4096:
+        sys.exit(1)
+    record = json.loads(raw, object_pairs_hook=unique_dict)
 with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as boot:
     boot_id = boot.read().strip()
 expected = dict(gate=gate, old_sha=old_sha, new_sha=new_sha, mode=mode,
                 boot_id=boot_id, docker_invocation=docker_id, firewall_invocation=firewall_id,
                 verdict="pass")
-if any(record.get(key) != value for key, value in expected.items()):
+if set(record) != set(expected) | {"source", "observed_at", "reference"} or any(
+        record.get(key) != value for key, value in expected.items()):
     sys.exit(1)
 source = record.get("source")
 operator_gates = {"submission-barrier", "release-provenance", "identity-permissions"}
