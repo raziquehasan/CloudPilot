@@ -1,3 +1,4 @@
+import { requireMaintenanceAdmission } from "./maintenance-admission.js";
 import { createHash } from "node:crypto";
 import { Prisma, type PrismaClient } from "./generated/prisma/client.js";
 import type { HealthScope } from "./health-ownership.js";
@@ -288,6 +289,7 @@ async function reserveRecovery(
         const derived = await replayByKey(tx, idempotencyKey);
         if (derived) return { kind: "replay", attempt: derived };
       }
+      await requireMaintenanceAdmission(tx);
       const healthKey = { ...runtimeScope, generation: health.generation, version: health.version };
       const recent = await recentRecoveryAttempts(tx, scope, now);
       const unleased = { nextCheckAt: null, leaseOwnerId: null, leaseToken: null, leaseExpiresAt: null, version: { increment: 1 } };

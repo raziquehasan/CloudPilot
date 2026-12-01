@@ -1075,3 +1075,25 @@ model AlertEvaluationState {
   @@index([ruleId], map: "aes_rule_idx")
   @@map("alert_evaluation_states")
 }
+
+/// Global admission state. The migration enforces the singleton and epoch checks.
+model MaintenanceAdmission {
+  singleton Boolean @id @default(true)
+  open Boolean
+  epoch BigInt
+  closedAt DateTime @db.Timestamptz(6)
+  openedAt DateTime? @db.Timestamptz(6)
+
+  @@map("maintenance_admission")
+}
+
+model MaintenanceAdmissionAudit {
+  requestId String @id @db.Uuid
+  epoch BigInt @unique
+  open Boolean
+  operator String
+  reference String
+  changedAt DateTime @db.Timestamptz(6)
+
+  @@map("maintenance_admission_audit")
+}
