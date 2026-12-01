@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      DATABASE_URL: postgresql://fixture:fixture@127.0.0.1:1/cloudpilot_ci
+      REDIS_URL: redis://127.0.0.1:1
+      AWS_INVENTORY_ENABLED: 'false'
+      AWS_EC2_METADATA_DISABLED: 'true'
+      HEALTH_MONITORING_ENABLED: 'false'
+      MANUAL_RECOVERY_ENABLED: 'false'
+      AUTO_RECOVERY_ENABLED: 'false'
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: npm run db:generate
+
+      - name: Check database and queue types
+        run: |
+          npm run db:typecheck
+          npm run queue:typecheck
+
+      - name: Build internal workspace packages
+        run: |
+          npm run db:build
+          npm run queue:build
+          npm run build:runtime-packages
+
+      - name: Check worker and API types
+        run: |
+          npm run worker:typecheck
+          npm run typecheck -w @cloudpilot/api
+
+      - name: Run API unit tests
+        working-directory: apps/api
+        shell: bash
+        env:
+          NODE_ENV: test
+        run: |
+          tests=()
+          for file in test/*.test.ts; do
+            case "$file" in
+              test/deployment-api.test.ts|test/*-live.test.ts) continue ;;
+            esac
+            tests+=("$file")
+          done
+          node --import tsx --test "${tests[@]}"
+
+      - name: Build API for production
+        run: npm run build -w @cloudpilot/api
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify frontend types
+        run: |
+          npm exec -w web -- next typegen
+          npm exec -w web -- tsc --noEmit
+
+      - name: Build Next.js for production
+        run: npm run build -w web
