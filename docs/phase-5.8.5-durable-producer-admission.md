@@ -8,14 +8,15 @@ pins, or release evidence is part of this phase.
 
 | Producer | Behavior |
 | --- | --- |
-| API deployment creation | Existing PostgreSQL admission check, scoped request idempotency, and transactional deployment outbox remain in place. |
+| API deployment creation and deployment/build/runtime deployment jobs | Existing PostgreSQL admission check, scoped request idempotency, and transactional deployment outbox remain in place. `DeploymentOutboxPublisher` publishes only durable deployment outbox rows. |
 | Runtime start, stop, restart | API requires Idempotency-Key, persists the scoped action and initial dispatch row under the maintenance lock, and audits acceptance in that same transaction. Replay of the same action returns its original intent, including under CLOSED. A different action for the same key conflicts. One unresolved lifecycle intent per runtime is allowed. |
 | Manual recovery | Reservation, audit and dispatch intent commit together. The additive migration backfills dispatch for active MANUAL reservations. The relay repairs missing queue jobs and retries the deterministic recovery identity without waiting for another HTTP request. |
-| Automatic recovery | Existing gated reservation and worker-based deterministic publisher and repair remain independent. No feature is enabled. |
+| Automatic recovery | `auto-recovery-publisher.ts` publishes directly to the runtime Redis queue, but only after its deterministic recovery reservation has committed through the admission check. The worker reconciliation repairs missing jobs from that durable reservation. No feature is enabled. |
 | External cancellation | Existing scoped mutation of accepted work remains available. If the maintenance plan requires exclusive operator control, isolate the external cancel route. Existing worker cancellation settlement continues. |
 | Build, source, runtime execution, deployment and log publishers, health probes, readiness, settlement | Existing continuation paths remain available under CLOSED. The relay dispatches accepted rows without consulting OPEN. |
-| Diagnostics | Removed the unused direct API helper. The bundled CLI is explicitly a local fixture tool. It requires loopback, a fixture queue prefix and disposable opt-in. It still writes Redis directly and must be absent from production operator workflows or denied by credentials. |
-| Other direct writers | Privileged PostgreSQL/Redis users, root and Docker-equivalent users, host scripts, off-repository webhooks and alternate listeners must be inventoried and independently isolated. PostgreSQL advisory locks only coordinate participants. |
+| Diagnostics CLI | `packages/queue/src/diagnostic.ts` still submits directly to the diagnostic Redis queue. It refuses execution unless disposable opt-in, a loopback Redis host, and a `fixture-*` queue prefix are present. Keep the tool out of production operator workflows; its fixture guard is not a production authorization boundary. The diagnostic worker remains registered and will process jobs that an independently privileged writer places in its configured queue. |
+| Direct Redis writes outside queue submission | Worker registry heartbeats and log-distribution pub/sub are infrastructure/notification writes, not workload admission. They remain outside this barrier and require their own Redis command/key ACL review. |
+| Other direct workload writers | Alternate listeners, host scripts/webhooks, direct PostgreSQL and Redis clients, privileged database/Redis users, root, and Docker-equivalent users can bypass the protocol. Inventory and independently isolate each credential, listener and host path. PostgreSQL advisory locks only coordinate participating producers. |
 
 ## Transaction and failure boundaries
 
@@ -79,35 +80,49 @@ connections. Separate runtime credentials for those paths are not provisioned
 by this change. Demonstrate least privilege with the actual running binaries
 and queue script permissions before rollout.
 
-CI runs the migrations against disposable PostgreSQL fixtures and tests
-distinct role grants, PUBLIC denial, explicit closure, atomic rollback and
-scope idempotency, manual backfill, and one successful issuance transition.
-It rehearses containment of a legacy writer by proving the maintenance lock
-does not constrain it, then revoking that fixture writer's independent
-access while permitted actors retain coverage. Disposable Redis checks
-independent writer, worker and observer privileges and deterministic-key
-behavior. The Redis fixture is a privilege rehearsal using simple commands.
-It does not reproduce a full BullMQ ACL profile. API tests simulate failures
-before and after enqueue and worker tests exercise stable-state and restart
-evidence. Existing PostgreSQL concurrency tests cover multi-session close
-and in-flight settlement. A full process-kill rehearsal with the actual
-API, relay, worker, Redis and disposable Docker remains required. The legacy
-rehearsal models privilege containment and does not start either pinned binary.
+CI runs the migrations against disposable PostgreSQL and Redis fixtures.
+The PostgreSQL rehearsal connects as distinct LOGIN identities for API,
+worker, operator, publisher and observer; confirms no memberships or
+administrative attributes; checks effective grants and PUBLIC ACLs; and
+tests CLOSED bootstrap, explicit closure, transactional rollback, scoped
+idempotency, manual backfill, and worker/publisher/observer operation while
+closed. Existing maintenance-admission tests separately cover concurrent
+CLOSE and an in-flight admission, and the API publisher unit test simulates
+enqueue failures before and after the Redis enqueue acknowledgement.
+
+The rollback rehearsal creates two separate legacy writer identities,
+representing each pinned release, and demonstrates that each can bypass the
+admission function while its independent write grant exists. It then
+independently revokes both grants, verifies both writers are denied, and
+confirms permitted publisher/worker work continues. This is a disposable
+privilege-containment model, not an execution of either pinned production
+binary or proof that production credentials/listeners have those exact
+grants. Prove containment against the actual identities and ingress paths
+for both pins before any deployment or rollback.
+
+Disposable Redis checks separate publisher, worker, observer and legacy
+users, but use simple Redis commands rather than the complete BullMQ Lua,
+key-pattern, and data-structure profile. API tests simulate failures before
+and after enqueue and worker tests exercise stable-state and restart
+evidence. A full process-kill rehearsal with the actual API, relay, worker,
+Redis, and disposable Docker remains required.
 
 ## Bootstrap, rollback, evidence and GO
 
-Both pins need a separately approved maintenance barrier. Do not activate
-against a mixed population of old and new binaries. Independently isolate
-all legacy writers before any switch, verify already accepted legacy jobs
-have settled, and preserve readiness, accepted progression and operator
-rollback access. Rehearse with the exact proposed release and both rollback
-targets before approving a real rollout. Keep additive schema and durable
-audit during rollback. Close and verify admission on the new release, then
-settle all lifecycle and recovery rows or explicitly reconcile them before
-releasing a legacy worker. Do not rely on old workers to interpret new
-lifecycle queue payloads or honor closure. Prove external containment
-independently of database advisory locks throughout rollback to either pin.
-If that proof fails, rollback to those binaries remains NO-GO.
+Both pins need a separately approved maintenance barrier. Neither pin
+implements this admission protocol. Do not activate against a mixed
+population of old and new binaries. Independently isolate each legacy
+writer before any switch, verify already accepted legacy jobs have settled,
+and preserve readiness, accepted progression, and operator rollback access.
+Rehearse with the exact proposed release and each rollback target before
+approving a real rollout. Keep additive schema and durable audit during
+rollback. Close and verify admission on the new release, then settle all
+lifecycle and recovery rows or explicitly reconcile them before releasing a
+legacy worker. Do not rely on old workers to interpret new lifecycle queue
+payloads or honor closure. Prove external containment independently of
+database advisory locks for each pin, including actual database/Redis
+identities and all reachable listeners. If either pin is not contained,
+rollback to that binary remains NO-GO.
 
 Supplement the existing drain observations on any future release using this
 schema with aggregate counts of PENDING, ISSUING and REVIEW intents and due or
@@ -120,10 +135,12 @@ this change.
 GO also requires the nine deployment gates, trusted release provenance,
 authoritative effective configuration, identity and filesystem review,
 dependency and metadata firewall evidence, enforceable submission closure,
-and the three current drain observations. Reconcile historical integrity
+and the three current drain observations. The fixture-role rehearsal does
+not satisfy per-pin production containment, effective production privilege
+review, or process-kill/BullMQ ACL proof. Reconcile historical integrity
 separately from current relational consistency. Require signed approval for
-maintenance, rollback and reopening. Until all proof obligations are met,
-preserve the existing pins and incident evidence.
+maintenance, rollback, and reopening. Until every proof obligation is met,
+preserve the existing pins and incident evidence; production remains NO-GO.
 
 - [5.8.4 admission and observer runbook](phase-5.8.4-durable-maintenance-admission.md)
 - [5.8.3B.5 producer and rollback inventory](phase-5.8.3b.5-record-reconciliation-and-barrier-rollout.md)

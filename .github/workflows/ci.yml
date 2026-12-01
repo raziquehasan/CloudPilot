@@ -190,7 +190,7 @@ jobs:
           sudo env CLOUDPILOT_DISPOSABLE_FIXTURE=yes FIXTURE_POSTGRES_PORT="$FIXTURE_POSTGRES_PORT" \
             python3 -B infrastructure/aws/cloudpilot-maintenance-admission.test.py -v
 
-      - name: Rehearse durable dispatch and legacy writer containment on disposable services
+      - name: Rehearse five-identity dispatch and dual-pin containment on disposable services
         env:
           FIXTURE_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
           FIXTURE_REDIS_PORT: ${{ job.services.redis.ports[6379] }}
