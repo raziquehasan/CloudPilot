@@ -74,11 +74,11 @@ def verify_private_file(info):
             and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1, "unsafe-private-file")
 
 
-def run(args, input_text=None, extra_env=None):
+def run(args, input_text=None, extra_env=None, *, deadline=8):
     try:
         result = subprocess.run(
             args, input=input_text, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env={**ENVIRONMENT, **(extra_env or {})}, text=True, timeout=8, check=True,
+            env={**ENVIRONMENT, **(extra_env or {})}, text=True, timeout=deadline, check=True,
         )
     except subprocess.TimeoutExpired:
         raise Refusal("observer-timeout") from None
@@ -237,7 +237,7 @@ def lease_sql(table, columns):
     return f"SELECT '{table}.leases', count(*) FROM public.{table} WHERE {condition};"
 
 
-def postgres(sql):
+def postgres_target():
     verify_private_file(PG_PASS.lstat())
     service = configparser.ConfigParser(interpolation=None, strict=True)
     with os.fdopen(os.open(PG_SERVICE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), encoding="ascii") as file:
@@ -254,6 +254,16 @@ def postgres(sql):
             and 1 <= int(target["port"]) <= 65535
             and all(re.fullmatch(REFER, target[key]) for key in ("dbname", "user")),
             "invalid-postgres-service")
+    return target
+
+
+def postgres_environment(target):
+    return {"PGHOST": target["host"], "PGPORT": target["port"], "PGDATABASE": target["dbname"],
+            "PGUSER": target["user"], "PGPASSFILE": str(PG_PASS), "PGCONNECT_TIMEOUT": "3"}
+
+
+def postgres(sql):
+    target = postgres_target()
     prologue = """BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL statement_timeout = '3000ms';
 SET LOCAL lock_timeout = '1000ms';
@@ -264,8 +274,7 @@ SELECT 'primary', CASE WHEN pg_is_in_recovery() THEN 0 ELSE 1 END;
 """
     output = run(["psql", "-X", "-w", "-q", "-A", "-t", "-F", "|", "-v", "ON_ERROR_STOP=1"],
                  prologue + sql + "\nCOMMIT;\n",
-                 {"PGHOST": target["host"], "PGPORT": target["port"], "PGDATABASE": target["dbname"],
-                  "PGUSER": target["user"], "PGPASSFILE": str(PG_PASS), "PGCONNECT_TIMEOUT": "3"})
+                 postgres_environment(target))
     rows = {}
     for line in output.splitlines():
         key, separator, count = line.partition("|")

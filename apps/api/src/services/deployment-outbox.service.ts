@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { Prisma, prisma } from "@cloudpilot/database";
+import { Prisma, prisma, requireMaintenanceAdmission } from "@cloudpilot/database";
 import {
   QueueManager,
   type BuildJob,
@@ -65,6 +65,7 @@ export async function createDeploymentWithOutbox(
   },
 ) {
   const deploymentId = randomUUID();
+  await requireMaintenanceAdmission(tx);
   const jobId = QueueManager.deterministicJobId("deployment", [deploymentId]);
   const deployment = await tx.deployment.create({
     data: {

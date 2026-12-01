@@ -1,4 +1,4 @@
-import { prisma } from "@cloudpilot/database";
+import { MaintenanceAdmissionUnavailable, prisma } from "@cloudpilot/database";
 
 import { randomUUID } from "node:crypto";
 
@@ -1022,6 +1022,10 @@ async function createDeployment(
       },
     });
   } catch (error) {
+    if (error instanceof MaintenanceAdmissionUnavailable) {
+      sendError(res, 503, "ADMISSION_UNAVAILABLE", "Workload admission is unavailable. Retry with the same Idempotency-Key.");
+      return;
+    }
     // ==============================================
     // Recover concurrent unique-key conflicts
     // ==============================================
