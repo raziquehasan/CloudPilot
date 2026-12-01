@@ -128,3 +128,39 @@ jobs:
       - name: Test a synthetic service on the disposable runner systemd
         if: success() || failure()
         run: sudo bash infrastructure/aws/cloudpilot-release.systemd-test.sh --disposable-systemd-vm
+
+  evidence-collectors:
+    name: Evidence collectors
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: fixture-admin
+          POSTGRES_DB: fixture
+        ports:
+          - 5432/tcp
+        options: --health-cmd "pg_isready -U postgres -d fixture" --health-interval 5s --health-timeout 3s --health-retries 12
+      redis:
+        image: redis:7.4
+        ports:
+          - 6379/tcp
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Ensure local PostgreSQL and Redis clients are present
+        run: |
+          if ! command -v psql >/dev/null || ! command -v redis-cli >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client redis-tools
+          fi
+      - name: Test evidence collectors and disposable data services
+        env:
+          FIXTURE_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+          FIXTURE_REDIS_PORT: ${{ job.services.redis.ports[6379] }}
+        run: |
+          sudo env CLOUDPILOT_DISPOSABLE_FIXTURE=yes FIXTURE_POSTGRES_PORT="$FIXTURE_POSTGRES_PORT" \
+            FIXTURE_REDIS_PORT="$FIXTURE_REDIS_PORT" python3 -B infrastructure/aws/cloudpilot-release-evidence.test.py -v
