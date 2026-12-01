@@ -171,3 +171,10 @@ jobs:
         run: |
           sudo env CLOUDPILOT_DISPOSABLE_FIXTURE=yes FIXTURE_POSTGRES_PORT="$FIXTURE_POSTGRES_PORT" \
             python3 -B infrastructure/aws/cloudpilot-release-verify.test.py -v
+
+      - name: Test record reconciliation against disposable PostgreSQL
+        env:
+          FIXTURE_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          env CLOUDPILOT_DISPOSABLE_FIXTURE=yes FIXTURE_POSTGRES_PORT="$FIXTURE_POSTGRES_PORT" \
+            python3 -B infrastructure/aws/cloudpilot-record-reconciliation.test.py -v
