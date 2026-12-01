@@ -16,7 +16,7 @@ step=initialization
 transaction=no
 
 fail() {
-  printf 'NO-GO [%s]\n' "$step"  >&3
+  printf 'NO-GO [%s%s]\n' "${mode:+$mode/}" "$step"  >&3
   if [[ $transaction == yes ]]; then
     printf 'Keep submissions blocked. Verify systemd jobs have settled and follow the rollback runbook.\n'  >&3
   fi
@@ -48,23 +48,163 @@ ask() {
   [[ $entered == "$1" ]] || fail
 }
 
+check_evidence() {
+  local phase=$1 directory=/var/lib/cloudpilot-release-evidence gate max_age
+  local -a gates
+  case $phase in
+    release)
+      gates=(release-provenance effective-flags identity-permissions dependency-health metadata-firewall)
+      max_age=900
+      ;;
+    drain)
+      gates=(submission-barrier queue-drain database-outbox-drain recovery-drain)
+      max_age=120
+      ;;
+    *) fail ;;
+  esac
+  step="evidence-directory"
+  [[ -d $directory && ! -L $directory && $(stat -c "%u:%a" "$directory") == 0:700 ]] || fail
+  for gate in "${gates[@]}"; do
+    step="evidence-$gate"
+    python3 -I -c '
+import json
+import os
+import re
+import stat
+import sys
+import time
+
+path, gate, old_sha, new_sha, mode, max_age, docker_id, firewall_id = sys.argv[1:]
+with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+    info = os.fstat(file.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600:
+        sys.exit(1)
+    record = json.loads(file.read(4097))
+with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as boot:
+    boot_id = boot.read().strip()
+expected = dict(gate=gate, old_sha=old_sha, new_sha=new_sha, mode=mode,
+                boot_id=boot_id, docker_invocation=docker_id, firewall_invocation=firewall_id,
+                verdict="pass")
+if any(record.get(key) != value for key, value in expected.items()):
+    sys.exit(1)
+source = record.get("source")
+operator_gates = {"submission-barrier", "release-provenance", "identity-permissions"}
+if source != "observer" and (source != "operator-attestation" or gate not in operator_gates):
+    sys.exit(1)
+timestamp = record.get("observed_at")
+reference = record.get("reference")
+if type(timestamp) is not int or not 0 <= time.time() - timestamp <= int(max_age):
+    sys.exit(1)
+if not isinstance(reference, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", reference):
+    sys.exit(1)
+' "$directory/$gate.json" "$gate" "$old_sha" "$new_sha" "$mode" "$max_age" \
+      "$docker_invocation" "$firewall_invocation" || fail
+  done
+}
+
 no_jobs() {
   local jobs
   jobs=$(ctl list-jobs --no-legend --plain) || return 1
   [[ -z $jobs || $jobs == "No jobs running." ]]
 }
 
-# Compare privileged settings without writing their contents to disk.
-settings_digest() {
-  ctl show "$1" -p FragmentPath -p User -p Group -p SupplementaryGroups \
-    -p EnvironmentFiles -p PassEnvironment -p UnsetEnvironment \
-    -p ExecStartPre -p ExecStart -p ExecStartPost -p ExecStop -p ExecStopPost \
-    -p Requires -p Wants -p After -p Before -p BindsTo -p PartOf \
-    -p NoNewPrivileges -p StateDirectory -p StateDirectoryMode -p UMask \
-    -p Restart -p KillMode -p KillSignal -p TimeoutStartUSec -p TimeoutStopUSec |
-    # These Exec properties also contain per-invocation status fields.
-    sed -E 's/; (start_time|stop_time|pid|code|status)=[^;}]*//g' |
-    sha256sum | cut -d ' ' -f1
+# Keep the allowlist explicit. WorkingDirectory is checked separately.
+settings_fingerprints() {
+  local unit=$1 object service=org.freedesktop.systemd1
+  local -a properties=(
+    FragmentPath User Group SupplementaryGroups DynamicUser Type
+    Environment EnvironmentFiles PassEnvironment UnsetEnvironment ExecSearchPath
+    Requires Wants After Before BindsTo PartOf Requisite Conflicts Upholds
+    RequiresMountsFor OnFailure OnSuccess PropagatesReloadTo PropagatesStopTo
+    NoNewPrivileges StateDirectory StateDirectoryMode UMask
+    ProtectSystem ProtectHome PrivateTmp PrivateDevices PrivateNetwork
+    CapabilityBoundingSet AmbientCapabilities RestrictAddressFamilies
+    SystemCallFilter ReadWritePaths ReadOnlyPaths InaccessiblePaths
+    Restart RestartUSec KillMode KillSignal TimeoutStartUSec TimeoutStopUSec
+  )
+  local -a commands=(ExecConditionEx ExecStartPreEx ExecStartEx ExecStartPostEx
+    ExecReloadEx ExecStopEx ExecStopPostEx)
+  local interface
+  object="/org/freedesktop/systemd1/unit/${unit//-/_2d}"
+  object="${object//./_2e}"
+  (
+    for interface in Unit Service; do
+      bounded 8s busctl --system --json=short call "$service" "$object" \
+        org.freedesktop.DBus.Properties GetAll s "$service.$interface" || exit 1
+    done
+  ) | python3 -I -c '
+import hashlib
+import hmac
+import json
+import sys
+
+with open(sys.argv[1], encoding="ascii") as key_file:
+    key = bytes.fromhex(key_file.read().strip())
+if len(key) != 32:
+    raise ValueError("invalid fingerprint key")
+override = sys.argv[2]
+release_roots = set(sys.argv[3:5])
+expected = set(sys.argv[5:])
+dependencies = set("Requires Wants After Before BindsTo PartOf Requisite Conflicts Upholds RequiresMountsFor OnFailure OnSuccess PropagatesReloadTo PropagatesStopTo".split())
+properties = {}
+for line in sys.stdin:
+    reply = json.loads(line)
+    if reply["type"] != "a{sv}" or len(reply["data"]) != 1:
+        raise ValueError("unexpected properties signature")
+    properties.update(reply["data"][0])
+settings = {}
+for name in expected:
+    entry = properties[name]
+    value = entry["data"]
+    if name.endswith("Ex"):
+        if entry["type"] != "a(sasasttttuii)" or not isinstance(value, list):
+            raise ValueError("unexpected command signature")
+        commands = []
+        for command in value:
+            if len(command) != 10:
+                raise ValueError("unexpected command record")
+            # The tail holds four timestamps, PID, exit code and exit status.
+            path, argv, flags = command[:3]
+            commands.append([path, argv, sorted(flags)])
+        value = commands
+    elif name in dependencies:
+        if entry["type"] != "as":
+            raise ValueError("unexpected dependency signature")
+        value = set(value)
+        if name == "RequiresMountsFor":
+            # systemd adds WorkingDirectory itself as a mount path requirement.
+            # Source hashes still protect explicit directives and Requires/After
+            # must retain the resolved mount-unit edges.
+            value -= release_roots
+        value = sorted(value)
+    settings[name] = value
+
+# Cover directives outside the effective-property allowlist and keep drop-in
+# precedence. Only the already ownership-checked transaction override is ignored.
+sources = [settings["FragmentPath"], *properties["DropInPaths"]["data"]]
+settings["UnitSources"] = []
+for path in sources:
+    if path != override:
+        with open(path, "rb") as source:
+            settings["UnitSources"].append([path, hashlib.file_digest(source, "sha256").hexdigest()])
+for name, value in sorted(settings.items()):
+    payload = json.dumps([name, value], ensure_ascii=True, separators=(",", ":"))
+    print(name, hmac.new(key, payload.encode(), hashlib.sha256).hexdigest())
+' "$state/fingerprint-key" "$(override "$unit")" "$old" "$new" "${properties[@]}" "${commands[@]}"
+}
+
+verify_settings() {
+  local unit=$1 current expected changed
+  current=$(settings_fingerprints "$unit") || fail
+  expected=$(<"$state/$unit.settings")
+  if [[ $current != "$expected" ]]; then
+    changed=$(printf '%s\n' "$current" | awk '
+      NR == FNR { saved[$1]=$2; next }
+      saved[$1] != $2 { print $1 }
+    ' "$state/$unit.settings" -)
+    printf 'Configuration mismatch [%s] properties: %s\n' "$unit" "${changed//$'\n'/ }" >&3
+    fail
+  fi
 }
 
 git_read() {
@@ -111,15 +251,34 @@ health() {
   [[ $code == 200 ]]
 }
 
+wait_health() {
+  local url=$1 attempt
+  for ((attempt=1; attempt<=12; attempt++)); do
+    health "$url" && return 0
+    if (( attempt < 12 )); then sleep 2; fi
+  done
+  return 1
+}
+
 stop_units() {
   local unit status group
   no_jobs || fail
   for unit in "${stop_order[@]}"; do
     step="stop $unit"
     group=$(property "$unit" ControlGroup)
-    if [[ $mode == rollback && $(property "$unit" ActiveState) == failed && $(property "$unit" MainPID) == 0 ]]; then
-      empty_cgroup "$group" || fail
-      continue
+    status=$(property "$unit" ActiveState)
+    if [[ $mode == rollback ]]; then
+      case $status in
+        inactive|failed)
+          [[ $(property "$unit" MainPID) == 0 ]] || fail
+          empty_cgroup "$group" || fail
+          continue
+          ;;
+        active)
+          verify_settings "$unit"
+          ;;
+        *) fail ;;
+      esac
     fi
     bounded 150s systemctl --job-mode=fail stop "$unit" >/dev/null
     [[ $(property "$unit" ActiveState) == inactive && $(property "$unit" MainPID) == 0 ]] || fail
@@ -138,19 +297,25 @@ empty_cgroup() {
     bounded 5s grep -Fxq 'populated 0' "/sys/fs/cgroup$group/cgroup.events"
 }
 
+dependencies_unchanged() {
+  [[ $(property docker.service ActiveState) == active &&
+     $(property docker.service InvocationID) == "$docker_invocation" &&
+     $(property cloudpilot-metadata-early.service ActiveState) == active &&
+     $(property cloudpilot-metadata-early.service InvocationID) == "$firewall_invocation" ]]
+}
+
 start_units() {
   local root=$1 unit
   for unit in "${start_order[@]}"; do
     step="start $unit"
-    [[ $(property docker.service ActiveState) == active && \
-       $(property docker.service InvocationID) == "$docker_invocation" && \
-       $(property cloudpilot-metadata-early.service ActiveState) == active ]] || fail
+    dependencies_unchanged || fail
     [[ $(property "$unit" ActiveState) =~ ^(inactive|failed)$ ]] || fail
     bounded 150s systemctl --job-mode=fail start "$unit" >/dev/null
     live_unit "$unit" "$root" || fail
+    step="readiness $unit"
     case $unit in
-      cloudpilot-api.service) health http://127.0.0.1:8000/api/v1/health/ready || fail ;;
-      cloudpilot-web.service) health http://127.0.0.1:3000/ || fail ;;
+      cloudpilot-api.service) wait_health http://127.0.0.1:8000/api/v1/health/ready || fail ;;
+      cloudpilot-web.service) wait_health http://127.0.0.1:3000/ || fail ;;
     esac
   done
   no_jobs || fail
@@ -160,19 +325,23 @@ start_units() {
 verify_config() {
   local root=$1 unit
   for unit in "${units[@]}"; do
+    step="verify-working-directory $unit"
     [[ $(property "$unit" LoadState) == loaded && $(property "$unit" NeedDaemonReload) == no && \
        $(property "$unit" WorkingDirectory) == "$root" ]] || fail
-    [[ $(settings_digest "$unit") == "$(<"$state/$unit.settings")" ]] || fail
+    step="verify-settings $unit"
+    verify_settings "$unit"
   done
 }
 
 check_state() {
+  step=verify-transaction
   local unit path expected
   [[ -d $state && ! -L $state && $(stat -c '%u:%a' "$state") == 0:700 ]] || fail
-  for expected in prepared release.conf docker-invocation "${units[@]/%/.settings}"; do
+  for expected in prepared release.conf docker-invocation firewall-invocation fingerprint-key "${units[@]/%/.settings}"; do
     [[ -f $state/$expected && ! -L $state/$expected && \
        $(stat -c '%u:%a' "$state/$expected") == 0:600 ]] || fail
   done
+  [[ $(<"$state/prepared") == fingerprint-v2 ]] || fail
   printf '[Service]\nWorkingDirectory=%s\n' "$new" | cmp -s - "$state/release.conf" || fail
   for unit in "${units[@]}"; do
     path=$(override "$unit")
@@ -193,6 +362,7 @@ esac
 
 # Lock the existing directory inode without creating a lock file in preflight.
 exec 9</var/lib
+step='transaction-lock'
 flock -n 9 || fail
 step=systemd-job-baseline
 no_jobs || fail
@@ -200,11 +370,13 @@ step=dependency-baseline
 [[ $(property docker.service ActiveState) == active && \
    $(property cloudpilot-metadata-early.service ActiveState) == active ]] || fail
 docker_invocation=$(property docker.service InvocationID)
-[[ $docker_invocation =~ ^[0-9a-f]{32}$ ]] || fail
+firewall_invocation=$(property cloudpilot-metadata-early.service InvocationID)
+[[ $docker_invocation =~ ^[0-9a-f]{32}$ && $firewall_invocation =~ ^[0-9a-f]{32}$ ]] || fail
 
 if [[ $mode != rollback ]]; then
   step=release-preconditions
   [[ ! -e $state && ! -L $state ]] || fail
+  check_evidence release
   ask RELEASE-REVIEWED 'Confirm the private provenance, configuration, service access and dependency evidence in the runbook.'
   check_stage
   for unit in "${units[@]}"; do
@@ -225,17 +397,38 @@ if [[ $mode != rollback ]]; then
   for unit in "${units[@]}"; do live_unit "$unit" "$old" || fail; done
   check_stage
 
+  check_evidence release
+  check_evidence drain
   step=record-transaction
   transaction=yes
   mkdir -m 0700 -- "$state"
   printf '[Service]\nWorkingDirectory=%s\n' "$new" >"$state/release.conf"
-  for unit in "${units[@]}"; do settings_digest "$unit" >"$state/$unit.settings"; done
+  python3 -I -c 'import secrets; print(secrets.token_hex(32))' >"$state/fingerprint-key"
+  for unit in "${units[@]}"; do
+    step="record-settings $unit"
+    settings_fingerprints "$unit" >"$state/$unit.settings"
+  done
+  step=record-prepared
   printf '%s\n' "$docker_invocation" >"$state/docker-invocation"
-  touch -- "$state/prepared"
+  printf '%s\n' "$firewall_invocation" >"$state/firewall-invocation"
+  printf 'fingerprint-v2\n' >"$state/prepared"
+  sync -f "$state"
+  check_state
+  check_evidence drain
+  step=record-interruption
+  dependencies_unchanged || fail
+  touch -- "$state/interruption-started"
+  sync -f "$state"
 
   stop_units
-  step=install-release-overrides
-  for unit in "${units[@]}"; do ln -T -- "$state/release.conf" "$(override "$unit")"; done
+  for unit in "${units[@]}"; do
+    step="install-override $unit"
+    path=$(override "$unit")
+    safe_override_dir "${path%/*}" || fail
+    ln -T -- "$state/release.conf" "$path"
+  done
+  check_state
+  step=deploy-daemon-reload
   ctl daemon-reload >/dev/null
   verify_config "$new"
   start_units "$new"
@@ -243,29 +436,47 @@ if [[ $mode != rollback ]]; then
   ask NEW-HEALTH-VERIFIED 'Confirm the private post-start worker, dependency, flag, firewall and workload evidence.'
   for unit in "${units[@]}"; do live_unit "$unit" "$new" || fail; done
   no_jobs || fail
+  dependencies_unchanged || fail
   printf 'Staged release verified. Keep the transaction directory for rollback. Reopen submissions only as approved.\n'
 else
   step=rollback-preconditions
   [[ ! -e $state/rollback-verified && ! -L $state/rollback-verified ]] || fail
   transaction=yes
   check_state
-  [[ -f $state/docker-invocation && "$(<"$state/docker-invocation")" == "$docker_invocation" ]] || fail
+  step=rollback-baseline
+  [[ $(<"$state/docker-invocation") == "$docker_invocation" &&
+     $(<"$state/firewall-invocation") == "$firewall_invocation" ]] || fail
+  if [[ ! -e $state/interruption-started && ! -L $state/interruption-started ]]; then
+    step=rollback-before-interruption
+    for unit in "${units[@]}"; do
+      path=$(override "$unit")
+      [[ ! -e $path && ! -L $path ]] || fail
+      live_unit "$unit" "$old" || fail
+    done
+    verify_config "$old"
+    printf 'Original service configuration and processes verified. No interruption was recorded. Retain transaction evidence.\n'
+    exit 0
+  fi
+  [[ -f $state/interruption-started && ! -L $state/interruption-started &&
+     $(stat -c "%u:%a" "$state/interruption-started") == 0:600 ]] || fail
   [[ $(git_read "$old" rev-parse --verify HEAD) == "$old_sha" ]] || fail
   ask ROLLBACK-DRAIN-VERIFIED 'Confirm ingress remains blocked, workloads are drained, jobs have settled, and the old release is safe to start.'
   ask ROLLBACK-b41e226 'Confirm production interruption to restore the existing release.'
   check_state
-  for unit in "${units[@]}"; do
-    [[ $(settings_digest "$unit") == "$(<"$state/$unit.settings")" ]] || fail
-  done
+  check_evidence release
+  check_evidence drain
+  step=rollback-dependencies
+  dependencies_unchanged || fail
   stop_units
-  step=remove-owned-overrides
   for unit in "${units[@]}"; do
+    step="rollback-remove-override $unit"
     path=$(override "$unit")
     if [[ -e $path || -L $path ]]; then
       [[ ! -L $path && $path -ef $state/release.conf ]] || fail
       rm -- "$path"
     fi
   done
+  step=rollback-daemon-reload
   ctl daemon-reload >/dev/null
   verify_config "$old"
   start_units "$old"
@@ -273,6 +484,7 @@ else
   ask OLD-HEALTH-VERIFIED 'Confirm old worker, dependency, flag, firewall and workload evidence before completing rollback.'
   for unit in "${units[@]}"; do live_unit "$unit" "$old" || fail; done
   no_jobs || fail
+  dependencies_unchanged || fail
   step=record-verified-rollback
   touch -- "$state/rollback-verified"
   printf 'Rollback verified. Keep submissions blocked until the owner approves reopening.\n'

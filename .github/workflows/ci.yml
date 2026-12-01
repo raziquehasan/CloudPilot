@@ -41,6 +41,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Run existing readiness tests
+        run: node --test infrastructure/aws/startup-readiness/readiness.test.mjs
+
       - name: Generate Prisma client
         run: npm run db:generate
 
@@ -105,3 +108,23 @@ jobs:
 
       - name: Build Next.js for production
         run: npm run build -w web
+
+  deployment-regression:
+    name: Deployment regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate shell scripts
+        run: |
+          bash -n infrastructure/aws/cloudpilot-release.sh
+          bash -n infrastructure/aws/cloudpilot-release.systemd-test.sh
+          shellcheck infrastructure/aws/cloudpilot-release.sh infrastructure/aws/cloudpilot-release.systemd-test.sh
+      - name: Run deployment fixtures
+        if: success() || failure()
+        run: sudo python3 infrastructure/aws/cloudpilot-release.test.py -v
+      - name: Test a synthetic service on the disposable runner systemd
+        if: success() || failure()
+        run: sudo bash infrastructure/aws/cloudpilot-release.systemd-test.sh --disposable-systemd-vm

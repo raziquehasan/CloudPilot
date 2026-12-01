@@ -1,7 +1,9 @@
 # Phase 5.8.3B â€” Controlled production release and rollback
 
-This runbook prepares a future maintenance window. The deployment script was
-reviewed offline. Host access, dry-run execution on EC2, activation and rollback
+This runbook prepares a future maintenance window. Review the
+[incident and hardening record](phase-5.8.3b.1-deployment-incident-and-hardening.md)
+before staging a retry. Preserve and reconcile the existing failed transaction
+through the separate operator review documented there. Host access, dry-run execution on EC2, activation and rollback
 each require authorized operators and scope. This procedure makes no AWS or
 IMDS calls and uses the already-built release.
 
@@ -118,6 +120,59 @@ maintenance decision.
   submissions had been reopened, reapply the barrier and reacquire fresh
   drain evidence before any rollback interruption.
 
+## Evidence records and operator authorization
+
+The automation independently checks Git revisions, tracked release status,
+artifact presence, service identity and launch directory, local HTTP readiness
+during activation, and continuity of the Docker and early metadata firewall
+unit invocations. It checks the scope, freshness, ownership and format of
+external evidence records. It does not independently query the submission
+controls, database, Redis, effective application flags or firewall rules.
+
+During the approved window, have the assigned evidence owner collect outputs
+from the approved read-only observers and record their verdicts. For a gate
+requiring an observer, use its actual current output and record a private
+reference. Provisioning those observers and approval of their output are
+maintenance prerequisites. The automation ships no production observers.
+
+Use /var/lib/cloudpilot-release-evidence, a root-owned directory with mode
+0700. Publish each verdict atomically as a root-owned regular JSON file with
+mode 0600 named <gate>.json. The records contain no raw configuration,
+credentials, queries or workload identifiers. Each JSON object requires these fields.
+
+| Field | Required value |
+| --- | --- |
+| gate | Exact gate in the table below |
+| mode | preflight, deploy or rollback for the operation being authorized |
+| old_sha, new_sha | The full existing and staged commits pinned above |
+| boot_id | Current /proc/sys/kernel/random/boot_id |
+| docker_invocation, firewall_invocation | Current systemd InvocationID for docker.service and cloudpilot-metadata-early.service |
+| observed_at | Unix seconds when the source made the observation, as a JSON integer |
+| verdict | pass |
+| source | observer or operator-attestation, as allowed below |
+| reference | Private evidence reference of 1–128 letters, digits, dots, underscores or hyphens, starting with a letter or digit |
+
+| Gate | Accepted source | Maximum age |
+| --- | --- | --- |
+| release-provenance | Observer or operator attestation with trusted manifest and reviewed artifact hashes | 15 minutes |
+| effective-flags | Observer of resolved deployed configuration, including overrides and defaults | 15 minutes |
+| identity-permissions | Observer or operator attestation based on checks under each service identity | 15 minutes |
+| dependency-health | Observer of actual PostgreSQL and Redis health | 15 minutes |
+| metadata-firewall | Passive observer of the effective metadata firewall protections | 15 minutes |
+| submission-barrier | Observer or operator attestation with enforcement evidence for every producer | 2 minutes |
+| queue-drain | Observer of all applicable queues and states | 2 minutes |
+| database-outbox-drain | Observer of authoritative counts, leases and durable outbox state | 2 minutes |
+| recovery-drain | Observer of recovery operations and leases | 2 minutes |
+
+Publish fresh verdicts for the selected mode. Preflight requires the first five
+records. Deploy and rollback require all nine prior to interruption. Keep the
+barrier enforced and the evidence current through the final confirmation.
+An operator attestation references independent evidence and carries the owner's
+approval. An observer record references a machine observation, and its
+provenance relies on the approved collector and evidence owner. A zero TCP
+connection count is insufficient for the submission barrier. An absent
+variable is insufficient for the effective-flags gate.
+
 ## Transfer and execute after approval
 
 Run these from Bash at the repository root and supply the approved SSH alias
@@ -144,33 +199,33 @@ Confirm the destination is unused before the authorized installation.
 
 ```bash
 sha256sum "$HOME/cloudpilot-5.8.3b-transfer/cloudpilot-release.sh"
-sudo test ! -e /usr/local/libexec/cloudpilot/cloudpilot-release-5.8.3b.sh &&
-sudo test ! -L /usr/local/libexec/cloudpilot/cloudpilot-release-5.8.3b.sh &&
+sudo test ! -e /usr/local/libexec/cloudpilot/cloudpilot-release-5.8.3b1.sh &&
+sudo test ! -L /usr/local/libexec/cloudpilot/cloudpilot-release-5.8.3b1.sh &&
 sudo install -o root -g root -m 0700 \
   "$HOME/cloudpilot-5.8.3b-transfer/cloudpilot-release.sh" \
-  /usr/local/libexec/cloudpilot/cloudpilot-release-5.8.3b.sh &&
-sudo sha256sum /usr/local/libexec/cloudpilot/cloudpilot-release-5.8.3b.sh
+  /usr/local/libexec/cloudpilot/cloudpilot-release-5.8.3b1.sh &&
+sudo sha256sum /usr/local/libexec/cloudpilot/cloudpilot-release-5.8.3b1.sh
 ```
 
 Compare the installed digest to the approved local digest before invoking the script.
 
 ```bash
-sudo env -i TERM="$TERM" /bin/bash /usr/local/libexec/cloudpilot/cloudpilot-release-5.8.3b.sh preflight
+sudo env -i TERM="$TERM" /bin/bash /usr/local/libexec/cloudpilot/cloudpilot-release-5.8.3b1.sh preflight
 ```
 
-Preflight reads the release and unit baseline, and takes a nonblocking lock
+Preflight reads the release, evidence records and unit baseline, and takes a nonblocking lock
 on an existing directory descriptor. It sends no HTTP health request and
 creates no deployment state. It cannot prove drain or live configuration.
 For activation, obtain all gates, block submissions, prove drain and run:
 
 ```bash
-sudo env -i TERM="$TERM" /bin/bash /usr/local/libexec/cloudpilot/cloudpilot-release-5.8.3b.sh deploy
+sudo env -i TERM="$TERM" /bin/bash /usr/local/libexec/cloudpilot/cloudpilot-release-5.8.3b1.sh deploy
 ```
 
 The final interruption token is DEPLOY-9bf5b11. The script records a private
-transaction in /var/lib/cloudpilot-release-5.8.3b, stops web then API then
+versioned transaction in /var/lib/cloudpilot-release-5.8.3b, stops web then API then
 worker, installs only the working-directory overrides, reloads systemd, and
-verifies working directories and selected protected settings before starting
+verifies working directories, protected properties and unit sources before starting
 API, web and worker. API stops its deployment outbox publisher and has a
 10-second shutdown deadline. The worker handles SIGTERM, aborts reconciliation
 and other background tasks, closes consumers and Redis, and has a 30-second
@@ -184,8 +239,9 @@ and no degraded dependencies. Systemd active is insufficient. Review bounded
 logs privately or use approved sanitized signals. Recheck effective flags,
 workload restriction, unchanged Docker daemon and container identities,
 PostgreSQL/Redis health, metadata firewall protections, queue and durable
-workload baselines, and listener ownership. The script checks loopback HTTP
-200 with body discarded, current service identities and working directories.
+workload baselines, and listener ownership. The script polls each API and web loopback endpoint up to 12 times with a
+two-second interval and a five-second HTTP timeout per attempt. It discards
+response bodies and checks current service identities and working directories.
 Enter NEW-HEALTH-VERIFIED only after all post-start checks pass. Retain the
 transaction state. Reopen submissions only on owner approval.
 
@@ -198,19 +254,23 @@ cancel the systemd transaction. If pending jobs, unexpected surviving unit
 processes, an unowned override, dependency or firewall drift, or a failed
 old-release compatibility check remain, escalate before attempting rollback.
 
-The deployment script records its baseline before the first stop. Each
-release override is linked to the private transaction payload without
-overwriting existing files. Rollback checks the transaction file ownership,
-permissions, payload and selected systemd settings before stopping units.
-It removes only the owned links, so it can
-recover a partly applied or partly removed set. If setup was interrupted
-before the prepared marker and no service or override change occurred,
-have the service owner verify that state before archiving incomplete
-transaction records. Unexpected edits to unit configuration require
-owner-led recovery. Preserve the old checkout and OAuth patch.
+The deployment script records a root-only versioned baseline before writing
+the interruption marker. Each override is a hard link to a private transaction
+payload. Rollback checks the transaction, dependency invocations and ownership
+of every target. It verifies active units before invoking their stop commands
+and checks inactive and failed units for residual processes. It removes only
+owned links, reloads systemd, and verifies the original directory and saved
+configuration before starting any service. This order also supports replay
+after a partially installed or partially removed set of links.
+
+If the transaction was prepared and interruption never began, rollback can
+verify the original running configuration without stopping it. An incomplete
+or legacy transaction requires owner-led evidence reconciliation. A foreign
+override, altered source files or a fingerprint mismatch after rollback reload
+requires owner-led recovery. Preserve the old checkout and OAuth patch.
 
 ```bash
-sudo env -i TERM="$TERM" /bin/bash /usr/local/libexec/cloudpilot/cloudpilot-release-5.8.3b.sh rollback
+sudo env -i TERM="$TERM" /bin/bash /usr/local/libexec/cloudpilot/cloudpilot-release-5.8.3b1.sh rollback
 ```
 
 Confirm the current barrier and drain, review stopped or failed units for
