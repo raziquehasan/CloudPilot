@@ -1,0 +1,313 @@
+"""Deployment regression tests. Run fixture tests as root on disposable Linux."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+import unittest
+
+SCRIPT = Path(__file__).with_name("cloudpilot-release.sh").read_text()
+ENTRY = 'case ${1:-} in'
+LIBRARY, MAIN = SCRIPT.split(ENTRY, 1)
+API, WEB, WORKER = ("cloudpilot-" + role + ".service" for role in ("api", "web", "worker"))
+
+FIXTURE = r"""
+ask() { :; }
+check_stage() { :; }
+git_read() { printf '%s\n' "$old_sha"; }
+no_jobs() { :; }
+live_unit() {
+  [[ $(property "$1" ActiveState) == active && $(property "$1" WorkingDirectory) == "$2" ]]
+}
+property() {
+  case $2 in
+    InvocationID) printf '%032d\n' 1 ;;
+    ActiveState)
+      if [[ -e "$sandbox/$1.stopped" ]]; then printf 'inactive\n'; else printf 'active\n'; fi ;;
+    MainPID) printf '0\n' ;;
+    LoadState) printf 'loaded\n' ;;
+    NeedDaemonReload) printf 'no\n' ;;
+    WorkingDirectory)
+      if [[ -e "$sandbox/$1.loaded" ]]; then printf '%s\n' "$new"; else printf '%s\n' "$old"; fi ;;
+    ControlGroup) : ;;
+    Result) printf 'success\n' ;;
+    *) return 1 ;;
+  esac
+}
+ctl() {
+  [[ $1 == daemon-reload ]] || return 1
+  printf 'reload\n' >>"$sandbox/log"
+  [[ $fault != reload ]] || return 1
+  local unit
+  for unit in "${units[@]}"; do
+    if [[ -e $(override "$unit") ]]; then
+      touch "$sandbox/$unit.loaded"
+    else
+      rm -f "$sandbox/$unit.loaded"
+    fi
+  done
+}
+bounded() {
+  shift
+  case $1 in
+    busctl)
+      python3 -I "$sandbox/bus.py" "$2" "${@:3}" ;;
+    systemctl)
+      printf '%s %s\n' "$3" "$4" >>"$sandbox/log"
+      [[ $fault != "$3:$4" ]] || return 1
+      if [[ $3 == stop ]]; then touch "$sandbox/$4.stopped"; else rm -f "$sandbox/$4.stopped"; fi ;;
+    *) return 1 ;;
+  esac
+}
+health() {
+  printf '%s\n' "$1" >>"$sandbox/probes"
+  [[ $fault != health ]] && [[ $(wc -l <"$sandbox/probes") -ge 3 ]]
+}
+sleep() { :; }
+touch() {
+  [[ $fault != before-stop || $* != *interruption-started ]] || return 1
+  command touch "$@"
+}
+ln() {
+  if [[ $fault == interrupt && $4 == *"$unit_to_fail"* ]]; then kill -TERM "$$"; fi
+  [[ $fault != link || $4 != *"$unit_to_fail"* ]] || return 1
+  command ln "$@"
+}
+rm() {
+  if [[ $fault == rollback-interrupt && $* == *"$unit_to_fail"*99-cloudpilot-release.conf* ]]; then
+    kill -TERM "$$"
+  fi
+  command rm "$@"
+}
+"""
+
+BUS = """
+import json
+import os
+from pathlib import Path
+import sys
+
+root = Path(os.environ["sandbox"])
+interface = sys.argv[-1].rsplit(".", 1)[-1]
+unit = sys.argv[5].rsplit("/", 1)[-1].replace("_2d", "-").replace("_2e", ".")
+loaded = (root / f"{unit}.loaded").exists()
+stopped = (root / f"{unit}.stopped").exists()
+names = json.loads((root / "properties").read_text())
+props = {name: {"type": "s", "data": ""} for name in names}
+for name in os.environ["dependency_names"].split():
+    values = ["a.service", "b.service"]
+    if name == "RequiresMountsFor":
+        values.append(str(root / ("new" if loaded else "old")))
+    props[name] = {"type": "as", "data": values[::-1] if stopped else values}
+props["FragmentPath"]["data"] = str(root / "unit")
+props["DropInPaths"] = {"type": "as", "data": [str(root / "unrelated.conf")]}
+if loaded:
+    props["DropInPaths"]["data"].append(str(root / unit / "99-cloudpilot-release.conf"))
+props["ActiveState"] = {"type": "s", "data": "inactive" if stopped else "active"}
+for name in [name for name in names if name.endswith("Ex")]:
+    props[name] = {"type": "a(sasasttttuii)", "data": []}
+argv = ["/bin/sleep", "secret; pid=argument", "second argument"]
+if loaded and os.environ["fault"] == "config":
+    argv[1:] = reversed(argv[1:])
+if loaded and os.environ["fault"] == "flags":
+    flags = ["ignore-failure"]
+else:
+    flags = []
+props["ExecStartEx"]["data"] = [["/bin/sleep", argv, flags, *([0] * 7 if stopped else [1, 2, 3, 4, 5, 6, 7])]]
+if interface == "Unit":
+    print(json.dumps({"type": "a{sv}", "data": [props]}))
+else:
+    print(json.dumps({"type": "a{sv}", "data": [{}]}))
+"""
+
+PROPERTY_NAMES = re.search(r"local -a properties=\((.*?)\)", LIBRARY, re.S)[1].split()
+PROPERTY_NAMES += re.search(r"local -a commands=\((.*?)\)", LIBRARY, re.S)[1].split()
+DEPENDENCIES = re.search(r'dependencies = set\("(.*?)"', LIBRARY)[1]
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.state = self.root / "transaction"
+        self.evidence = self.root / "evidence"
+        self.evidence.mkdir(mode=0o700)
+        self.script = self.root / "release.sh"
+        for unit in (API, WEB, WORKER):
+            (self.root / unit).mkdir(mode=0o700)
+        for name in ("unit", "unrelated.conf"):
+            (self.root / name).write_text("# fixture\n")
+        (self.root / "bus.py").write_text(BUS)
+        (self.root / "properties").write_text(json.dumps(PROPERTY_NAMES))
+        script = LIBRARY + FIXTURE + ENTRY + MAIN
+        replacements = {
+            "/var/lib/cloudpilot-release-5.8.3b": str(self.state),
+            "/var/lib/cloudpilot-release-evidence": str(self.evidence),
+            "/var/lib": str(self.root),
+            "/home/ubuntu/cloudpilot-releases/9bf5b11": str(self.root / "new"),
+            "/home/ubuntu/CloudPilot": str(self.root / "old"),
+            "/etc/systemd/system/%s.d": str(self.root / "%s"),
+        }
+        for before, after in replacements.items():
+            script = script.replace(before, after)
+        self.script.write_text(script)
+
+    def override(self, unit):
+        return self.root / unit / "99-cloudpilot-release.conf"
+
+    def evidence_for(self, mode, stale_gate=None, attestation_gate=None):
+        for gate in ("release-provenance", "effective-flags", "identity-permissions", "dependency-health",
+                     "metadata-firewall", "submission-barrier", "queue-drain", "database-outbox-drain",
+                     "recovery-drain"):
+            record = self.evidence / f"{gate}.json"
+            record.write_text(json.dumps(dict(
+                gate=gate, mode=mode, verdict="pass", reference="fixture-1",
+                source="operator-attestation" if gate == attestation_gate else "observer",
+                observed_at=int(time.time()) - (1000 if gate == stale_gate else 0),
+                old_sha=re.search(r"old_sha=(\w+)", SCRIPT)[1],
+                new_sha=re.search(r"new_sha=(\w+)", SCRIPT)[1],
+                boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                docker_invocation=f"{1:032}", firewall_invocation=f"{1:032}",
+            )))
+            record.chmod(0o600)
+
+    def release(self, mode, fault="", failure=None, prepare_evidence=True):
+        if prepare_evidence:
+            self.evidence_for(mode)
+        result = subprocess.run(
+            ["bash", self.script, mode], capture_output=True, text=True, timeout=45,
+            env=dict(os.environ, sandbox=str(self.root), fault=fault, unit_to_fail=WEB,
+                     dependency_names=DEPENDENCIES),
+        )
+        self.assertEqual(result.returncode, int(failure is not None), result.stdout + result.stderr)
+        if failure:
+            self.assertIn(failure, result.stderr)
+        self.assertNotIn("secret", result.stdout + result.stderr)
+        return result
+
+    def assert_restored(self):
+        self.assertTrue((self.state / "rollback-verified").is_file())
+        self.assertEqual((self.root / "unrelated.conf").read_text(), "# fixture\n")
+        for unit in (API, WEB, WORKER):
+            self.assertFalse(self.override(unit).exists())
+            self.assertFalse((self.root / f"{unit}.stopped").exists())
+            self.assertFalse((self.root / f"{unit}.loaded").exists())
+
+    def test_legacy_rendering_reproduces_a_false_mismatch(self):
+        # These are equivalent dependency sets. The legacy regex also cannot
+        # distinguish a delimiter-like argument from command metadata.
+        def legacy_digest(dependencies, pid):
+            rendered = (
+                f"After={dependencies}\n"
+                f"ExecStart={{ path=/bin/sleep ; argv[]=/bin/sleep ; pid=argument ; pid={pid} }}\n"
+            )
+            cleaned = re.sub(r"; (start_time|stop_time|pid|code|status)=[^;}]*", "", rendered)
+            return hashlib.sha256(cleaned.encode()).digest()
+
+        self.assertNotEqual(legacy_digest("a.service b.service", 4242),
+                            legacy_digest("b.service a.service", 0))
+
+    def test_deploy_normalizes_runtime_and_dependency_order_and_polls(self):
+        self.release("deploy")
+        self.assertGreaterEqual((self.root / "probes").read_text().count("8000"), 3)
+        self.release("rollback")
+        self.assert_restored()
+
+    def test_partial_override_and_interrupted_deployment(self):
+        for fault in ("link", "interrupt"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                self.release("deploy", fault, f"install-override {WEB}")
+                self.assertTrue(self.override(API).exists())
+                self.assertFalse(self.override(WEB).exists())
+                self.release("rollback")
+                self.assert_restored()
+
+    def test_failed_reload(self):
+        self.release("deploy", "reload", "deploy-daemon-reload")
+        self.assertTrue(all(self.override(unit).exists() for unit in (API, WEB, WORKER)))
+        self.release("rollback")
+        self.assert_restored()
+
+    def test_failed_config_and_sanitized_diagnostics(self):
+        for fault in ("config", "flags"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                result = self.release("deploy", fault, "verify-settings")
+                self.assertIn("properties: ExecStartEx\n", result.stderr)
+                self.assertNotIn("argument", result.stderr)
+                self.release("rollback")
+                self.assert_restored()
+
+    def test_startup_failures_partial_shutdown_and_readiness_exhaustion(self):
+        scenarios = [(f"start:{unit}", f"start {unit}") for unit in (API, WEB, WORKER)]
+        scenarios += [(f"stop:{API}", f"stop {API}"), ("health", f"readiness {API}")]
+        for fault, stage in scenarios:
+            with self.subTest(fault=fault):
+                self.setUp()
+                self.release("deploy", fault, stage)
+                self.release("rollback")
+                self.assert_restored()
+
+    def test_interrupted_rollback_and_unrelated_override(self):
+        self.release("deploy")
+        self.release("rollback", "rollback-interrupt", f"rollback-remove-override {WEB}")
+        self.assertFalse(self.override(API).exists())
+        self.assertTrue(self.override(WEB).exists())
+        self.release("rollback")
+        self.assert_restored()
+
+    def test_foreign_override_is_preserved(self):
+        self.release("deploy", "link", f"install-override {WEB}")
+        self.override(WEB).write_text("# foreign\n")
+        self.release("rollback", failure="verify-transaction")
+        self.assertEqual(self.override(WEB).read_text(), "# foreign\n")
+
+    def test_invalid_owner_and_legacy_transaction_refused(self):
+        self.release("deploy", "link", f"install-override {WEB}")
+        payload = self.state / "release.conf"
+        os.chown(payload, 65534, 65534)
+        self.release("rollback", failure="verify-transaction")
+        os.chown(payload, 0, 0)
+        marker = self.state / "prepared"
+        marker.write_text("")
+        self.release("rollback", failure="verify-transaction")
+        self.release("deploy", failure="release-preconditions")
+        self.assertEqual(marker.read_bytes(), b"")
+
+    def test_prepared_without_interruption_does_not_stop_units(self):
+        self.release("deploy", "before-stop", "record-interruption")
+        self.release("rollback")
+        self.assertFalse((self.root / "log").exists())
+
+    def test_static_source_edits_block_rollback_before_start(self):
+        self.release("deploy", "reload", "deploy-daemon-reload")
+        (self.root / "unrelated.conf").write_text("[Service]\nProtectKernelLogs=yes\n")
+        result = self.release("rollback", failure="verify-settings")
+        self.assertIn("properties: UnitSources", result.stderr)
+        self.assertNotIn("ProtectKernelLogs", result.stderr)
+        self.assertNotIn("start ", (self.root / "log").read_text())
+
+    def test_evidence_freshness_and_origin(self):
+        self.evidence_for("deploy", stale_gate="queue-drain")
+        self.release("deploy", failure="evidence-queue-drain", prepare_evidence=False)
+        self.evidence_for("deploy", attestation_gate="effective-flags")
+        self.release("deploy", failure="evidence-effective-flags", prepare_evidence=False)
+        self.assertFalse(self.state.exists())
+
+    def test_concurrent_execution_lock(self):
+        import fcntl
+
+        fd = os.open(self.root, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.release("deploy", failure="transaction-lock")
+        self.assertFalse(self.state.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
