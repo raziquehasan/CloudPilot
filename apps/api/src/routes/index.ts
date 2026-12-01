@@ -18,6 +18,7 @@ import { deploymentMonitoringRouter } from "../controllers/deployment-monitoring
 
 import { platformMonitoringRouter } from "../controllers/platform-monitoring.controller.js";
 import { alertRouter } from "../controllers/alert.controller.js";
+import { infrastructureRouter } from "../controllers/infrastructure.controller.js";
 
 export const routes = Router();
 
@@ -39,4 +40,5 @@ mount(`/api/${env.API_VERSION}/projects`, projectDeploymentLogsRouter);
 mount(`/api/${env.API_VERSION}/projects`, deploymentMonitoringRouter);
 mount(`/api/${env.API_VERSION}/monitoring`, platformMonitoringRouter);
 mount(`/api/${env.API_VERSION}/alerts`, alertRouter);
+mount(`/api/${env.API_VERSION}/infrastructure`, infrastructureRouter);
 mount(`/api/${env.API_VERSION}`, workspaceRouter);

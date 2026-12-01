@@ -9,7 +9,7 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test test/project-intelligence.test.ts test/aws-inventory.test.ts",
+    "test": "node --import tsx --test test/project-intelligence.test.ts test/aws-inventory.test.ts test/workspace-infrastructure.test.ts",
     "test:repository-live": "node test/live-repository-smoke.mjs"
   },
   "keywords": [],
@@ -19,6 +19,8 @@
   "private": true,
   "dependencies": {
     "@aws-sdk/client-ec2": "^3.1182.0",
+    "@aws-sdk/client-cloudwatch": "^3.1182.0",
+    "@aws-sdk/client-s3": "^3.1182.0",
     "@aws-sdk/client-sts": "^3.1182.0",
     "@aws-sdk/credential-providers": "^3.1182.0",
     "@cloudpilot/alerting": "*",
