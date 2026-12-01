@@ -21,6 +21,11 @@ Treat the supplied snapshot as historical. Keep the original checkout and
 checkout's local OAuth modification belongs in rollback provenance. Review it
 privately and leave the staged release free of the patch.
 
+Review the [Phase 5.8.3B.3 verification and maintenance barrier design](phase-5.8.3b.3-independent-verification-and-maintenance-barrier.md).
+Its prototype does not apply to either pinned application release. Production
+deployment remains NO-GO until the documented gates and a separately approved
+enforceable barrier are in place.
+
 ## GO gates before the window
 
 - The service owner approves the window, interruption, submission barrier,

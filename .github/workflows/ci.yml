@@ -153,9 +153,9 @@ jobs:
           persist-credentials: false
       - name: Ensure local PostgreSQL and Redis clients are present
         run: |
-          if ! command -v psql >/dev/null || ! command -v redis-cli >/dev/null; then
+          if ! command -v psql >/dev/null || ! command -v redis-cli >/dev/null || ! command -v setfacl >/dev/null; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends postgresql-client redis-tools
+            sudo apt-get install -y --no-install-recommends postgresql-client redis-tools acl
           fi
       - name: Test evidence collectors and disposable data services
         env:
@@ -164,3 +164,10 @@ jobs:
         run: |
           sudo env CLOUDPILOT_DISPOSABLE_FIXTURE=yes FIXTURE_POSTGRES_PORT="$FIXTURE_POSTGRES_PORT" \
             FIXTURE_REDIS_PORT="$FIXTURE_REDIS_PORT" python3 -B infrastructure/aws/cloudpilot-release-evidence.test.py -v
+
+      - name: Test independent verification and maintenance admission on disposable services
+        env:
+          FIXTURE_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          sudo env CLOUDPILOT_DISPOSABLE_FIXTURE=yes FIXTURE_POSTGRES_PORT="$FIXTURE_POSTGRES_PORT" \
+            python3 -B infrastructure/aws/cloudpilot-release-verify.test.py -v
