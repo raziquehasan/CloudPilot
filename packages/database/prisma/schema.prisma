@@ -226,10 +226,25 @@ model Workspace {
   alertRules          AlertRule[]
   alertIncidents      AlertIncident[]
   githubInstallations GitHubInstallation[]
+  awsInventoryConnection AwsInventoryConnection?
   createdAt           DateTime             @default(now())
   updatedAt           DateTime             @updatedAt
 
   @@map("workspaces")
+}
+
+model AwsInventoryConnection {
+  workspaceId    String    @id @db.Uuid
+  roleArn        String    @db.VarChar(512)
+  accountId      String    @db.Char(12)
+  externalId     String    @unique @db.VarChar(128)
+  region         String    @default("ap-southeast-2") @db.VarChar(32)
+  lastVerifiedAt DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  workspace      Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@map("aws_inventory_connections")
 }
 
 model WorkspaceMember {
