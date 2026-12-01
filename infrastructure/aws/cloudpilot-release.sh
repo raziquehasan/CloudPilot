@@ -32,6 +32,15 @@ ctl() { bounded 8s systemctl --no-pager "$@"; }
 property() { ctl show --value -p "$2" "$1"; }
 override() { printf '/etc/systemd/system/%s.d/99-cloudpilot-release.conf' "$1"; }
 
+safe_override_dir() {
+  local dir=$1 metadata owner mode device
+  [[ -d $dir && ! -L $dir ]] || return 1
+  metadata=$(stat -c '%u:%a:%d' -- "$dir") || return 1
+  IFS=: read -r owner mode device <<<"$metadata"
+  [[ $owner == 0 && $mode =~ ^[0-7]{3,4}$ && $device == "$(stat -c '%d' /var/lib)" ]] || return 1
+  (( (8#$mode & 0022) == 0 ))
+}
+
 ask() {
   local entered
   printf '%s\nType %s within 300 seconds: ' "$2" "$1"  >&3
@@ -167,7 +176,8 @@ check_state() {
   printf '[Service]\nWorkingDirectory=%s\n' "$new" | cmp -s - "$state/release.conf" || fail
   for unit in "${units[@]}"; do
     path=$(override "$unit")
-    [[ -f $state/$unit.settings && -d ${path%/*} && ! -L ${path%/*} ]] || fail
+    [[ -f $state/$unit.settings ]] || fail
+    safe_override_dir "${path%/*}" || fail
     if [[ -e $path || -L $path ]]; then
       [[ ! -L $path && $path -ef $state/release.conf ]] || fail
     fi
@@ -199,8 +209,8 @@ if [[ $mode != rollback ]]; then
   check_stage
   for unit in "${units[@]}"; do
     path=$(override "$unit")
-    [[ -d ${path%/*} && ! -L ${path%/*} && ! -e $path && ! -L $path ]] || fail
-    [[ $(stat -c '%d' "${path%/*}") == "$(stat -c '%d' /var/lib)" ]] || fail
+    safe_override_dir "${path%/*}" || fail
+    [[ ! -e $path && ! -L $path ]] || fail
     live_unit "$unit" "$old" || fail
   done
   if [[ $mode == preflight ]]; then

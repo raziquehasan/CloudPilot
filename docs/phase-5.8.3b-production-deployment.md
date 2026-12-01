@@ -47,6 +47,8 @@ privately and leave the staged release free of the patch.
 - Confirm the three existing root-controlled unit drop-in directories and the
   state directory's parent are on the same filesystem, with no conflicting
   99-cloudpilot-release.conf anywhere in systemd's effective search paths.
+  The script also requires each target drop-in directory to be root-owned,
+  not group/world-writable, and on the same filesystem as /var/lib.
   Confirm adequate disk space and that no competing operator or automation
   changes units, releases, dependencies or host state during the window.
   The script serializes its own invocations with flock.
