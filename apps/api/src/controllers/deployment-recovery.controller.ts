@@ -6,7 +6,6 @@ import {
 } from "@cloudpilot/database";
 import { env } from "../config/env.js";
 import { requireAuth, requireCsrf } from "../middlewares/auth.middleware.js";
-import { enqueueRecoveryJob } from "../services/queue-producer.js";
 import { deploymentIdSchema } from "../validators/deployment.validator.js";
 import { canManage, resolveProject, sendError } from "./project-build-configuration.controller.js";
 import { readMonitoringHeartbeats } from "../services/monitoring-observability.js";
@@ -60,9 +59,8 @@ async function requestRecovery(req: Request, res: Response) {
       sendError(res, result.kind === "not_found" ? 404 : 409, `RECOVERY_${result.kind.toUpperCase()}`, messages[result.kind]);
       return;
     }
-    const { healthState, ...data } = result.attempt;
+    const { healthState: _healthState, ...data } = result.attempt;
     if (data.status === "REQUESTED" || data.status === "RUNNING") {
-      await enqueueRecoveryJob({ ...scope, runtimeInstanceId: data.runtimeInstanceId, buildId: healthState.runtime.buildId }, data.id);
       res.status(202).json({ success: true, data: recoveryResponse(data) });
     } else res.json({ success: true, data: recoveryResponse(data) });
   } catch {

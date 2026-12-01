@@ -377,7 +377,7 @@ export async function processRecoveryJob(jobId: string | undefined, job: Runtime
   throw new TransientJobError("Recovery interrupted");
 }
 
-export async function withRuntimeLifecycleLease<T>(job: RuntimeJob, workerSignal: AbortSignal, run: (signal: AbortSignal) => Promise<T>) {
+export async function withRuntimeLifecycleLease<T>(job: RuntimeJob, workerSignal: AbortSignal, run: (signal: AbortSignal, token: string) => Promise<T>) {
   const scope = scopeOf(job);
   const token = randomUUID();
   const signal = AbortSignal.any([workerSignal, AbortSignal.timeout(100_000)]);
@@ -404,7 +404,7 @@ export async function withRuntimeLifecycleLease<T>(job: RuntimeJob, workerSignal
   if (claimed === "missing") return { status: "skipped" as const };
   if (claimed !== "claimed") throw new TransientJobError("A runtime operation is already in progress");
   try {
-    return await run(signal);
+    return await run(signal, token);
   } finally {
     await prisma.deploymentRuntimeInstance.updateMany({
       where: { ...recoveryRuntimeWhere(scope), executionLeaseToken: token }, data: runtimeCleared,

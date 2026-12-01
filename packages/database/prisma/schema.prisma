@@ -653,6 +653,7 @@ model DeploymentRuntimeInstance {
   updatedAt            DateTime                @updatedAt
   deployment Deployment @relation(fields: [workspaceId, projectId, deploymentId], references: [workspaceId, projectId, id], onDelete: Cascade, onUpdate: Cascade, map: "dri_deployment_fkey")
   build DeploymentBuild @relation(fields: [workspaceId, projectId, deploymentId, buildId], references: [workspaceId, projectId, deploymentId, id], onDelete: NoAction, onUpdate: Cascade, map: "dri_build_fkey")
+  lifecycleIntents RuntimeLifecycleIntent[]
   healthStates DeploymentHealthState[]
   logEntries DeploymentLogEntry[] @relation("DeploymentLogRuntime")
 
@@ -881,6 +882,8 @@ model DeploymentRecoveryAttempt {
   updatedAt         DateTime              @default(now()) @updatedAt
   healthState       DeploymentHealthState @relation(fields: [workspaceId, projectId, deploymentId, runtimeInstanceId, generation], references: [workspaceId, projectId, deploymentId, runtimeInstanceId, generation], onDelete: Cascade, onUpdate: Cascade, map: "dra_state_fkey")
 
+  runtimeDispatch RuntimeDispatchOutbox?
+
   @@unique([workspaceId, projectId, deploymentId, idempotencyKey], map: "dra_deployment_idempotency_key")
   @@index([workspaceId, projectId, deploymentId, runtimeInstanceId, generation, createdAt], map: "dra_state_time_idx")
   @@map("deployment_recovery_attempts")
@@ -1096,4 +1099,49 @@ model MaintenanceAdmissionAudit {
   changedAt DateTime @db.Timestamptz(6)
 
   @@map("maintenance_admission_audit")
+}
+
+enum RuntimeLifecycleAction {
+  start
+  stop
+  restart
+}
+
+enum RuntimeLifecycleState {
+  PENDING
+  ISSUING
+  SUCCEEDED
+  REVIEW
+}
+
+model RuntimeLifecycleIntent {
+  id String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId String @db.Uuid
+  projectId String @db.Uuid
+  deploymentId String @db.Uuid
+  runtimeInstanceId String @db.Uuid
+  buildId String @db.Uuid
+  idempotencyKey String @db.VarChar(128)
+  action RuntimeLifecycleAction
+  state RuntimeLifecycleState @default(PENDING)
+  issuedContainerId String?
+  sourceStartedAt String?
+  createdAt DateTime @default(now())
+  runtime DeploymentRuntimeInstance @relation(fields: [workspaceId, projectId, deploymentId, runtimeInstanceId], references: [workspaceId, projectId, deploymentId, id], onDelete: Cascade, onUpdate: Cascade, map: "runtime_intent_runtime_fkey")
+  dispatch RuntimeDispatchOutbox?
+
+  @@unique([workspaceId, projectId, deploymentId, idempotencyKey], map: "runtime_intent_scope_key")
+  @@map("runtime_lifecycle_intents")
+}
+
+model RuntimeDispatchOutbox {
+  id String @id @db.Uuid
+  intentId String? @unique @db.Uuid
+  recoveryId String? @unique @db.Uuid
+  nextAttemptAt DateTime? @default(now())
+  intent RuntimeLifecycleIntent? @relation(fields: [intentId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  recovery DeploymentRecoveryAttempt? @relation(fields: [recoveryId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([nextAttemptAt, id], map: "runtime_dispatch_due_idx")
+  @@map("runtime_dispatch_outbox")
 }

@@ -6,6 +6,9 @@ reservation. Runtime lifecycle and diagnostic submission still require
 independent isolation or a separately reviewed durable intent integration.
 Neither pinned application release implements the admission protocol.
 
+The [5.8.5 producer coverage and rollback runbook](phase-5.8.5-durable-producer-admission.md)
+describes the subsequent runtime and manual recovery dispatch changes.
+
 ## Admission state and transaction boundaries
 
 The migration adds a singleton maintenance_admission table and append-only

@@ -260,6 +260,9 @@ async function reserveRecovery(
         const repeated = await replayByKey(tx, options.idempotencyKey);
         if (repeated) return { kind: "replay", attempt: repeated };
       }
+      if (await tx.runtimeLifecycleIntent.findFirst({
+        where: { ...runtimeScope, state: { in: ["ISSUING", "REVIEW"] } }, select: { id: true },
+      })) return { kind: "busy" };
       const runtime = await currentRecoveryRuntime(tx, scope);
       if (!isRecoveryRuntimeEligible(runtime) || runtime.id !== candidate.id) return { kind: "ineligible" };
 
@@ -319,6 +322,9 @@ async function reserveRecovery(
         },
         select: dispatchSelect,
       });
+      if (trigger === "MANUAL") {
+        await tx.runtimeDispatchOutbox.create({ data: { id: attempt.id, recoveryId: attempt.id } });
+      }
       await tx.auditLog.create({ data: {
         workspaceId: scope.workspaceId, actorId: options.actorId, entityType: "Deployment", entityId: scope.deploymentId,
         action: "DEPLOYMENT_RECOVERY_REQUESTED", metadata: {

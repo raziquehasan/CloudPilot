@@ -1,3 +1,4 @@
+import { publishRuntimeDispatch } from "./runtime-dispatch.service.js";
 import { DeploymentOutboxPublisher } from "./deployment-outbox.service.js";
 import { logger } from "../config/logger.js";
 import { queueEnv, queueManager } from "./queue-producer.js";
@@ -53,6 +54,7 @@ export class DeploymentOutboxRuntime {
     if (!this.status.running || this.inFlight) return;
     this.inFlight = this.publisher.publishBatch(25).then(async (result) => {
       await reconcileDeploymentQueue(queueManager, 25);
+      await publishRuntimeDispatch(queueManager).catch(this.onError);
       this.status = {
         ...this.status,
         lastSuccessfulRunAt: new Date().toISOString(),
