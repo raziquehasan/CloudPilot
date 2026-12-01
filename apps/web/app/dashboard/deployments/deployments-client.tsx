@@ -2589,11 +2589,12 @@ function WorkspaceDeployments({
 
       try {
         await apiFetch(
-          `/deployments/${encodeURIComponent(
+          `/projects/${encodeURIComponent(item.project.id)}/deployments/${encodeURIComponent(
             deploymentId,
           )}/runtime/${action}`,
           {
             method: "POST",
+            headers: { "Idempotency-Key": crypto.randomUUID() },
             signal: controller.signal,
           },
         );

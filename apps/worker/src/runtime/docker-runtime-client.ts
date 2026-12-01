@@ -1911,7 +1911,7 @@ export class DockerRuntimeExecutor
     name: string,
     signal?: AbortSignal,
   ): Promise<string | null> {
-    assertManagedContainerName(name);
+    if (!isValidContainerId(name)) assertManagedContainerName(name);
 
     const snapshot =
       await this.inspectManagedContainer(

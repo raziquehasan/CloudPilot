@@ -1,6 +1,5 @@
-import { MaintenanceAdmissionUnavailable, prisma } from "@cloudpilot/database";
+import { MaintenanceAdmissionUnavailable, prisma, requireMaintenanceAdmission } from "@cloudpilot/database";
 
-import { randomUUID } from "node:crypto";
 
 import { Router } from "express";
 import type { Request, Response } from "express";
@@ -52,7 +51,6 @@ import {
 
 import {
   removeQueuedDeploymentJob,
-  enqueueRuntimeLifecycleJob,
 } from "../services/queue-producer.js";
 
 import { logger } from "../config/logger.js";
@@ -1887,71 +1885,65 @@ async function runtimeLifecycle(
     return;
   }
 
-  const deploymentScope = {
-    id: deploymentId.data,
+  const key = idempotencyKeySchema.safeParse(req.get("Idempotency-Key"));
+  if (!key.success) {
+    sendError(res, 400, "INVALID_IDEMPOTENCY_KEY", "A valid Idempotency-Key is required.");
+    return;
+  }
+
+  const identity = {
+    deploymentId: deploymentId.data,
     workspaceId: scope.workspaceId,
     projectId: scope.projectId,
   };
-
+  const intentKey = { ...identity, idempotencyKey: key.data };
   try {
-    const instance =
-      await prisma.deploymentRuntimeInstance.findFirst({
-        where: deploymentScope,
-        orderBy: { runtimeAttempt: "desc" },
-        select: { id: true, buildId: true, status: true },
+    // Replays must remain available while maintenance is closed or readiness is degraded.
+    const existing = await prisma.runtimeLifecycleIntent.findFirst({ where: intentKey });
+    let intent = existing;
+    if (!intent) {
+      const readiness = await getDeploymentReadiness(scope.workspaceId, scope.projectId);
+      if (!readiness.runtime.available) {
+        sendError(res, 503, "RUNTIME_DISABLED", "Container execution is disabled or unavailable.");
+        return;
+      }
+      intent = await prisma.$transaction(async (tx) => {
+        const replay = await tx.runtimeLifecycleIntent.findFirst({ where: intentKey });
+        if (replay) return replay;
+        await requireMaintenanceAdmission(tx);
+        const instance = await tx.deploymentRuntimeInstance.findFirst({
+          where: identity,
+          orderBy: { runtimeAttempt: "desc" },
+          select: { id: true, buildId: true, containerId: true, status: true },
+        });
+        if (!instance?.containerId || !["RUNNING", "STOPPED"].includes(instance.status)) return null;
+        const [accepted] = await tx.runtimeLifecycleIntent.createManyAndReturn({
+          data: { ...intentKey, runtimeInstanceId: instance.id, buildId: instance.buildId, action },
+          skipDuplicates: true,
+        });
+        if (!accepted) return tx.runtimeLifecycleIntent.findFirst({ where: intentKey });
+        await tx.runtimeDispatchOutbox.create({ data: { id: accepted.id, intentId: accepted.id } });
+        await tx.auditLog.create({
+          data: {
+            workspaceId: scope.workspaceId,
+            actorId,
+            action: `DEPLOYMENT_RUNTIME_${action.toUpperCase()}_REQUESTED`,
+            entityType: "Deployment",
+            entityId: deploymentId.data,
+            metadata: { runtimeInstanceId: instance.id, intentId: accepted.id, action },
+          },
+        });
+        return accepted;
       });
-
-    if (!instance) {
-      sendError(
-        res,
-        409,
-        "RUNTIME_INSTANCE_UNAVAILABLE",
-        "This deployment has no runtime instance to manage.",
-      );
+    }
+    if (!intent || intent.action !== action) {
+      sendError(res, 409, "RUNTIME_INTENT_CONFLICT", "The runtime is unavailable, busy, or the request key conflicts.");
       return;
     }
-
-    const readiness = await getDeploymentReadiness(
-      scope.workspaceId,
-      scope.projectId,
-    );
-
-    if (!readiness.runtime.available) {
-      sendError(
-        res,
-        503,
-        "RUNTIME_DISABLED",
-        "Container execution is disabled or unavailable.",
-      );
-      return;
-    }
-
-    const jobId = `runtime-lifecycle-${randomUUID()}`;
-
-    await enqueueRuntimeLifecycleJob({
-      workspaceId: scope.workspaceId,
-      projectId: scope.projectId,
-      deploymentId: deploymentId.data,
-      runtimeInstanceId: instance.id,
-      buildId: instance.buildId,
-      action,
-      jobId,
-    });
-
-    await prisma.auditLog.create({
-      data: {
-        workspaceId: scope.workspaceId,
-        actorId,
-        action: `DEPLOYMENT_RUNTIME_${action.toUpperCase()}_REQUESTED`,
-        entityType: "Deployment",
-        entityId: deploymentId.data,
-        metadata: { runtimeInstanceId: instance.id, action },
-      },
-    });
-
     res.status(202).json({
       success: true,
-      data: { accepted: true, action, runtimeInstanceId: instance.id },
+      data: { accepted: true, action, runtimeInstanceId: intent.runtimeInstanceId,
+        intentId: intent.id, state: intent.state },
     });
   } catch (error) {
     logger.error(

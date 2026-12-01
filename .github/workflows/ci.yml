@@ -78,6 +78,10 @@ jobs:
           done
           node --import tsx --test "${tests[@]}"
 
+      - name: Test runtime lifecycle reconciliation policy
+        working-directory: apps/worker
+        run: node --import tsx --test test/runtime-lifecycle-policy.test.ts
+
       - name: Build API for production
         run: npm run build -w @cloudpilot/api
 
@@ -185,3 +189,11 @@ jobs:
         run: |
           sudo env CLOUDPILOT_DISPOSABLE_FIXTURE=yes FIXTURE_POSTGRES_PORT="$FIXTURE_POSTGRES_PORT" \
             python3 -B infrastructure/aws/cloudpilot-maintenance-admission.test.py -v
+
+      - name: Rehearse durable dispatch and legacy writer containment on disposable services
+        env:
+          FIXTURE_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+          FIXTURE_REDIS_PORT: ${{ job.services.redis.ports[6379] }}
+        run: |
+          env CLOUDPILOT_DISPOSABLE_FIXTURE=yes FIXTURE_POSTGRES_PORT="$FIXTURE_POSTGRES_PORT" \
+            FIXTURE_REDIS_PORT="$FIXTURE_REDIS_PORT" python3 -B infrastructure/aws/cloudpilot-durable-dispatch.test.py -v

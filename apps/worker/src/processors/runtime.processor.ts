@@ -15,7 +15,8 @@
 
 import { randomUUID } from "node:crypto";
 
-import { prisma } from "@cloudpilot/database";
+import { lockRecoveryRuntime, prisma, recoveryNow } from "@cloudpilot/database";
+import type { Prisma } from "@cloudpilot/database";
 
 import {
   RuntimeDeploymentError,
@@ -41,6 +42,7 @@ import { processRecoveryJob, withRuntimeLifecycleLease } from "../health/recover
 import { DeploymentLogWriter } from "../logging/log-writer.js";
 import { emitSystemLog } from "../logging/system-logs.js";
 
+import { lifecycleEffectObserved } from "../runtime/runtime-lifecycle-policy.js";
 import type { RuntimeExecutor } from "../runtime/runtime-executor.js";
 
 import {
@@ -793,8 +795,10 @@ export async function processRuntimeJob(
 
   if (payload.action === "recover") return processRecoveryJob(job.id, payload, options.executor, signal);
   if (payload.action !== "deploy") {
-    return withRuntimeLifecycleLease(payload, signal, (operationSignal) =>
-      processRuntimeLifecycle(payload, operationSignal, options));
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(payload.correlationId) ||
+        job.id !== `runtime-intent-${payload.correlationId}`) return { status: "skipped" };
+    return withRuntimeLifecycleLease(payload, signal, (operationSignal, token) =>
+      processRuntimeLifecycle(payload, operationSignal, options, token));
   }
 
   // ================================================
@@ -1259,176 +1263,124 @@ export async function processRuntimeJob(
 async function processRuntimeLifecycle(
   payload: RuntimeJob,
   signal: AbortSignal,
-  options: ProcessRuntimeOptions,
+  { executor }: ProcessRuntimeOptions,
+  token: string,
 ): Promise<ProcessRuntimeResult> {
   if (!workerEnv.RUNTIME_ENABLED) {
-    throw new UnrecoverableError(
-      "Container execution is disabled.",
-    );
+    throw new TransientJobError("Container execution is unavailable.");
   }
+  const scope = { ...runtimeScope(payload), runtimeInstanceId: payload.runtimeInstanceId };
+  const target = { ...runtimeScope(payload), id: payload.runtimeInstanceId, buildId: payload.buildId };
+  const intent = {
+    ...scope, id: payload.correlationId, buildId: payload.buildId,
+    action: payload.action as "start" | "stop" | "restart",
+  };
+  const work = await prisma.runtimeLifecycleIntent.findFirst({ where: intent });
+  if (!work || work.state === "SUCCEEDED" || work.state === "REVIEW") return { status: "skipped" };
 
-  const scope = runtimeScope(payload);
-
-  const instance = await prisma.deploymentRuntimeInstance.findFirst({
-    where: { ...scope, id: payload.runtimeInstanceId },
-
-    select: {
-      id: true,
-      status: true,
-      containerName: true,
-    },
-  });
-
-  if (!instance) {
-    return { status: "skipped" };
-  }
-
-  if (!instance.containerName) {
-    throw new UnrecoverableError(
-      "The runtime instance has no managed container.",
-    );
-  }
-
-  const containerName = instance.containerName;
-
-  if (signal.aborted) {
-    throw new TransientJobError(
-      "Runtime worker is shutting down.",
-    );
-  }
-
-  const now = new Date();
-
-  try {
-    await retireRuntimeHealth({ ...scope, runtimeInstanceId: instance.id });
-    if (payload.action === "stop") {
-      await options.executor.stopContainer(
-        containerName,
-        workerEnv.RUNTIME_STOP_TIMEOUT_MS,
-        signal,
-      );
-
-      await prisma.$transaction(async (tx) => {
-        await tx.deploymentRuntimeInstance.updateMany({
-          where: { ...scope, id: instance.id },
-          data: {
-            status: "STOPPED",
-            stoppedAt: now,
-            readyAt: null,
-          },
-        });
-
-        await tx.deployment.updateMany({
-          where: { ...deploymentScope(scope), status: "RUNNING" },
-          data: { status: "STOPPED", updatedAt: now },
-        });
-
-        await tx.auditLog.create({
-          data: {
-            workspaceId: payload.workspaceId,
-            action: "DEPLOYMENT_RUNTIME_STOPPED",
-            entityType: "Deployment",
-            entityId: payload.deploymentId,
-            metadata: {
-              runtimeInstanceId: instance.id,
-              containerName,
-            },
-          },
-        });
-      });
-
-      return { status: "succeeded" };
+  async function fence(tx: Prisma.TransactionClient) {
+    if (signal.aborted || !await lockRecoveryRuntime(tx, scope)) {
+      throw new TransientJobError("Runtime lifecycle lease is unavailable.");
     }
+    const now = await recoveryNow(tx);
+    const instance = await tx.deploymentRuntimeInstance.findFirst({
+      where: { ...target, executionLeaseToken: token, executionLeaseExpiresAt: { gt: now } },
+    });
+    if (!instance) throw new TransientJobError("Runtime lifecycle lease expired.");
+    const latest = await tx.deploymentRuntimeInstance.findFirst({
+      where: runtimeScope(payload), orderBy: { runtimeAttempt: "desc" }, select: { id: true },
+    });
+    return { now, instance, currentTarget: latest?.id === instance.id };
+  }
 
-    if (payload.action === "restart") {
-      await options.executor.restartContainer(
-        containerName,
-        workerEnv.RUNTIME_STOP_TIMEOUT_MS,
-        signal,
-      );
-
-      await prisma.$transaction(async (tx) => {
-        await tx.deploymentRuntimeInstance.updateMany({
-          where: { ...scope, id: instance.id },
-          data: {
-            status: "RUNNING",
-            stoppedAt: null,
-            readyAt: now,
-            restartCount: { increment: 1 },
-          },
-        });
-
-        await tx.auditLog.create({
-          data: {
-            workspaceId: payload.workspaceId,
-            action: "DEPLOYMENT_RUNTIME_RESTARTED",
-            entityType: "Deployment",
-            entityId: payload.deploymentId,
-            metadata: {
-              runtimeInstanceId: instance.id,
-              containerName,
-            },
-          },
-        });
-      });
-
-      await initializeHealthAfterStart(payload, now, options.executor, signal);
-      return { status: "succeeded" };
-    }
-
-    // start
-    await options.executor.startContainer(
-      containerName,
-      signal,
-    );
-
+  const { instance, currentTarget } = await prisma.$transaction(fence);
+  async function review(): Promise<ProcessRuntimeResult> {
     await prisma.$transaction(async (tx) => {
-      await tx.deploymentRuntimeInstance.updateMany({
-        where: { ...scope, id: instance.id },
-        data: {
-          status: "RUNNING",
-          stoppedAt: null,
-          readyAt: now,
-        },
-      });
-
-      await tx.deployment.updateMany({
-        where: { ...deploymentScope(scope), status: "STOPPED" },
-        data: { status: "RUNNING", updatedAt: now },
-      });
-
-      await tx.auditLog.create({
-        data: {
-          workspaceId: payload.workspaceId,
-          action: "DEPLOYMENT_RUNTIME_STARTED",
-          entityType: "Deployment",
-          entityId: payload.deploymentId,
-          metadata: {
-            runtimeInstanceId: instance.id,
-            containerName,
-          },
-        },
+      await fence(tx);
+      await tx.runtimeLifecycleIntent.updateMany({
+        where: { ...intent, state: { in: ["PENDING", "ISSUING"] } }, data: { state: "REVIEW" },
       });
     });
-
-    await initializeHealthAfterStart(payload, now, options.executor, signal);
-    return { status: "succeeded" };
-  } catch (error) {
-    const code = getRuntimeFailureCode(error);
-
-    workerLogger.warn(
-      {
-        deploymentId: payload.deploymentId,
-        runtimeInstanceId: instance.id,
-        action: payload.action,
-        code,
-      },
-
-      "Runtime lifecycle operation failed",
-    );
-
-    throw new UnrecoverableError(
-      `Runtime lifecycle ${payload.action} failed: ${code}`,
-    );
+    return { status: "failed" };
   }
+
+  const id = instance.containerId;
+  const port = instance.containerPort;
+  const host = instance.hostBindingAddress;
+  if (!currentTarget || !id || !port || !host || !executor.inspectOwnedContainer ||
+      (work.state === "ISSUING" && work.issuedContainerId !== id)) return review();
+  const labels = buildOwnershipLabels({ ...scope, attempt: instance.runtimeAttempt });
+  const inspect = () => executor.inspectOwnedContainer!(id, labels, port, host, signal);
+  let observation = await inspect();
+  if (!observation.ownershipVerified || observation.inspection.containerId !== id) return review();
+
+  const { action } = intent;
+  const stopped = () => ["created", "exited"].includes(observation.inspection.state);
+  const sourceStartedAt = work.state === "PENDING" ? observation.inspection.startedAt : work.sourceStartedAt;
+  if (work.state === "PENDING") {
+    if (action === "restart" && (!observation.inspection.running || !sourceStartedAt)) return review();
+    if (observation.inspection.running ? observation.inspection.state !== "running" : !stopped()) return review();
+    await retireRuntimeHealth(scope);
+    await prisma.$transaction(async (tx) => {
+      const { instance: current, currentTarget } = await fence(tx);
+      if (!currentTarget || current.containerId !== id) throw new TransientJobError("Runtime identity changed.");
+      const changed = await tx.runtimeLifecycleIntent.updateMany({
+        where: { ...intent, state: "PENDING" },
+        data: { state: "ISSUING", issuedContainerId: id, sourceStartedAt },
+      });
+      if (changed.count !== 1) throw new TransientJobError("Runtime issuance is unavailable.");
+    });
+    signal.throwIfAborted();
+    // ISSUING is committed before Docker. Replays never issue a second command.
+    if (action === "restart") await executor.restartContainer(id, workerEnv.RUNTIME_STOP_TIMEOUT_MS, signal);
+    else if (!lifecycleEffectObserved(action, observation.inspection, sourceStartedAt)) {
+      if (action === "start") await executor.startContainer(id, signal);
+      else await executor.stopContainer(id, workerEnv.RUNTIME_STOP_TIMEOUT_MS, signal);
+    }
+    observation = await inspect();
+  }
+  if (observation.ownershipVerified && observation.inspection.containerId === id &&
+      observation.inspection.state === "restarting") {
+    throw new TransientJobError("Runtime lifecycle effect is still in progress.");
+  }
+  if (!observation.ownershipVerified || observation.inspection.containerId !== id ||
+      !lifecycleEffectObserved(action, observation.inspection, sourceStartedAt)) return review();
+
+  const settledAt = await prisma.$transaction(async (tx) => {
+    const { now, instance: current, currentTarget } = await fence(tx);
+    if (!currentTarget || current.containerId !== id) throw new TransientJobError("Runtime identity changed.");
+    const settled = await tx.runtimeLifecycleIntent.updateMany({
+      where: { ...intent, state: "ISSUING", issuedContainerId: id }, data: { state: "SUCCEEDED" },
+    });
+    if (settled.count !== 1) throw new TransientJobError("Runtime settlement is unavailable.");
+    const running = action !== "stop";
+    await tx.deploymentRuntimeInstance.updateMany({
+      where: target,
+      data: {
+        status: running ? "RUNNING" : "STOPPED",
+        stoppedAt: running ? null : now,
+        readyAt: running ? now : null,
+        ...(action === "restart" ? { restartCount: { increment: 1 } } : {}),
+      },
+    });
+    if (action !== "restart") {
+      await tx.deployment.updateMany({
+        where: {
+          ...deploymentScope(scope), status: running ? "STOPPED" : "RUNNING",
+          runtimeInstances: { none: { runtimeAttempt: { gt: instance.runtimeAttempt } } },
+        },
+        data: { status: running ? "RUNNING" : "STOPPED", updatedAt: now },
+      });
+    }
+    await tx.auditLog.create({ data: {
+      workspaceId: payload.workspaceId,
+      action: `DEPLOYMENT_RUNTIME_${action.toUpperCase()}_SETTLED`,
+      entityType: "Deployment",
+      entityId: payload.deploymentId,
+      metadata: { runtimeInstanceId: instance.id, intentId: work.id },
+    } });
+    return now;
+  });
+  if (action !== "stop") await initializeHealthAfterStart(payload, settledAt, executor, signal);
+  return { status: "succeeded" };
 }

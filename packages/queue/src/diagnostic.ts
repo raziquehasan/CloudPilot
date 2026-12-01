@@ -7,6 +7,13 @@ import { parseQueueEnv } from "./config/env.js";
 config({ path: fileURLToPath(new URL("../../../.env", import.meta.url)) });
 const queueEnv = parseQueueEnv();
 
+const endpoint = new URL(queueEnv.REDIS_URL);
+if (process.env.CLOUDPILOT_DISPOSABLE_QUEUE_FIXTURE !== "yes" ||
+    !["127.0.0.1", "[::1]"].includes(endpoint.hostname) ||
+    !/^fixture-[A-Za-z0-9_-]+$/u.test(queueEnv.QUEUE_PREFIX)) {
+  throw new Error("Diagnostic submission requires an isolated loopback fixture and a fixture queue prefix.");
+}
+
 const connection = new IORedis(queueEnv.REDIS_URL, { maxRetriesPerRequest: 1 });
 const queue = new Queue("diagnostic", { connection, prefix: queueEnv.QUEUE_PREFIX });
 const suffix = `${Date.now()}`;
