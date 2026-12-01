@@ -157,7 +157,7 @@ SELECT has_table_privilege('dispatch_api','runtime_lifecycle_intents','INSERT'):
        has_table_privilege('dispatch_observer','runtime_dispatch_outbox','DELETE')::text || '|' ||
        has_function_privilege('dispatch_operator','cloudpilot_set_maintenance(boolean,bigint,uuid,text)','EXECUTE')::text || '|' ||
        has_function_privilege('dispatch_operator','cloudpilot_admit_work()','EXECUTE')::text
-"""), "t|f|t|f|t|f|t|f|t|f")
+"""), "true|false|true|false|true|false|true|false|true|false")
         self.as_role("dispatch_worker", "UPDATE runtime_lifecycle_intents SET state='SUCCEEDED' WHERE state='ISSUING'")
 
     def test_redis_fixture_writer_isolation(self):
