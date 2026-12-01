@@ -962,6 +962,7 @@ export class QueueManager {
     processor: Processor<QueueJob>,
 
     concurrency: number,
+    options: { autorun?: boolean } = {},
   ): Worker<QueueJob> {
     this.assertOpen();
 
@@ -1077,6 +1078,7 @@ export class QueueManager {
           this.workerConnection,
 
         concurrency,
+        autorun: options.autorun ?? true,
 
         /**
          * Preserve the existing lock policy.

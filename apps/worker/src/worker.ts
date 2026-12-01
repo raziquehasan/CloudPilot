@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 
 import {
   QUEUE_NAMES,
@@ -35,8 +36,9 @@ import {
 
 import {
   processRuntimeJob,
-  reconcileRuntimeInstances,
 } from "./processors/runtime.processor.js";
+import { reconcileRuntimeState } from "./runtime/runtime-reconciliation.js";
+import { runtimeReconciliationStore } from "./runtime/runtime-reconciliation-store.js";
 
 import {
   BuildKitExecutor,
@@ -524,8 +526,8 @@ workerConnection.on("end", () => {
 // ==================================================
 
 function createObservedWorker(manager: QueueManager, ...args: Parameters<QueueManager["createWorker"]>) {
-  const [queue, processor, concurrency] = args;
-  const consumer = manager.createWorker(queue, workerMetrics?.wrap(queue, processor) ?? processor, concurrency);
+  const [queue, processor, concurrency, options] = args;
+  const consumer = manager.createWorker(queue, workerMetrics?.wrap(queue, processor) ?? processor, concurrency, options);
   if (workerMetrics) consumer.on("stalled", () => workerMetrics?.stalled(queue));
   return consumer;
 }
@@ -815,8 +817,62 @@ const runtimeWorker =
         },
 
         workerEnv.RUNTIME_MAX_CONCURRENCY,
+        { autorun: false },
       )
     : null;
+
+let runtimeReconciliationTask: Promise<unknown> | null = null;
+
+async function reconcileRuntimeOnce(phase: "startup" | "periodic"): Promise<boolean> {
+  if (!runtimeExecutor || shutdownController.signal.aborted) return false;
+  try {
+    const summary = await reconcileRuntimeState({
+      executor: runtimeExecutor,
+      store: runtimeReconciliationStore,
+      signal: shutdownController.signal,
+      timeoutMs: workerEnv.RUNTIME_RECONCILIATION_TIMEOUT_MS,
+      concurrency: workerEnv.RUNTIME_RECONCILIATION_CONCURRENCY,
+      limit: workerEnv.RUNTIME_RECONCILIATION_LIMIT,
+    });
+    const level = summary.complete ? "info" : "warn";
+    workerLogger[level]({ workerId, phase, ...summary }, "Runtime reconciliation pass finished");
+    return summary.complete;
+  } catch {
+    workerLogger.warn({ workerId, phase }, "Runtime reconciliation database operation failed");
+    return false;
+  }
+}
+
+async function startRuntimeReconciliation(): Promise<void> {
+  if (!runtimeWorker) return;
+  const signal = shutdownController.signal;
+  let complete = false;
+  for (let attempt = 0; attempt < 3 && !signal.aborted; attempt++) {
+    if (attempt > 0) await delay(attempt * 1_000, undefined, { signal }).catch(() => {});
+    if (await reconcileRuntimeOnce("startup")) {
+      complete = true;
+      break;
+    }
+  }
+  if (signal.aborted) return;
+  if (!complete) throw new Error("Authoritative runtime reconciliation is unavailable");
+  void runtimeWorker.run().catch(() => {
+    if (!signal.aborted) void shutdown("runtime-consumer-failed", 1);
+  });
+}
+
+async function runPeriodicRuntimeReconciliation(): Promise<void> {
+  if (!runtimeWorker) return;
+  const signal = shutdownController.signal;
+  while (!signal.aborted) {
+    await delay(workerEnv.RUNTIME_RECONCILIATION_INTERVAL_MS, undefined, { signal }).catch(() => {});
+    if (signal.aborted) return;
+    const complete = await reconcileRuntimeOnce("periodic");
+    if (signal.aborted) return;
+    if (!complete && !runtimeWorker.isPaused()) await runtimeWorker.pause(true);
+    if (complete && runtimeWorker.isPaused()) runtimeWorker.resume();
+  }
+}
 
 // ==================================================
 // Worker event handlers
@@ -1758,31 +1814,12 @@ async function start(): Promise<void> {
   scheduleWorkspaceCleanup();
 
   if (runtimeWorker) {
-    try {
-      const result =
-        await reconcileRuntimeInstances();
-
-      if (result.recovered > 0) {
-        workerLogger.info(
-          {
-            workerId,
-
-            recovered: result.recovered,
-          },
-
-          "Runtime reconciliation recovered abandoned instances",
-        );
-      }
-    } catch (error) {
-      workerLogger.warn(
-        {
-          workerId,
-
-          ...sanitizedError(error),
-        },
-
-        "Runtime reconciliation failed",
-      );
+    runtimeReconciliationTask = startRuntimeReconciliation();
+    await runtimeReconciliationTask;
+    if (!shuttingDown) {
+      runtimeReconciliationTask = runPeriodicRuntimeReconciliation().catch(() => {
+        if (!shutdownController.signal.aborted) void shutdown("runtime-reconciliation-failed", 1);
+      });
     }
   }
 
@@ -2187,6 +2224,7 @@ function shutdown(
           ];
 
           if (healthMonitor) pendingTasks.push(healthMonitor.stop());
+          if (runtimeReconciliationTask) pendingTasks.push(runtimeReconciliationTask);
 
           if (maintenanceTask) {
             pendingTasks.push(maintenanceTask);

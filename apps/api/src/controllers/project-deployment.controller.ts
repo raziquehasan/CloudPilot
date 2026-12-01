@@ -240,10 +240,9 @@ export function serializeDeployment<T extends DeploymentRow>(row: T) {
           startedAt: runtime.startedAt,
           readyAt: runtime.readyAt,
           stoppedAt: runtime.stoppedAt,
-          applicationUrl:
-            runtime.hostPort && runtime.hostBindingAddress
-              ? `http://${runtime.hostBindingAddress}:${runtime.hostPort}`
-              : null,
+          // A persisted host port can be reassigned between inspections.
+          // Keep the binding as diagnostics, never as an application link.
+          applicationUrl: null,
         }
       : null,
   };

@@ -34,3 +34,33 @@ test("build configuration validates paths, limits, and maximum PostgreSQL intege
   assert.equal(buildConfigurationSchema.safeParse({ rootDirectory: "C:outside" }).success, false);
   assert.equal(buildConfigurationSchema.safeParse({ extra: "ignored?" }).success, false);
 });
+
+test("deployment serialization never exposes a recorded Docker port as an application URL", async (t) => {
+  const original = { ...process.env };
+  Object.assign(process.env, {
+    NODE_ENV: "test",
+    DATABASE_URL: "postgresql://test:test@127.0.0.1:1/cloudpilot_test",
+    REDIS_URL: "redis://127.0.0.1:1",
+  });
+  t.after(() => {
+    for (const key of Object.keys(process.env)) {
+      if (!(key in original)) delete process.env[key];
+    }
+    Object.assign(process.env, original);
+  });
+  const { serializeDeployment } = await import("../src/controllers/project-deployment.controller.ts");
+  for (const status of ["RUNNING", "STOPPED", "FAILED"]) {
+    const { runtime } = serializeDeployment({
+      deploymentBuilds: [],
+      runtimeInstances: [{
+        id: "runtime", runtimeAttempt: 1, status, containerName: null,
+        imageId: null, imageTag: null, containerPort: 8080, hostPort: 49152,
+        hostBindingAddress: "127.0.0.1", cpuLimit: null, memoryLimitMb: null,
+        pidsLimit: null, restartCount: 0, failureCode: null, failureMessage: null,
+        startedAt: null, readyAt: null, stoppedAt: null,
+      }],
+    });
+    assert.equal(runtime?.hostPort, 49152);
+    assert.equal(runtime?.applicationUrl, null);
+  }
+});

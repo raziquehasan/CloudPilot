@@ -43,6 +43,152 @@ import type { RuntimeExecutor } from "../src/runtime/runtime-executor.js";
 import type { Job } from "bullmq";
 import type { QueueJob } from "@cloudpilot/queue";
 import { pinLocalDockerEnvironment } from "../src/runtime/local-docker.js";
+import { reconcileRuntimeState, type ReconciliationStore, type RuntimeCandidate } from "../src/runtime/runtime-reconciliation.js";
+
+const reconciliationCandidate: RuntimeCandidate = {
+  id: "11111111-1111-4111-a111-111111111111",
+  workspaceId: "22222222-2222-4222-a222-222222222222",
+  projectId: "33333333-3333-4333-a333-333333333333",
+  deploymentId: "44444444-4444-4444-a444-444444444444",
+  runtimeAttempt: 1, version: "123", status: "RUNNING",
+  containerId: "a".repeat(64), imageId: `sha256:${"b".repeat(64)}`,
+  containerPort: 8080, hostPort: 49152, hostBindingAddress: "127.0.0.1",
+};
+
+const ownedRunning = {
+  ownershipVerified: true,
+  inspection: {
+    exists: true, running: true, state: "running" as const, exitCode: null,
+    containerId: reconciliationCandidate.containerId, imageId: reconciliationCandidate.imageId,
+    hostPort: reconciliationCandidate.hostPort,
+  },
+};
+
+function reconciliationFixture(
+  inspect: NonNullable<RuntimeExecutor["inspectOwnedContainer"]> = async () => ownedRunning,
+  rows = [reconciliationCandidate],
+) {
+  const findings: string[] = [];
+  const store: ReconciliationStore = {
+    load: async limit => rows.slice(0, limit),
+    settle: async (row, finding) => {
+      const index = rows.indexOf(row);
+      if (index === -1) return false;
+      rows.splice(index, 1);
+      findings.push(finding.kind);
+      return true;
+    },
+  };
+  const executor = {
+    probe: async () => ({
+      available: true, runtimeType: "docker" as const,
+      supportsResourceLimits: true, supportsNetworkIsolation: true, supportsStrongIsolation: false,
+    }),
+    inspectOwnedContainer: inspect,
+  };
+  return {
+    findings, store, executor, limit: 4, concurrency: 2,
+    timeoutMs: 1_000, signal: new AbortController().signal,
+  };
+}
+
+test("reconciliation checks immutable identity and never promotes an observed running container", async () => {
+  const options = reconciliationFixture(async (id, labels, port, host) => {
+    assert.equal(id, reconciliationCandidate.containerId);
+    assert.equal(labels["cloudpilot.managed"], "true");
+    assert.equal(labels["cloudpilot.runtimeInstanceId"], reconciliationCandidate.id);
+    assert.equal(port, 8080);
+    assert.equal(host, "127.0.0.1");
+    return ownedRunning;
+  });
+  const summary = await reconcileRuntimeState(options);
+  assert.equal(summary.complete, true);
+  assert.equal(summary.counts.matched, 1);
+  assert.deepEqual(options.findings, []);
+});
+
+test("reconciliation invalidates only the persisted owner of a stopped, missing or mismatched endpoint", async () => {
+  const cases = [
+    ["stopped", { ...ownedRunning, inspection: { ...ownedRunning.inspection, running: false, state: "exited", exitCode: 0 } }],
+    ["missing", { ...ownedRunning, ownershipVerified: false, inspection: { ...ownedRunning.inspection, exists: false } }],
+    ["ownership-mismatch", { ...ownedRunning, ownershipVerified: false }],
+    ["ownership-mismatch", { ...ownedRunning, inspection: { ...ownedRunning.inspection, containerId: "d".repeat(64) } }],
+    ["image-mismatch", { ...ownedRunning, inspection: { ...ownedRunning.inspection, imageId: `sha256:${"c".repeat(64)}` } }],
+    ["port-mismatch", { ...ownedRunning, inspection: { ...ownedRunning.inspection, hostPort: 49153 } }],
+  ] as const;
+  for (const [expected, observation] of cases) {
+    const options = reconciliationFixture(async () => observation);
+    assert.equal((await reconcileRuntimeState(options)).complete, true);
+    assert.deepEqual(options.findings, [expected]);
+    assert.equal((await reconcileRuntimeState(options)).scanned, 0);
+  }
+});
+
+test("reconciliation fails closed on Docker unavailability, timeout and inventory overflow", async () => {
+  const unknown = reconciliationFixture(async () => { throw new Error("docker unavailable"); });
+  assert.equal((await reconcileRuntimeState(unknown)).complete, false);
+  assert.deepEqual(unknown.findings, []);
+  unknown.executor.probe = async () => { throw new Error("daemon unavailable"); };
+  assert.equal((await reconcileRuntimeState(unknown)).scanned, 0);
+
+  const oversized = reconciliationFixture(undefined, [reconciliationCandidate, reconciliationCandidate]);
+  assert.equal((await reconcileRuntimeState({ ...oversized, limit: 1 })).overflow, true);
+  assert.deepEqual(oversized.findings, []);
+
+  const timed = reconciliationFixture(async (_id, _labels, _port, _host, signal) => {
+    await new Promise(resolve => {
+      const timer = setTimeout(resolve, 100);
+      signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(undefined); }, { once: true });
+    });
+    return ownedRunning;
+  });
+  assert.equal((await reconcileRuntimeState({ ...timed, timeoutMs: 10 })).complete, false);
+  assert.deepEqual(timed.findings, []);
+});
+
+test("a new runtime reusing a stopped deployment's port keeps its own status", async () => {
+  const replacement = {
+    ...reconciliationCandidate,
+    id: "55555555-5555-4555-a555-555555555555",
+    deploymentId: "66666666-6666-4666-a666-666666666666",
+    containerId: "e".repeat(64),
+  };
+  const options = reconciliationFixture(async id => id === replacement.containerId
+    ? { ...ownedRunning, inspection: { ...ownedRunning.inspection, containerId: id } }
+    : { ...ownedRunning, ownershipVerified: false, inspection: { ...ownedRunning.inspection, exists: false } },
+  [reconciliationCandidate, replacement]);
+  const summary = await reconcileRuntimeState(options);
+  assert.equal(summary.complete, true);
+  assert.equal(summary.counts.missing, 1);
+  assert.equal(summary.counts.matched, 1);
+  assert.deepEqual(options.findings, ["missing"]);
+});
+
+test("reconciliation respects concurrent settlements, concurrency bounds and shutdown", async () => {
+  let active = 0;
+  let peak = 0;
+  const rows = Array.from({ length: 4 }, () => ({ ...reconciliationCandidate }));
+  const options = reconciliationFixture(async () => {
+    active++;
+    peak = Math.max(peak, active);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    active--;
+    return { ...ownedRunning, ownershipVerified: false };
+  }, rows);
+  options.store.settle = async () => false; // a newer operation changed the row version
+  const summary = await reconcileRuntimeState(options);
+  assert.equal(peak, 2);
+  assert.equal(summary.counts.stale, 4);
+  assert.deepEqual(options.findings, []);
+
+  const controller = new AbortController();
+  const aborting = reconciliationFixture(async () => {
+    controller.abort();
+    return { ...ownedRunning, ownershipVerified: false };
+  });
+  assert.equal((await reconcileRuntimeState({ ...aborting, signal: controller.signal })).complete, false);
+  assert.deepEqual(aborting.findings, []);
+});
 
 test("managed container arguments lock down IPC, privileges and writes", () => {
   assert.deepEqual(managedContainerSecurityArgs, [
@@ -165,6 +311,54 @@ test("a container that exits during startup settles the runtime and deployment a
   assert.ok(deployment.data.finishedAt instanceof Date);
   assert.equal((audit.mock.calls.at(-1)?.arguments[0].data as { action: string }).action,
     "DEPLOYMENT_RUNTIME_FAILED");
+});
+
+test("reconciliation settlement fences newer row versions and preserves newer deployments", async (t) => {
+  const databaseUrl = process.env.DATABASE_URL;
+  process.env.DATABASE_URL = "postgresql://test:test@127.0.0.1:1/cloudpilot_test";
+  t.after(() => {
+    if (databaseUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = databaseUrl;
+  });
+  const { prisma } = await import("@cloudpilot/database");
+  const { runtimeReconciliationStore } = await import("../src/runtime/runtime-reconciliation-store.js");
+  const candidate = reconciliationCandidate;
+  let version = "124";
+  let recoveryPending = false;
+  const runtimeWrite = t.mock.fn(async (_request: { data: object }) => ({ count: 1 }));
+  const deploymentWrite = t.mock.fn(async (_request: { where: object; data: object }) => ({ count: 1 }));
+  const auditWrite = t.mock.fn(async () => ({}));
+  const tx = {
+    $queryRaw: async (query: TemplateStringsArray) => {
+      const sql = query.join("?");
+      if (sql.includes("FOR UPDATE")) return [{ id: candidate.id }];
+      if (sql.includes("xmin::text")) return [{ version }];
+      if (sql.includes("to_regclass")) return [{ ready: true }];
+      throw new Error("Unexpected reconciliation query");
+    },
+    deploymentRecoveryAttempt: { findFirst: async () => recoveryPending ? { id: "pending" } : null },
+    deploymentRuntimeInstance: { updateMany: runtimeWrite },
+    deployment: { updateMany: deploymentWrite },
+    auditLog: { create: auditWrite },
+  };
+  const original = prisma.$transaction;
+  Object.assign(prisma, { $transaction: async (run: (db: typeof tx) => Promise<unknown>) => run(tx) });
+  t.after(() => { Object.assign(prisma, { $transaction: original }); });
+  const signal = new AbortController().signal;
+
+  assert.equal(await runtimeReconciliationStore.settle(candidate, { kind: "missing" }, signal), false);
+  version = candidate.version;
+  recoveryPending = true;
+  assert.equal(await runtimeReconciliationStore.settle(candidate, { kind: "missing" }, signal), false);
+  assert.equal(runtimeWrite.mock.callCount(), 0);
+  recoveryPending = false;
+  assert.equal(await runtimeReconciliationStore.settle(candidate, { kind: "stopped", exitCode: 0 }, signal), true);
+  assert.match(JSON.stringify(runtimeWrite.mock.calls[0]?.arguments[0].data), /"status":"STOPPED"/);
+  assert.deepEqual(deploymentWrite.mock.calls[0]?.arguments[0].where, {
+    id: candidate.deploymentId, workspaceId: candidate.workspaceId, projectId: candidate.projectId,
+    status: "RUNNING", runtimeInstances: { none: { runtimeAttempt: { gt: 1 } } },
+  });
+  assert.equal(auditWrite.mock.callCount(), 1);
 });
 
 test("Docker runtime requires explicit resource limits and a Linux bridge driver", () => {

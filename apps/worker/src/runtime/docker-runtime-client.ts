@@ -1275,6 +1275,7 @@ function parseInspection(
   target: string,
   containerPort: number,
   expectedBindHost?: string,
+  observeUnowned = false,
 ): ManagedContainerSnapshot {
   let parsed: unknown;
 
@@ -1312,7 +1313,7 @@ function parseInspection(
 
   const normalizedName = name.slice(1);
 
-  assertManagedContainerName(normalizedName);
+  if (!observeUnowned) assertManagedContainerName(normalizedName);
 
   if (isValidContainerId(target)) {
     if (containerId !== target) {
@@ -1329,8 +1330,7 @@ function parseInspection(
   const labels = parseLabels(parsed.Labels);
 
   if (
-    labels === null ||
-    labels["cloudpilot.managed"] !== "true"
+    !observeUnowned && labels?.["cloudpilot.managed"] !== "true"
   ) {
     throw executionFailed(
       "Container ownership could not be verified.",
@@ -1358,7 +1358,7 @@ function parseInspection(
   return {
     name: normalizedName,
 
-    labels,
+    labels: labels ?? {},
 
     inspection: {
       exists: true,
@@ -1553,7 +1553,7 @@ export class DockerRuntimeExecutor
   // Runtime availability
   // ==================================================
 
-  async probe(): Promise<RuntimeCapabilities> {
+  async probe(signal?: AbortSignal): Promise<RuntimeCapabilities> {
     const unavailableCapabilities = readDockerRuntimeCapabilities(null);
 
     try {
@@ -1565,6 +1565,7 @@ export class DockerRuntimeExecutor
         ],
 
         timeoutMs: PROBE_TIMEOUT_MS,
+        signal,
       });
 
       if (
@@ -1584,6 +1585,7 @@ export class DockerRuntimeExecutor
         ],
 
         timeoutMs: PROBE_TIMEOUT_MS,
+        signal,
       });
 
       if (
@@ -1835,6 +1837,7 @@ export class DockerRuntimeExecutor
     containerPort = 0,
     signal?: AbortSignal,
     expectedBindHost?: string,
+    observeUnowned = false,
   ): Promise<ManagedContainerSnapshot | null> {
     if (!isValidContainerId(target)) {
       assertManagedContainerName(target);
@@ -1878,6 +1881,7 @@ export class DockerRuntimeExecutor
       target,
       containerPort,
       expectedBindHost,
+      observeUnowned,
     );
   }
 
@@ -1889,7 +1893,7 @@ export class DockerRuntimeExecutor
     signal?: AbortSignal,
   ): Promise<{ inspection: ContainerInspection; ownershipVerified: boolean }> {
     assertContainerId(id);
-    const snapshot = await this.inspectManagedContainer(id, containerPort, signal, bindHost);
+    const snapshot = await this.inspectManagedContainer(id, containerPort, signal, bindHost, true);
     return {
       inspection: snapshot?.inspection ?? missingContainer(),
       ownershipVerified: snapshot !== null && labelsMatch(snapshot.labels, ownershipLabels),

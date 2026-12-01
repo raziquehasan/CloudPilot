@@ -20,7 +20,6 @@ import {
   CheckCircle2,
   Clock3,
   Container,
-  ExternalLink,
   GitCommitHorizontal,
   Layers3,
   Loader2,
@@ -840,107 +839,6 @@ function isActionConfirmed(
 }
 
 // ==================================================
-// Application URL security
-// ==================================================
-
-/**
- * CloudPilot currently supports trusted local
- * runtime execution with numeric loopback binding.
- *
- * Arbitrary API-provided URLs must not be rendered
- * as application links.
- */
-function getSafeApplicationUrl(
-  runtime: DeploymentRuntime,
-): string | null {
-  if (
-    !runtime ||
-    runtime.status !== "RUNNING" ||
-    !runtime.applicationUrl ||
-    runtime.applicationUrl.length > 2048
-  ) {
-    return null;
-  }
-
-  const rawUrl = runtime.applicationUrl;
-
-  if (
-    /[\u0000-\u0020\u007f-\u009f\\]/u.test(
-      rawUrl,
-    )
-  ) {
-    return null;
-  }
-
-  const port = runtime.hostPort;
-
-  if (
-    port === null ||
-    !Number.isSafeInteger(port) ||
-    port < 1 ||
-    port > 65535
-  ) {
-    return null;
-  }
-
-  const binding =
-    runtime.hostBindingAddress;
-
-  if (
-    binding !== "127.0.0.1" &&
-    binding !== "::1"
-  ) {
-    return null;
-  }
-
-  const hostname =
-    binding === "::1"
-      ? "[::1]"
-      : binding;
-
-  const expectedAuthority =
-    `http://${hostname}:${port}`;
-
-  // Reject alternate host representations before
-  // browser URL normalization.
-  if (
-    rawUrl !== expectedAuthority &&
-    !rawUrl.startsWith(
-      `${expectedAuthority}/`,
-    )
-  ) {
-    return null;
-  }
-
-  try {
-    const parsed = new URL(rawUrl);
-
-    if (
-      parsed.protocol !== "http:" ||
-      parsed.hostname !== hostname ||
-      parsed.username !== "" ||
-      parsed.password !== "" ||
-      parsed.hash !== ""
-    ) {
-      return null;
-    }
-
-    const actualPort =
-      parsed.port === ""
-        ? 80
-        : Number(parsed.port);
-
-    if (actualPort !== port) {
-      return null;
-    }
-
-    return parsed.href;
-  } catch {
-    return null;
-  }
-}
-
-// ==================================================
 // Logs navigation
 // ==================================================
 
@@ -1193,11 +1091,6 @@ function RuntimeControls({
     );
   }
 
-  const applicationUrl =
-    controlsDisabled
-      ? null
-      : getSafeApplicationUrl(runtime);
-
   const allowedActions =
     getAllowedRuntimeActions(runtime);
 
@@ -1214,29 +1107,13 @@ function RuntimeControls({
       {runtime.hostPort !== null &&
         runtime.hostBindingAddress && (
           <span className="max-w-full break-all font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
-            {runtime.hostBindingAddress ===
+            Recorded: {runtime.hostBindingAddress ===
             "::1"
               ? "[::1]"
               : runtime.hostBindingAddress}
             :{runtime.hostPort}
           </span>
         )}
-
-      {applicationUrl && (
-        <a
-          href={applicationUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="inline-flex min-h-8 max-w-full items-center gap-1.5 rounded-md text-xs font-medium text-blue-600 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:text-blue-400"
-        >
-          Open application
-
-          <ExternalLink
-            aria-hidden="true"
-            className="size-3 shrink-0"
-          />
-        </a>
-      )}
 
       {runtime.failureCode && (
         <span className="max-w-full break-all text-[11px] font-medium text-red-600 dark:text-red-400">

@@ -325,7 +325,7 @@ export interface RuntimeExecutor {
    * Runtime availability alone does not establish
    * strong multi-tenant isolation.
    */
-  probe(): Promise<RuntimeCapabilities>;
+  probe(signal?: AbortSignal): Promise<RuntimeCapabilities>;
 
   /**
    * Verify an immutable image exists in the runtime image store.
