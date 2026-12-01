@@ -350,15 +350,24 @@ def nft_policy(document, api_uid):
     require(len(actual) == len(expected), "firewall-policy-mismatch")
 
 
+def docker_forwarding(rules):
+    lines = rules.splitlines()
+    # Restrict the supported prefix to unconditional jumps and drops. A
+    # conditional or earlier verdict requires manual topology review.
+    forward = [line for line in lines if line.startswith("-A FORWARD ")]
+    docker = [line for line in lines if line.startswith("-A DOCKER-USER ")]
+    require(forward[:1] == ["-A FORWARD -j DOCKER-USER"]
+            and docker[:1] == ["-A DOCKER-USER -d 169.254.169.254/32 -j DROP"],
+            "docker-forwarding-order-unverified")
+
+
 def firewall_check():
     ids = [run(["id", "-u", f"cloudpilot-{role}"]) for role in ("api", "web", "worker")]
     require(all(re.fullmatch(UID, value) for value in ids) and len(set(ids)) == 3,
             "firewall-service-identities")
     nft_policy(json.loads(run(["nft", "-j", "-n", "list", "table", "inet", "cloudpilot_metadata"])),
                int(ids[0]))
-    rules = run(["iptables-save"]).splitlines()
-    require("-A FORWARD -j DOCKER-USER" in rules
-            and "-A DOCKER-USER -d 169.254.169.254/32 -j DROP" in rules, "docker-forwarding-mismatch")
+    docker_forwarding(run(["iptables-save"]))
     # The full gate requires reviewed rule reachability, NAT, namespace and
     # workload topology observations beyond the provisioned table.
     raise Refusal("firewall-topology-review-required")
