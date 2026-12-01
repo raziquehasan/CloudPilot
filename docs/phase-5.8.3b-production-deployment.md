@@ -120,15 +120,19 @@ maintenance decision.
 
 Run these from Bash at the repository root and supply the approved SSH alias
 in CLOUDPILOT_APPROVED_HOST. Verify host keys through the approved SSH
-configuration. The transfer is a future action. Run sha256sum locally and
-compare the result privately with the remote copy before installing a
-root-owned version outside either checkout.
+configuration. Set CLOUDPILOT_APPROVED_AUTOMATION_SHA to the full reviewed
+automation commit. Export the Git blob to preserve its LF line endings even
+from a Windows checkout. Compare the local SHA-256 digest privately with the
+remote copy before installing a root-owned version outside either checkout.
 
 ```bash
 [[ ${CLOUDPILOT_APPROVED_HOST:-} =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] &&
-sha256sum infrastructure/aws/cloudpilot-release.sh &&
+[[ ${CLOUDPILOT_APPROVED_AUTOMATION_SHA:-} =~ ^[0-9a-f]{40}$ ]] &&
+transfer_dir=$(mktemp -d) &&
+git show "$CLOUDPILOT_APPROVED_AUTOMATION_SHA:infrastructure/aws/cloudpilot-release.sh" >"$transfer_dir/cloudpilot-release.sh" &&
+sha256sum "$transfer_dir/cloudpilot-release.sh" &&
 ssh "$CLOUDPILOT_APPROVED_HOST" 'umask 077; mkdir -m 0700 -- "$HOME/cloudpilot-5.8.3b-transfer"' &&
-scp infrastructure/aws/cloudpilot-release.sh \
+scp "$transfer_dir/cloudpilot-release.sh" \
   "$CLOUDPILOT_APPROVED_HOST:cloudpilot-5.8.3b-transfer/cloudpilot-release.sh" &&
 ssh -t "$CLOUDPILOT_APPROVED_HOST"
 ```
