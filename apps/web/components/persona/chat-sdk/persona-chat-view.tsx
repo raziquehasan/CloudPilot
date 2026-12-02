@@ -7,7 +7,6 @@ import {
   ListIcon,
   MagnifyingGlassIcon,
   PencilSimpleIcon,
-  PlugsConnectedIcon,
   SidebarSimpleIcon,
   TerminalIcon,
   TrashIcon,
@@ -42,10 +41,8 @@ import { SandboxTerminalDialog } from "./sandbox-terminal-dialog";
 import { AgentPicker, type PersonaAgentOption } from "./agent-picker";
 import { flattenSubagentActivity } from "./message-grouping";
 import {
-  useRenderToolCall,
   type PersonaMessage,
   type PersonaStreamingEvent,
-  type PersonaTodo,
 } from "@personaai/react";
 import {
   usePersonaChatWidget,
@@ -188,6 +185,8 @@ export interface PersonaChatViewProps extends UsePersonaChatWidgetOptions {
 export function PersonaChatView({
   agentId,
   chatAgentVersion,
+  context,
+  readOnlyAssistant = false,
   threadId,
   onThreadChange,
   agents,
@@ -229,6 +228,8 @@ export function PersonaChatView({
     activeThreadId,
     threads,
     threadsLoading,
+    threadsError,
+    refreshThreads,
     handleSelectThread,
     handleNewChat,
     deleteThread,
@@ -245,6 +246,7 @@ export function PersonaChatView({
     handleDecideHitl,
     handleSubmitClarification,
     stop,
+    reload,
     openWorkspaceFile,
     presentedFile,
     dismissPresentedFile,
@@ -252,6 +254,8 @@ export function PersonaChatView({
     attachments,
   } = usePersonaChatWidget({
     agentId: selectedAgentId,
+    context,
+    readOnlyAssistant,
     chatAgentVersion,
     threadId,
     onThreadChange,
@@ -303,7 +307,7 @@ export function PersonaChatView({
       activeThreadSandboxEnabled: !!thread.agentId?.sandboxEnabled,
     };
   }, [threads, activeThreadId, agentId]);
-  const canShowTerminal = showTerminal && activeThreadSandboxEnabled;
+  const canShowTerminal = !readOnlyAssistant && showTerminal && activeThreadSandboxEnabled;
   const subagentMessages: PersonaMessage[] = React.useMemo(() => {
     if (!openSubagentFor) return [];
     for (const { message } of messages) {
@@ -328,6 +332,7 @@ export function PersonaChatView({
         />
       ) : (
         <ChatMessage
+          readOnlyAssistant={readOnlyAssistant}
           message={message}
           reasoningPhases={reasoningPhases}
           todos={todos}
@@ -452,8 +457,8 @@ export function PersonaChatView({
         <div className="flex shrink-0 items-center gap-1">
           <Button
             type="button"
-            variant="ghost"
-            size="icon-sm"
+            variant={readOnlyAssistant ? "outline" : "ghost"}
+            size={readOnlyAssistant ? "sm" : "icon-sm"}
             aria-label="New chat"
             onClick={() => {
               handleNewChat();
@@ -461,6 +466,7 @@ export function PersonaChatView({
             }}
           >
             <NewChatIcon className="size-4" />
+            {readOnlyAssistant && <span>New chat</span>}
           </Button>
           {threadListCollapsible && (
             <Button
@@ -478,19 +484,21 @@ export function PersonaChatView({
           )}
         </div>
       </div>
-      {displayThreads.length > 5 && (
+      {(readOnlyAssistant || displayThreads.length > 5) && (
         <div className="shrink-0 border-b border-border/50 p-2">
           <div className="relative">
             <MagnifyingGlassIcon className="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
             <Input
               value={threadSearch}
               onChange={(e) => setThreadSearch(e.target.value)}
+              aria-label="Search conversations"
               placeholder="Search chats…"
               className="h-7 pl-7 pr-7 text-xs bg-muted/40"
             />
             {threadSearch && (
               <button
                 type="button"
+                aria-label="Clear conversation search"
                 onClick={() => setThreadSearch("")}
                 className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
               >
@@ -502,6 +510,14 @@ export function PersonaChatView({
       )}
       <ScrollArea className="flex-1 min-h-0">
         <div className="flex flex-col gap-0.5 p-1.5">
+          {threadsError && readOnlyAssistant && (
+            <div role="alert" className="px-2 py-3 text-xs text-muted-foreground">
+              Unable to load conversations.
+              <Button type="button" variant="ghost" size="sm" onClick={() => void refreshThreads()}>
+                Try again
+              </Button>
+            </div>
+          )}
           {threadsLoading && displayThreads.length === 0 && (
             <div className="px-2 py-1.5 text-xs text-muted-foreground">Loading…</div>
           )}
@@ -551,7 +567,7 @@ export function PersonaChatView({
                     <DropdownMenuTrigger asChild>
                       <button
                         type="button"
-                        aria-label="Thread actions"
+                        aria-label={`Actions for ${t.title || "New chat"}`}
                         className="flex size-7 shrink-0 items-center justify-center text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:opacity-100 data-popup-open:opacity-100 md:opacity-0 md:group-hover/thread:opacity-100"
                       >
                         <DotsThreeVerticalIcon className="size-4" />
@@ -702,11 +718,17 @@ export function PersonaChatView({
               <SidebarSimpleIcon />
             </Button>
           )}
+          {readOnlyAssistant && showThreads && !threadListOverlay && (
+            <Button type="button" variant="ghost" size="sm" className="md:hidden" onClick={handleNewChat}>
+              <NewChatIcon className="size-4" />
+              New chat
+            </Button>
+          )}
           {canShowAgentPicker && (
             <AgentPicker agents={agents!} value={selectedAgentId} onChange={handleAgentSwitch} className="mr-auto" />
           )}
           <div className={cn("flex items-center gap-1", !canShowAgentPicker && "ml-auto")}>
-            {showFiles && (
+            {showFiles && !readOnlyAssistant && (
               <Button
                 type="button"
                 variant="ghost"
@@ -760,12 +782,20 @@ export function PersonaChatView({
           (errorState ? (
             typeof errorState === "function" ? errorState(error) : errorState
           ) : (
-            <div className="mx-auto mb-2 w-full max-w-3xl px-4 text-xs text-destructive">
-              {error.message || "Failed to communicate with agent."}
+            <div role="alert" className="mx-auto mb-2 w-full max-w-3xl px-4 text-xs text-destructive">
+              {readOnlyAssistant ? "The assistant could not complete this request." : error.message || "Failed to communicate with agent."}
             </div>
           ))}
 
-        {interrupt && (
+        {readOnlyAssistant && error && !isStreaming && !isLoadingHistory && messages.some(({ message }) => message.role === "user") && (
+          <div className="mx-auto w-full max-w-3xl px-3 pb-2 sm:px-4">
+            <Button type="button" variant="ghost" size="sm" onClick={() => void reload()}>
+              Retry response
+            </Button>
+          </div>
+        )}
+
+        {interrupt && !readOnlyAssistant && (
           <div className="mx-auto w-full max-w-3xl shrink-0 px-4 pb-2">
             <InterruptPanel
               interrupt={interrupt}
@@ -775,7 +805,7 @@ export function PersonaChatView({
           </div>
         )}
 
-        {todos.length > 0 && (
+        {todos.length > 0 && !readOnlyAssistant && (
           <div className="mx-auto w-full max-w-3xl shrink-0 px-4">
             <TodoChecklist todos={todos} className="pb-2" />
           </div>
@@ -797,22 +827,29 @@ export function PersonaChatView({
               isStreaming={isStreaming}
               placeholder={placeholder}
               attachments={attachments.attachments}
-              onAddAttachments={attachments.add}
+              onAddAttachments={readOnlyAssistant ? undefined : attachments.add}
+              disabled={isLoadingHistory}
               onRemoveAttachment={attachments.remove}
               isUploadingAttachments={attachments.isUploading}
               attachmentError={attachments.error}
             />
-            <p className="mt-1.5 text-center text-[11px] text-muted-foreground">
-              Powered by{" "}
-              <a
-                href="https://persona.hasanraiyan.me"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="font-medium underline underline-offset-2 hover:text-foreground"
-              >
-                persona.hasanraiyan.me
-              </a>
-            </p>
+            {readOnlyAssistant ? (
+              <p className="mt-1.5 text-center text-[11px] text-muted-foreground">
+                Review suggested commands before running them.
+              </p>
+            ) : (
+              <p className="mt-1.5 text-center text-[11px] text-muted-foreground">
+                Powered by{" "}
+                <a
+                  href="https://persona.hasanraiyan.me"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-medium underline underline-offset-2 hover:text-foreground"
+                >
+                  persona.hasanraiyan.me
+                </a>
+              </p>
+            )}
           </div>
         )}
       </div>
@@ -823,7 +860,7 @@ export function PersonaChatView({
         messages={subagentMessages}
       />
 
-      {showFiles && (
+      {showFiles && !readOnlyAssistant && (
         <MemoryWorkspaceDialog
           open={isFilesSheetOpen}
           onOpenChange={(open) => {

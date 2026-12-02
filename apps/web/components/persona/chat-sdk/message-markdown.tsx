@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { Streamdown } from "streamdown";
+import { Streamdown, defaultRehypePlugins } from "streamdown";
 import remarkGfm from "remark-gfm";
 import { code } from "@streamdown/code";
 import { cn } from "@/lib/utils";
@@ -10,6 +10,12 @@ import {
   transformInlineCitations,
 } from "./inline-citation";
 import type { SearchResultItem } from "./tool-cards/search-citation-card";
+
+const assistantRehypePlugins = [
+  defaultRehypePlugins.sanitize,
+  defaultRehypePlugins.undoubleClobberPrefix,
+  defaultRehypePlugins.harden,
+];
 
 /**
  * Every markdown render in the library goes through this one wrapper.
@@ -24,6 +30,7 @@ function MessageMarkdown({
   content,
   muted = false,
   sources,
+  disableExternalMedia = false,
 }: {
   className?: string;
   content: string;
@@ -31,6 +38,7 @@ function MessageMarkdown({
   muted?: boolean;
   /** Optional web search sources for rendering interactive [1], [2] citation pills with popovers */
   sources?: SearchResultItem[];
+  disableExternalMedia?: boolean;
 }) {
   const processedContent = React.useMemo(() => {
     if (!sources || !sources.length) return content;
@@ -68,14 +76,24 @@ function MessageMarkdown({
         className
       )}
       remarkPlugins={[remarkGfm]}
+      rehypePlugins={disableExternalMedia ? assistantRehypePlugins : undefined}
+      skipHtml={disableExternalMedia}
       plugins={{ code }}
       controls={{ table: false }}
       components={{
-        a: ({ href, children, ...rest }) => (
-          <MarkdownLink href={href} sources={sources} {...rest}>
-            {children}
-          </MarkdownLink>
-        ),
+        ...(disableExternalMedia ? { img: () => null } : {}),
+        a: ({ href, children, ...rest }) => {
+          if (disableExternalMedia) {
+            return /^https?:\/\//i.test(href ?? "") ? (
+              <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>
+            ) : <span>{children}</span>;
+          }
+          return (
+            <MarkdownLink href={href} sources={sources} {...rest}>
+              {children}
+            </MarkdownLink>
+          );
+        },
         table: ({ children, className: tableClassName, ...rest }) => (
           <div className="my-3 w-full overflow-x-auto">
             <table

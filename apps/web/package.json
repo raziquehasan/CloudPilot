@@ -6,7 +6,9 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "typecheck": "next typegen && tsc --noEmit",
+    "test:assistant": "node --import tsx --test test/assistant-policy.test.ts test/assistant-gateway.test.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",

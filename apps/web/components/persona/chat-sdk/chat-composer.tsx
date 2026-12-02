@@ -54,7 +54,7 @@ function ChatComposer({
   const hasReadyAttachments =
     (attachments?.filter((a) => a.status === "ready").length ?? 0) > 0;
   const canSend =
-    (trimmed || hasReadyAttachments) && !isUploadingAttachments && !isStreaming;
+    (trimmed || hasReadyAttachments) && !disabled && !isUploadingAttachments && !isStreaming;
 
   const submit = () => {
     if (!canSend || isStreaming) return;
@@ -113,14 +113,14 @@ function ChatComposer({
         e.preventDefault();
         submit();
       }}
-      onPaste={handlePaste}
-      onDragEnter={handleDragEnter}
-      onDragLeave={handleDragLeave}
-      onDragOver={handleDragOver}
-      onDrop={handleDrop}
+      onPaste={onAddAttachments ? handlePaste : undefined}
+      onDragEnter={onAddAttachments ? handleDragEnter : undefined}
+      onDragLeave={onAddAttachments ? handleDragLeave : undefined}
+      onDragOver={onAddAttachments ? handleDragOver : undefined}
+      onDrop={onAddAttachments ? handleDrop : undefined}
       className="relative"
     >
-      <input
+      {onAddAttachments && <input
         ref={fileInputRef}
         type="file"
         accept="image/png,image/jpeg,image/webp,image/gif"
@@ -132,7 +132,7 @@ function ChatComposer({
             e.target.value = "";
           }
         }}
-      />
+      />}
 
       {/* Drag & Drop Visual Overlay */}
       {isDragging && (
@@ -210,11 +210,12 @@ function ChatComposer({
           value={value}
           onChange={(e) => onChange(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey) {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
               submit();
             }
           }}
+          aria-label="Message the assistant"
           placeholder={placeholder ?? "Ask anything…"}
           rows={1}
           disabled={disabled}
@@ -223,7 +224,7 @@ function ChatComposer({
 
         <InputGroupAddon align="block-end" className="justify-between">
           <div className="flex items-center gap-1.5">
-            <InputGroupButton
+            {onAddAttachments && <InputGroupButton
               type="button"
               variant="ghost"
               size="icon-sm"
@@ -232,7 +233,7 @@ function ChatComposer({
               onClick={() => fileInputRef.current?.click()}
             >
               <PaperclipIcon className="size-4" />
-            </InputGroupButton>
+            </InputGroupButton>}
             {attachmentError && (
               <span className="text-[11px] text-destructive truncate max-w-[200px]" title={attachmentError}>
                 {attachmentError}
