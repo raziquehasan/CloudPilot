@@ -97,7 +97,9 @@ admin fixture <<'SQL'
 CREATE TABLE public.rehearsal_writer (id integer);
 GRANT INSERT ON public.rehearsal_writer TO fixture_producer;
 SQL
-redis() { redis-cli -p 56379 "$@"; }
+redis-cli -p 56379 ACL SETUSER fixture_admin on '>fixture-redis-admin' '~*' '+@all' >/dev/null
+redis-cli -p 56379 ACL SETUSER default off >/dev/null
+redis() { REDISCLI_AUTH=fixture-redis-admin redis-cli -p 56379 --user fixture_admin "$@"; }
 redis ACL SETUSER fixture_app on '>fixture-app' '~rehearsal:*' '+@all' >/dev/null
 redis ACL SETUSER fixture_producer on '>fixture-producer' '~rehearsal:*' '+@all' >/dev/null
 redis ACL SETUSER fixture_observer on '>fixture-observer' '~rehearsal:*' \
@@ -208,7 +210,7 @@ redis ACL SETUSER fixture_producer off >/dev/null
 redis CLIENT KILL USER fixture_producer >/dev/null
 iptables -I OUTPUT 1 -p tcp -d 127.0.0.1 --dport 8000 -m owner --uid-owner rehearsal-producer -j REJECT
 [[ $(redis ZSCORE rehearsal:diagnostic:delayed release-rehearsal) ]]
-timeout 40 bash -c 'until [[ $(redis-cli -p 56379 ZSCORE rehearsal:diagnostic:completed release-rehearsal) ]]; do sleep 1; done'
+timeout 40 bash -c 'until [[ $(REDISCLI_AUTH=fixture-redis-admin redis-cli -p 56379 --user fixture_admin ZSCORE rehearsal:diagnostic:completed release-rehearsal) =~ ^[0-9]+$ ]]; do sleep 1; done'
 if [[ $scenario == migration-failure ]]; then
   admin fixture <<< 'CREATE TABLE public.aws_inventory_connections (fixture integer);'
 fi

@@ -108,6 +108,7 @@ def prove_containment():
     result = command("redis-cli", "-p", "56379", "--user", "fixture_producer", "PING",
                      env={"REDISCLI_AUTH": "fixture-producer"}, ok=False)
     assert "PONG" not in result.stdout and "WRONGPASS" in result.stderr + result.stdout
+    assert "NOAUTH" in command("redis-cli", "-p", "56379", "PING", ok=False).stdout
     assert psql("postgres", "fixture-admin", "SELECT count(*) FROM public.rehearsal_writer").stdout.strip() == "1"
     assert command("runuser", "-u", "rehearsal-producer", "--", "curl", "-q", "--noproxy", "*",
                    "--max-time", "2", "-fsS", "http://127.0.0.1:8000/api/v1/health/ready", ok=False).returncode == 7
