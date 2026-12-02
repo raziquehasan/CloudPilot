@@ -75,8 +75,14 @@ systemctl start cloudpilot-metadata-early.service docker.service
 if [[ $(iptables -S FORWARD | sed -n '2p') != '-A FORWARD -j DOCKER-USER' ]]; then
   iptables -I FORWARD 1 -j DOCKER-USER
 fi
+docker_user_rules=$(iptables -S DOCKER-USER | sed -n 's/^-A DOCKER-USER //p')
+if [[ $docker_user_rules == '-j RETURN' ]]; then
+  iptables -D DOCKER-USER -j RETURN
+elif [[ -n $docker_user_rules ]]; then
+  printf 'Unexpected pre-existing DOCKER-USER rules: %s\n' "$docker_user_rules" >&2
+  exit 1
+fi
 iptables -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP
-[[ $(iptables -S DOCKER-USER | grep -c '^-A DOCKER-USER ') == 1 ]]
 iptables -A DOCKER-USER -j RETURN
 ip link add cpmeta0 type dummy
 ip address add 192.0.2.1/32 dev cpmeta0
