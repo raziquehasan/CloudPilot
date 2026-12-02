@@ -16,9 +16,16 @@ new=/home/ubuntu/cloudpilot-releases/0a4afa1
 tool=/usr/local/libexec/cloudpilot/release-0a4afa1
 inputs=/etc/cloudpilot/release-0a4afa1
 state=/var/lib/cloudpilot-release-0a4afa1
-evidence=/var/lib/cloudpilot-release-evidence-0a4afa1
+production_evidence=/var/lib/cloudpilot-release-evidence-0a4afa1
+evidence=/var/lib/cloudpilot-release-rehearsal-evidence-$GITHUB_RUN_ID
+marker=/run/cloudpilot-release-rehearsal-$GITHUB_RUN_ID
+scope_file=/etc/cloudpilot/release-rehearsal-$GITHUB_RUN_ID-observers.json
+observer_service=/etc/cloudpilot/release-rehearsal-$GITHUB_RUN_ID-observer.pg_service.conf
+observer_pass=/etc/cloudpilot/release-rehearsal-$GITHUB_RUN_ID-observer.pgpass
 scratch=$(mktemp -d /var/lib/cloudpilot-rehearsal.XXXXXXXX)
-for path in "$old" "$new" "$tool" "$inputs" "$state" "$evidence" /var/lib/cloudpilot-release-5.8.3b /var/lib/cloudpilot-emergency-recovery.b6FQfcBX; do
+for path in "$old" "$new" "$tool" "$inputs" "$state" "$evidence" "$production_evidence" "$marker" \
+  "$scope_file" "$observer_service" "$observer_pass" /var/lib/cloudpilot-release-5.8.3b \
+  /var/lib/cloudpilot-emergency-recovery.b6FQfcBX; do
   [[ ! -e $path && ! -L $path ]]
 done
 for role in api web worker; do
@@ -32,8 +39,11 @@ diagnostics() {
     systemctl show cloudpilot-{api,web,worker}.service -p Id -p ActiveState -p SubState -p Result -p ExecMainStatus || true
     journalctl -u cloudpilot-api -u cloudpilot-worker -u cloudpilot-web -u cloudpilot-metadata-early --no-pager -n 45 || true
   fi
+  rm -f -- "$marker"
 }
 trap diagnostics EXIT
+printf '%s %s\n' "$GITHUB_RUN_ID" "$(cat /proc/sys/kernel/random/boot_id)" >"$marker"
+chmod 0600 "$marker"
 install -m 0755 "$node_input" /usr/bin/node.rehearsal
 mv -fT /usr/bin/node.rehearsal /usr/bin/node
 for account in ubuntu cloudpilot-api cloudpilot-web cloudpilot-worker rehearsal-migrator rehearsal-producer; do
@@ -66,6 +76,22 @@ if [[ $(iptables -S FORWARD | sed -n '2p') != '-A FORWARD -j DOCKER-USER' ]]; th
   iptables -I FORWARD 1 -j DOCKER-USER
 fi
 iptables -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP
+[[ $(iptables -S DOCKER-USER | grep -c '^-A DOCKER-USER ') == 1 ]]
+iptables -A DOCKER-USER -j RETURN
+ip link add cloudpilot-release-metadata type dummy
+ip address add 192.0.2.1/32 dev cloudpilot-release-metadata
+ip -6 address add 2001:db8::1/128 dev cloudpilot-release-metadata
+ip link set cloudpilot-release-metadata up
+ip route replace 169.254.169.254/32 dev cloudpilot-release-metadata
+ip -6 route replace fd00:ec2::254/128 dev cloudpilot-release-metadata
+ip netns add cloudpilot-release-nat
+ip link add cloudpilot-nat-host type veth peer name cloudpilot-nat-peer
+ip link set cloudpilot-nat-peer netns cloudpilot-release-nat
+ip address add 198.18.0.1/30 dev cloudpilot-nat-host
+ip link set cloudpilot-nat-host up
+ip netns exec cloudpilot-release-nat ip address add 198.18.0.2/30 dev cloudpilot-nat-peer
+ip netns exec cloudpilot-release-nat ip link set lo up
+ip netns exec cloudpilot-release-nat ip link set cloudpilot-nat-peer up
 printf '%s\n' 'Disposable metadata firewall and Docker active'
 
 docker run -d --name release-fixture-pg -p 127.0.0.1:55432:5432 \
@@ -164,14 +190,14 @@ SQL
 )
 printf '{"port":55432,"database":"fixture","user":"fixture_migrator","password":"fixture-migrator","system_identifier":%s,"database_oid":%s,"os_user":"rehearsal-migrator"}\n' \
   "$system_id" "$oid" >"$inputs/migration.json"
-cat >/etc/cloudpilot/release-0a4afa1-observer.pg_service.conf <<'ENV'
+cat >"$observer_service" <<'ENV'
 [cloudpilot-release-observer]
 host=127.0.0.1
 port=55432
 dbname=fixture
 user=fixture_observer
 ENV
-printf '%s\n' '127.0.0.1:55432:fixture:fixture_observer:fixture-observer' >/etc/cloudpilot/release-0a4afa1-observer.pgpass
+printf '%s\n' '127.0.0.1:55432:fixture:fixture_observer:fixture-observer' >"$observer_pass"
 printf '%s\n' http://localhost:8100 >"$inputs/frontend-origin"
 printf '%s\n' '{"platform":"linux","node":"22","npm":"ci","build":"pinned","tests":"isolated","frontend_inputs":"http://localhost:8100"}' >"$scratch/provenance.json"
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$scratch/key" 2>/dev/null
@@ -224,4 +250,5 @@ if [[ $scenario == startup-failure ]]; then rm -- /var/lib/cloudpilot-rehearsal-
 release evidence-rollback
 release "rollback-$scenario"
 if [[ $scenario != migration-failure ]]; then release smoke-original; fi
+[[ ! -e $production_evidence && ! -L $production_evidence ]]
 printf 'Actual release runner scenario passed: %s\n' "$scenario"

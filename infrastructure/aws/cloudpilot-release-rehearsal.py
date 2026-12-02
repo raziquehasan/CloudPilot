@@ -121,20 +121,22 @@ def fresh_evidence(mode, tool, scratch):
     spec = importlib.util.spec_from_file_location("observer", tool / "cloudpilot-release-evidence.py")
     obs = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(obs)
-    if any(obs.DIRECTORY.iterdir()):
-        obs.DIRECTORY.rename(scratch / f"observed-before-{mode}")
-        obs.DIRECTORY.mkdir(mode=0o700)
+    directory = obs.evidence_directory()
+    if any(directory.iterdir()):
+        directory.rename(scratch / f"observed-before-{mode}")
+        directory.mkdir(mode=0o700)
     identity = obs.scope_identity()
     ref = f"disposable-{os.environ['GITHUB_RUN_ID']}-{mode}"
     scope = dict(identity, old_sha=obs.OLD, new_sha=obs.NEW, mode=mode, reference=ref,
                  interval_seconds=1, redis_port=56379, redis_db=0, redis_prefix="rehearsal",
                  redis_username="fixture_observer", redis_auth="fixture-observer",
                  expected_workloads=dict.fromkeys(list(obs.DB_TABLES)[:4], 0))
-    obs.SCOPE.write_text(json.dumps(scope))
-    obs.SCOPE.chmod(0o600)
+    scope_path = obs.scope_path()
+    scope_path.write_text(json.dumps(scope))
+    scope_path.chmod(0o600)
 
     def publish(gate):
-        obs.publish(obs.DIRECTORY, obs.evidence(gate, mode, identity, ref, int(time.time())), identity)
+        obs.publish(directory, obs.evidence(gate, mode, identity, ref, int(time.time())), identity)
 
     command("python3", "-I", str(tool / "cloudpilot-release-verify.py"), "verify", str(NEW),
             str(INPUTS / "manifest.json"), str(INPUTS / "manifest.sig"), str(INPUTS / "signing.pub"),
@@ -162,8 +164,10 @@ def fresh_evidence(mode, tool, scratch):
     assert all(json.loads(command("docker", "inspect", "--format", "{{json .State.Running}}", name).stdout)
                for name in ("release-fixture-pg", "release-fixture-redis"))
     publish("dependency-health")
-    obs.firewall_check()
+    obs.firewall_check(mode)
     publish("metadata-firewall")
+    print("Verified live metadata rules, Docker NAT/forwarding, network namespaces and service identities",
+          flush=True)
     if mode != "preflight":
         prove_containment()
         publish("submission-barrier")

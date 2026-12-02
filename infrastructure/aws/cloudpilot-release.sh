@@ -37,6 +37,21 @@ ctl() { bounded 8s systemctl --no-pager "$@"; }
 property() { ctl show --value -p "$2" "$1"; }
 override() { printf '/etc/systemd/system/%s.d/99-cloudpilot-release.conf' "$1"; }
 
+evidence_directory() {
+  local directory=/var/lib/cloudpilot-release-evidence-0a4afa1 run_id marker boot_id
+  if [[ -n ${RUNNER_ENVIRONMENT:-}${GITHUB_ACTIONS:-}${GITHUB_RUN_ID:-} ]]; then
+    run_id=${GITHUB_RUN_ID:-}
+    [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && ${GITHUB_ACTIONS:-} == true &&
+       $run_id =~ ^[0-9]+$ ]] || return 1
+    marker="/run/cloudpilot-release-rehearsal-$run_id"
+    boot_id=$(cat /proc/sys/kernel/random/boot_id) || return 1
+    [[ -f $marker && ! -L $marker && $(stat -c '%u:%a:%h' "$marker") == 0:600:1 &&
+       $(cat "$marker") == "$run_id $boot_id" ]] || return 1
+    directory="/var/lib/cloudpilot-release-rehearsal-evidence-$run_id"
+  fi
+  printf '%s\n' "$directory"
+}
+
 safe_override_dir() {
   local dir=$1 metadata owner mode device
   [[ -d $dir && ! -L $dir ]] || return 1
@@ -54,8 +69,9 @@ ask() {
 }
 
 check_evidence() {
-  local phase=$1 directory=/var/lib/cloudpilot-release-evidence-0a4afa1 gate max_age
+  local phase=$1 directory gate max_age
   local -a gates
+  directory=$(evidence_directory) || fail
   case $phase in
     release)
       gates=(release-provenance effective-flags identity-permissions dependency-health metadata-firewall)
