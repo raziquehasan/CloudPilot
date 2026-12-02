@@ -37,6 +37,8 @@ diagnostics() {
   if (( code != 0 )); then
     if [[ -f $scratch/baseline.log ]]; then tail -n 24 "$scratch/baseline.log"; fi
     systemctl show cloudpilot-{api,web,worker}.service -p Id -p ActiveState -p SubState -p Result -p ExecMainStatus || true
+    iptables-save -c || true
+    nft -a list table inet cloudpilot_metadata || true
     journalctl -u cloudpilot-api -u cloudpilot-worker -u cloudpilot-web -u cloudpilot-metadata-early --no-pager -n 45 || true
   fi
   rm -f -- "$marker"
@@ -72,6 +74,7 @@ install -m 0644 "$here/workload-security/cloudpilot-metadata-early.service" /etc
 install -d -m 0700 "$inputs" "$evidence"
 systemctl daemon-reload
 systemctl start cloudpilot-metadata-early.service docker.service
+iptables -P FORWARD DROP
 if [[ $(iptables -S FORWARD | sed -n '2p') != '-A FORWARD -j DOCKER-USER' ]]; then
   iptables -I FORWARD 1 -j DOCKER-USER
 fi

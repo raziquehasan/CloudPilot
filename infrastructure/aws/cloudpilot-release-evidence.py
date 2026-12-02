@@ -12,6 +12,7 @@ import select
 import shlex
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -648,10 +649,22 @@ def verify_docker_egress_nat(container_pid):
         port = process.stdout.readline().strip()
         require(re.fullmatch(r"[1-9][0-9]{0,4}", port) and int(port) <= 65535,
                 "docker-nat-probe-unavailable")
-        run(["nsenter", "--net", f"/proc/{container_pid}/ns/net", "--",
-             "runuser", "-u", "rehearsal-producer", "--", "python3", "-I", "-c",
-             "import socket,sys; s=socket.create_connection(('198.18.0.2',int(sys.argv[1])),timeout=3); s.close()",
-             port], deadline=5)
+        command = ["nsenter", "--net", f"/proc/{container_pid}/ns/net", "--",
+                   "runuser", "-u", "rehearsal-producer", "--", "python3", "-I", "-c",
+                   "import socket,sys; s=socket.create_connection(('198.18.0.2',int(sys.argv[1])),timeout=3); s.close()",
+                   port]
+        try:
+            client = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    env=ENVIRONMENT, text=True, timeout=5)
+        except subprocess.TimeoutExpired:
+            raise Refusal("docker-nat-probe-timeout") from None
+        except OSError:
+            raise Refusal("docker-nat-probe-unavailable") from None
+        if client.returncode != 0:
+            details = client.stderr.rstrip().splitlines()
+            if details:
+                print(f"Disposable Docker NAT client probe: {details[-1][:256]}", file=sys.stderr)
+            raise Refusal("docker-nat-client-unverified") from None
         output, _ = process.communicate(timeout=5)
         require(process.returncode == 0 and output.strip() == "198.18.0.1",
                 "docker-nat-source-unverified")
