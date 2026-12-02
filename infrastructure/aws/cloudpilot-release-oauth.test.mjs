@@ -17,14 +17,21 @@ const browserFetch = globalThis.fetch;
 test("pinned OAuth route checks state and creates a scoped secure session", async (t) => {
   const userId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   const workspaceId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
-  t.mock.method(prisma.account, "findUnique", async () => ({ userId }));
-  t.mock.method(prisma.user, "update", async () => ({ id: userId }));
-  t.mock.method(prisma.workspaceMember, "findFirst", async () => ({ workspaceId }));
-  t.mock.method(prisma, "$transaction", async (work) => work({
+  const install = (target, name, implementation) => {
+    const original = target[name];
+    const replacement = t.mock.fn(implementation);
+    assert.ok(Reflect.set(target, name, replacement));
+    t.after(() => Reflect.set(target, name, original));
+    return replacement;
+  };
+  install(prisma.account, "findUnique", async () => ({ userId }));
+  install(prisma.user, "update", async () => ({ id: userId }));
+  install(prisma.workspaceMember, "findFirst", async () => ({ workspaceId }));
+  install(prisma, "$transaction", async (work) => work({
     $queryRaw: async () => [],
     workspaceMember: { findFirst: async () => ({ workspaceId }) },
   }));
-  const create = t.mock.method(prisma.session, "create", async () => ({}));
+  const create = install(prisma.session, "create", async () => ({}));
   const gh = t.mock.method(globalThis, "fetch", async (url) => {
     if (url === "https://github.com/login/oauth/access_token") return Response.json({ access_token: "fixture-access-token" });
     if (url === "https://api.github.com/user") return Response.json({ id: 123, login: "fixture", email: "fixture@example.test" });

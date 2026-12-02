@@ -247,6 +247,13 @@ jobs:
           sudo env CLOUDPILOT_DISPOSABLE_FIXTURE=yes FIXTURE_POSTGRES_PORT="$FIXTURE_POSTGRES_PORT" \
             python3 -B infrastructure/aws/cloudpilot-maintenance-admission.test.py -v
 
+      - name: Probe release migration ledger and rollback gates on disposable PostgreSQL
+        env:
+          FIXTURE_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          sudo env CLOUDPILOT_DISPOSABLE_FIXTURE=yes FIXTURE_POSTGRES_PORT="$FIXTURE_POSTGRES_PORT" \
+            python3 -B infrastructure/aws/cloudpilot-release-migrate.test.py -v
+
       - name: Rehearse five-identity dispatch and dual-pin containment on disposable services
         env:
           FIXTURE_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
