@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [cutover, migration-failure, startup-failure]
+        scenario: [cutover, migration-failure, startup-failure, interrupted-cutover]
     env:
       DATABASE_URL: postgresql://fixture:fixture@127.0.0.1:1/cloudpilot_build
       NEXT_PUBLIC_API_URL: http://localhost:8100

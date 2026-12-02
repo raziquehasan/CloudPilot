@@ -5,7 +5,7 @@ umask 077
 [[ $# == 4 && $EUID == 0 && ${RUNNER_ENVIRONMENT:-} == github-hosted &&
    ${GITHUB_ACTIONS:-} == true && ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ &&
    $(cat /proc/1/comm) == systemd ]]
-[[ $4 =~ ^(cutover|migration-failure|startup-failure)$ ]]
+[[ $4 =~ ^(cutover|migration-failure|startup-failure|interrupted-cutover)$ ]]
 original_input=$(realpath -- "$1")
 target_input=$(realpath -- "$2")
 node_input=$(realpath -- "$3")
@@ -18,7 +18,7 @@ inputs=/etc/cloudpilot/release-0a4afa1
 state=/var/lib/cloudpilot-release-0a4afa1
 evidence=/var/lib/cloudpilot-release-evidence-0a4afa1
 scratch=$(mktemp -d /var/lib/cloudpilot-rehearsal.XXXXXXXX)
-for path in "$old" "$new" "$tool" "$inputs" "$state" "$evidence" /var/lib/cloudpilot-release-5.8.3b; do
+for path in "$old" "$new" "$tool" "$inputs" "$state" "$evidence" /var/lib/cloudpilot-release-5.8.3b /var/lib/cloudpilot-emergency-recovery.b6FQfcBX; do
   [[ ! -e $path && ! -L $path ]]
 done
 for role in api web worker; do
@@ -28,6 +28,7 @@ done
 diagnostics() {
   local code=$?
   if (( code != 0 )); then
+    if [[ -f $scratch/baseline.log ]]; then tail -n 24 "$scratch/baseline.log"; fi
     systemctl show cloudpilot-{api,web,worker}.service -p Id -p ActiveState -p SubState -p Result -p ExecMainStatus || true
     journalctl -u cloudpilot-api -u cloudpilot-worker -u cloudpilot-web -u cloudpilot-metadata-early --no-pager -n 45 || true
   fi
@@ -35,13 +36,21 @@ diagnostics() {
 trap diagnostics EXIT
 install -m 0755 "$node_input" /usr/bin/node.rehearsal
 mv -fT /usr/bin/node.rehearsal /usr/bin/node
-for account in ubuntu cloudpilot-api cloudpilot-web cloudpilot-worker rehearsal-migrator; do
+for account in ubuntu cloudpilot-api cloudpilot-web cloudpilot-worker rehearsal-migrator rehearsal-producer; do
   getent passwd "$account" >/dev/null || useradd --create-home --user-group --shell /usr/sbin/nologin "$account"
 done
 chmod 0755 /home/ubuntu
 install -d -m 0755 /home/ubuntu/cloudpilot-releases "$tool"
 mv -- "$original_input" "$old"
 mv -- "$target_input" "$new"
+# npm postinstall may hard-link binaries. Preserve bytes but give signed files independent inodes.
+find "$new" -path "$new/.git" -prune -o -type f -links +1 -exec bash -ec '
+  for file; do
+    tmp=$(mktemp -- "${file%/*}/.release-copy.XXXXXXXX")
+    cp --preserve=mode,timestamps -- "$file" "$tmp"
+    mv -fT -- "$tmp" "$file"
+  done
+' bash {} +
 chmod 0755 "$old" "$new"
 chown -R root:root "$old" "$new"
 chmod -R go-w "$old" "$new"
@@ -53,8 +62,11 @@ install -m 0644 "$here/workload-security/cloudpilot-metadata-early.service" /etc
 install -d -m 0700 "$inputs" "$evidence"
 systemctl daemon-reload
 systemctl start cloudpilot-metadata-early.service docker.service
-iptables -C FORWARD -j DOCKER-USER 2>/dev/null || iptables -I FORWARD 1 -j DOCKER-USER
+if [[ $(iptables -S FORWARD | sed -n '2p') != '-A FORWARD -j DOCKER-USER' ]]; then
+  iptables -I FORWARD 1 -j DOCKER-USER
+fi
 iptables -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP
+printf '%s\n' 'Disposable metadata firewall and Docker active'
 
 docker run -d --name release-fixture-pg -p 127.0.0.1:55432:5432 \
   -e POSTGRES_PASSWORD=fixture-admin postgres:16 >/dev/null
@@ -80,6 +92,7 @@ SQL
 baseline_url=postgresql://fixture_migrator:fixture-migrator@127.0.0.1:55432/fixture?schema=public
 (cd "$old/packages/database" && runuser -u rehearsal-migrator -- env DATABASE_URL="$baseline_url" \
   /usr/bin/node "$old/node_modules/prisma/build/index.js" migrate deploy >"$scratch/baseline.log" 2>&1)
+printf '%s\n' 'Original database populated using the pinned Prisma baseline'
 admin fixture <<'SQL'
 CREATE TABLE public.rehearsal_writer (id integer);
 GRANT INSERT ON public.rehearsal_writer TO fixture_producer;
@@ -165,6 +178,9 @@ sha256sum "$inputs/signing.pub" | cut -d ' ' -f1 >"$inputs/signing.sha256"
 python3 -I "$tool/cloudpilot-release-verify.py" manifest "$new" "$scratch/provenance.json" >"$inputs/manifest.json"
 openssl dgst -sha256 -sign "$scratch/key" -out "$inputs/manifest.sig" "$inputs/manifest.json"
 rm -- "$scratch/key"
+python3 -I "$tool/cloudpilot-release-verify.py" verify "$new" \
+  "$inputs/manifest.json" "$inputs/manifest.sig" "$inputs/signing.pub" "$(cat "$inputs/signing.sha256")" \
+  --immutable --frontend-origin http://localhost:8100
 
 release() { python3 -I "$here/cloudpilot-release-rehearsal.py" "$@" "$tool" "$scratch"; }
 release smoke-original
@@ -176,7 +192,7 @@ const queue = new Queue('diagnostic', { prefix: 'rehearsal', connection: {
   host: '127.0.0.1', port: 56379, username: 'fixture_producer', password: 'fixture-producer',
 }});
 await queue.add('diagnostic', {kind:'diagnostic', correlationId:'release-rehearsal'}, {
-  jobId:'release-rehearsal', delay: 5000,
+  jobId:'release-rehearsal', delay: 12000,
 });
 await queue.close();
 JS
@@ -190,6 +206,8 @@ SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename='fixture_pr
 SQL
 redis ACL SETUSER fixture_producer off >/dev/null
 redis CLIENT KILL USER fixture_producer >/dev/null
+iptables -I OUTPUT 1 -p tcp -d 127.0.0.1 --dport 8000 -m owner --uid-owner rehearsal-producer -j REJECT
+[[ $(redis ZSCORE rehearsal:diagnostic:delayed release-rehearsal) ]]
 timeout 40 bash -c 'until [[ $(redis-cli -p 56379 ZSCORE rehearsal:diagnostic:completed release-rehearsal) ]]; do sleep 1; done'
 if [[ $scenario == migration-failure ]]; then
   admin fixture <<< 'CREATE TABLE public.aws_inventory_connections (fixture integer);'
