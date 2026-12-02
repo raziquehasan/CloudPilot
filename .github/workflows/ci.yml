@@ -173,6 +173,22 @@ jobs:
           test -s apps/worker/dist/worker.js
           test -s apps/web/.next/BUILD_ID
           grep -rFq -- "$NEXT_PUBLIC_API_URL" apps/web/.next/static
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: release-test-tooling
+          persist-credentials: false
+          sparse-checkout: infrastructure/aws/cloudpilot-release-oauth.test.mjs
+          sparse-checkout-cone-mode: false
+      - name: Check OAuth callback and session contract on compiled route
+        env:
+          NODE_ENV: production
+          REDIS_URL: redis://127.0.0.1:1
+          CORS_ORIGIN: https://release-web.example.test
+          AUTH_SECRET: fixture-only-credential-for-the-isolated-test
+          GITHUB_CLIENT_ID: fixture-client-id
+          GITHUB_CLIENT_SECRET: fixture-client-secret
+          GITHUB_CALLBACK_URL: https://release-api.example.test/api/v1/auth/github/callback
+        run: node release-test-tooling/infrastructure/aws/cloudpilot-release-oauth.test.mjs "$PWD"
 
   evidence-collectors:
     name: Evidence collectors
