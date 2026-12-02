@@ -41,8 +41,8 @@ export function assistantTurn(body: Record<string, unknown>, workspaceId: string
   const messages = body.messages.slice(-12).map(item => {
     if (!item || typeof item !== "object" || Array.isArray(item)) return null;
     const message = item as Record<string, unknown>;
-    if (!["user", "assistant"].includes(String(message.role)) || typeof message.content !== "string") return null;
-    return { role: message.role as "user" | "assistant", content: redactAssistantText(message.content).slice(0, 4000) };
+    if ((message.role !== "user" && message.role !== "assistant") || typeof message.content !== "string") return null;
+    return { role: message.role, content: redactAssistantText(message.content).slice(0, 4000) };
   });
   if (messages.some(item => item === null) || messages.at(-1)?.role !== "user" ||
       !messages.at(-1)?.content.trim() ||

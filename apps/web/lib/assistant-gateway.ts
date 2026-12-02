@@ -6,7 +6,7 @@ import {
   assistantTurn,
   redactAssistantText,
   workspaceIdPattern,
-} from "../../../../lib/assistant-policy";
+} from "./assistant-policy";
 
 const API = (process.env.API_INTERNAL_URL || process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/+$/, "");
 const scope = new AsyncLocalStorage<{ identity: string; signal: AbortSignal }>();
