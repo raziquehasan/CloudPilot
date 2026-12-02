@@ -27,7 +27,10 @@ mkdir -- "$dropin" "$scratch/old" "$scratch/new"
 sed '/^case \${1:-} in$/,$d' "$source_script" >"$scratch/library"
 # shellcheck source=/dev/null
 source "$scratch/library"
+# Both pins come from the dynamically sourced runner library.
+# shellcheck disable=SC2154
 [[ $old_sha == b41e226c7605e6431f2116c01ad250b690537789 ]]
+# shellcheck disable=SC2154
 [[ $new_sha == 0a4afa180bb5a4481548b619606fac031800b4b0 ]]
 [[ $new == /home/ubuntu/cloudpilot-releases/0a4afa1 ]]
 state=$scratch
