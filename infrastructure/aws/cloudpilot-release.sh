@@ -5,10 +5,12 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 unset CDPATH
 
 old=/home/ubuntu/CloudPilot
-new=/home/ubuntu/cloudpilot-releases/9bf5b11
+new=/home/ubuntu/cloudpilot-releases/0a4afa1
 old_sha=b41e226c7605e6431f2116c01ad250b690537789
-new_sha=9bf5b11dfb0cbfa237466556a93929417064908a
-state=/var/lib/cloudpilot-release-5.8.3b
+new_sha=0a4afa180bb5a4481548b619606fac031800b4b0
+state=/var/lib/cloudpilot-release-0a4afa1
+inputs=/etc/cloudpilot/release-0a4afa1
+toolkit=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
 units=(cloudpilot-api.service cloudpilot-web.service cloudpilot-worker.service)
 stop_order=(cloudpilot-web.service cloudpilot-api.service cloudpilot-worker.service)
 start_order=(cloudpilot-api.service cloudpilot-web.service cloudpilot-worker.service)
@@ -19,6 +21,9 @@ fail() {
   printf 'NO-GO [%s%s]\n' "${mode:+$mode/}" "$step"  >&3
   if [[ $transaction == yes ]]; then
     printf 'Keep submissions blocked. Verify systemd jobs have settled and follow the rollback runbook.\n'  >&3
+    if [[ -e $state/migration-started && ! -e $state/migration-verified ]]; then
+      printf 'Migration outcome is uncertain. Keep application units stopped and reconcile schema and ledger.\n' >&3
+    fi
   fi
   exit 1
 }
@@ -49,7 +54,7 @@ ask() {
 }
 
 check_evidence() {
-  local phase=$1 directory=/var/lib/cloudpilot-release-evidence gate max_age
+  local phase=$1 directory=/var/lib/cloudpilot-release-evidence-0a4afa1 gate max_age
   local -a gates
   case $phase in
     release)
@@ -120,7 +125,7 @@ no_jobs() {
 
 # Keep the allowlist explicit. WorkingDirectory is checked separately.
 settings_fingerprints() {
-  local unit=$1 object service=org.freedesktop.systemd1
+  local unit=$1 verify_flags=${2:-no} object service=org.freedesktop.systemd1
   local -a properties=(
     FragmentPath User Group SupplementaryGroups DynamicUser Type
     Environment EnvironmentFiles PassEnvironment UnsetEnvironment ExecSearchPath
@@ -146,6 +151,8 @@ settings_fingerprints() {
 import hashlib
 import hmac
 import json
+import os
+import re
 import sys
 
 with open(sys.argv[1], encoding="ascii") as key_file:
@@ -154,7 +161,8 @@ if len(key) != 32:
     raise ValueError("invalid fingerprint key")
 override = sys.argv[2]
 release_roots = set(sys.argv[3:5])
-expected = set(sys.argv[5:])
+unit, verify_flags = sys.argv[5:7]
+expected = set(sys.argv[7:])
 dependencies = set("Requires Wants After Before BindsTo PartOf Requisite Conflicts Upholds RequiresMountsFor OnFailure OnSuccess PropagatesReloadTo PropagatesStopTo".split())
 properties = {}
 for line in sys.stdin:
@@ -197,15 +205,62 @@ for path in sources:
     if path != override:
         with open(path, "rb") as source:
             settings["UnitSources"].append([path, hashlib.file_digest(source, "sha256").hexdigest()])
+settings["EnvironmentFileContents"] = []
+environment_files = properties["EnvironmentFiles"]
+if environment_files["type"] != "a(sb)":
+    raise ValueError("unexpected environment file signature")
+disabled = {
+    "cloudpilot-api.service": {"AWS_INVENTORY_ENABLED", "AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED"},
+    "cloudpilot-web.service": {"PERSONA_ASSISTANT_READ_ONLY"},
+    "cloudpilot-worker.service": {"AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED"},
+}.get(unit, set()) if verify_flags == "yes" else set()
+effective = {}
+if disabled:
+    if properties["Environment"]["type"] != "as" or properties["UnsetEnvironment"]["type"] != "as":
+        raise ValueError("unexpected environment signature")
+    for entry in properties["Environment"]["data"]:
+        name, _, value = entry.partition("=")
+        if name in disabled:
+            effective[name] = value
+for path, optional in environment_files["data"]:
+    if not os.path.isabs(path):
+        raise ValueError("unexpected environment file path")
+    try:
+        with open(path, "rb") as environment:
+            digest = hashlib.file_digest(environment, "sha256").hexdigest()
+            if disabled:
+                environment.seek(0)
+                # Refuse syntax that could change the meaning of later lines.
+                raw = environment.read(1024 * 1024 + 1)
+                if len(raw) > 1024 * 1024:
+                    raise ValueError("oversized environment file")
+                for line in raw.decode("utf-8").splitlines():
+                    if not line or line.startswith("#"):
+                        continue
+                    entry = re.fullmatch(r"([A-Za-z_][A-Za-z_0-9]*)=([A-Za-z0-9_.,:/@%+?&=~-]*)", line)
+                    if not entry:
+                        raise ValueError("unsupported environment file syntax")
+                    name, value = entry.groups()
+                    if name in disabled:
+                        effective[name] = value
+    except FileNotFoundError:
+        if not optional:
+            raise
+        digest = None
+    settings["EnvironmentFileContents"].append([path, digest])
+if disabled:
+    unset = {entry.partition("=")[0] for entry in properties["UnsetEnvironment"]["data"]}
+    if any(effective.get(name) != "false" or name in unset for name in disabled):
+        raise ValueError("unsafe effective feature flags")
 for name, value in sorted(settings.items()):
     payload = json.dumps([name, value], ensure_ascii=True, separators=(",", ":"))
     print(name, hmac.new(key, payload.encode(), hashlib.sha256).hexdigest())
-' "$state/fingerprint-key" "$(override "$unit")" "$old" "$new" "${properties[@]}" "${commands[@]}"
+' "$state/fingerprint-key" "$(override "$unit")" "$old" "$new" "$unit" "$verify_flags" "${properties[@]}" "${commands[@]}"
 }
 
 verify_settings() {
   local unit=$1 current expected changed
-  current=$(settings_fingerprints "$unit") || fail
+  current=$(settings_fingerprints "$unit" "${2:-no}") || fail
   expected=$(<"$state/$unit.settings")
   if [[ $current != "$expected" ]]; then
     changed=$(printf '%s\n' "$current" | awk '
@@ -219,7 +274,55 @@ verify_settings() {
 
 git_read() {
   bounded 20s runuser -u ubuntu -- env GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 \
-    git --no-optional-locks -c core.fsmonitor=false -C "$1" "$2" "${@:3}"
+    git --no-optional-locks -c core.fsmonitor=false -c "safe.directory=$1" -C "$1" "$2" "${@:3}"
+}
+
+private_input() {
+  [[ -f $1 && ! -L $1 && $(stat -c '%u:%a:%h' "$1") == 0:600:1 ]]
+}
+
+input_fingerprints() {
+  local name
+  [[ -d $inputs && ! -L $inputs && $(stat -c '%u:%a' "$inputs") == 0:700 ]] || return 1
+  for name in manifest.json manifest.sig signing.pub signing.sha256 frontend-origin migration.json; do
+    private_input "$inputs/$name" || return 1
+    sha256sum -- "$inputs/$name" || return 1
+  done
+}
+
+verify_artifacts() {
+  local digest origin
+  input_fingerprints >/dev/null || fail
+  digest=$(<"$inputs/signing.sha256")
+  origin=$(<"$inputs/frontend-origin")
+  [[ $digest =~ ^[a-f0-9]{64}$ ]] || fail
+  bounded 180s python3 -I "$toolkit/cloudpilot-release-verify.py" verify "$new" "$inputs/manifest.json" "$inputs/manifest.sig" "$inputs/signing.pub" "$digest" --immutable --frontend-origin "$origin" >/dev/null || fail
+}
+
+migration() {
+  bounded 230s python3 -I "$toolkit/cloudpilot-release-migrate.py" "$1" "$new" "$inputs/migration.json" >/dev/null
+}
+
+verify_disabled_features() {
+  local unit=$1 pid
+  pid=$(property "$unit" MainPID) || return 1
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+  bounded 8s python3 -I -c '
+import sys
+from pathlib import Path
+
+unit, pid = sys.argv[1:]
+keys = {
+    "cloudpilot-api.service": {b"AWS_INVENTORY_ENABLED", b"MANUAL_RECOVERY_ENABLED", b"AUTO_RECOVERY_ENABLED"},
+    "cloudpilot-web.service": {b"PERSONA_ASSISTANT_READ_ONLY"},
+    "cloudpilot-worker.service": {b"MANUAL_RECOVERY_ENABLED", b"AUTO_RECOVERY_ENABLED"},
+}[unit]
+entries = [entry.partition(b"=") for entry in Path(f"/proc/{pid}/environ").read_bytes().split(b"\x00")]
+for key in keys:
+    if [value for name, _, value in entries if name == key] != [b"false"]:
+        raise SystemExit(1)
+' "$unit" "$pid" || return 1
+  [[ $(property "$unit" MainPID) == "$pid" ]]
 }
 
 check_stage() {
@@ -234,6 +337,7 @@ check_stage() {
     [[ -f $new/$file && -s $new/$file ]] || fail
   done
   [[ -f /usr/local/libexec/cloudpilot/readiness.mjs ]] || fail
+  verify_artifacts
 }
 
 live_unit() {
@@ -322,6 +426,10 @@ start_units() {
     [[ $(property "$unit" ActiveState) =~ ^(inactive|failed)$ ]] || fail
     bounded 150s systemctl --job-mode=fail start "$unit" >/dev/null
     live_unit "$unit" "$root" || fail
+    if [[ $root == "$new" ]]; then
+      step="disabled-features $unit"
+      verify_disabled_features "$unit" || fail
+    fi
     step="readiness $unit"
     case $unit in
       cloudpilot-api.service) wait_health http://127.0.0.1:8000/api/v1/health/ready || fail ;;
@@ -339,7 +447,7 @@ verify_config() {
     [[ $(property "$unit" LoadState) == loaded && $(property "$unit" NeedDaemonReload) == no && \
        $(property "$unit" WorkingDirectory) == "$root" ]] || fail
     step="verify-settings $unit"
-    verify_settings "$unit"
+    if [[ $root == "$new" ]]; then verify_settings "$unit" yes; else verify_settings "$unit"; fi
   done
 }
 
@@ -347,11 +455,12 @@ check_state() {
   step=verify-transaction
   local unit path expected
   [[ -d $state && ! -L $state && $(stat -c '%u:%a' "$state") == 0:700 ]] || fail
-  for expected in prepared release.conf docker-invocation firewall-invocation fingerprint-key "${units[@]/%/.settings}"; do
+  for expected in prepared release.conf docker-invocation firewall-invocation fingerprint-key inputs.sha256 "${units[@]/%/.settings}"; do
     [[ -f $state/$expected && ! -L $state/$expected && \
        $(stat -c '%u:%a' "$state/$expected") == 0:600 ]] || fail
   done
-  [[ $(<"$state/prepared") == fingerprint-v2 ]] || fail
+  [[ $(<"$state/prepared") == 0a4afa1-fingerprint-v2 ]] || fail
+  input_fingerprints | cmp -s - "$state/inputs.sha256" || fail
   printf '[Service]\nWorkingDirectory=%s\n' "$new" | cmp -s - "$state/release.conf" || fail
   for unit in "${units[@]}"; do
     path=$(override "$unit")
@@ -387,7 +496,7 @@ if [[ $mode != rollback ]]; then
   step=release-preconditions
   [[ ! -e $state && ! -L $state ]] || fail
   check_evidence release
-  ask RELEASE-REVIEWED 'Confirm the private provenance, configuration, service access and dependency evidence in the runbook.'
+  ask RELEASE-0a4afa1-REVIEWED 'Confirm the private provenance, configuration, service access and dependency evidence.'
   check_stage
   for unit in "${units[@]}"; do
     path=$(override "$unit")
@@ -401,8 +510,8 @@ if [[ $mode != rollback ]]; then
   fi
 
   step=drain-and-authorization
-  ask DRAIN-VERIFIED 'Confirm all producers are blocked and current queue, database, outbox and recovery evidence passes.'
-  ask DEPLOY-9bf5b11 'Confirm production interruption and recorded dependency risk acceptance.'
+  ask DRAIN-0a4afa1-VERIFIED 'Confirm all producers are blocked and current queue, database, outbox and recovery evidence passes.'
+  ask DEPLOY-0a4afa1 'Confirm production interruption, verified backup, migration, and recorded dependency risk acceptance.'
   no_jobs || fail
   for unit in "${units[@]}"; do live_unit "$unit" "$old" || fail; done
   check_stage
@@ -416,12 +525,13 @@ if [[ $mode != rollback ]]; then
   python3 -I -c 'import secrets; print(secrets.token_hex(32))' >"$state/fingerprint-key"
   for unit in "${units[@]}"; do
     step="record-settings $unit"
-    settings_fingerprints "$unit" >"$state/$unit.settings"
+    settings_fingerprints "$unit" yes >"$state/$unit.settings"
   done
   step=record-prepared
   printf '%s\n' "$docker_invocation" >"$state/docker-invocation"
   printf '%s\n' "$firewall_invocation" >"$state/firewall-invocation"
-  printf 'fingerprint-v2\n' >"$state/prepared"
+  input_fingerprints >"$state/inputs.sha256"
+  printf '0a4afa1-fingerprint-v2\n' >"$state/prepared"
   sync -f "$state"
   check_state
   check_evidence drain
@@ -431,6 +541,19 @@ if [[ $mode != rollback ]]; then
   sync -f "$state"
 
   stop_units
+  step=migration-baseline
+  dependencies_unchanged || fail
+  migration baseline || fail
+  step=migration-apply
+  touch -- "$state/migration-started"
+  sync -f "$state"
+  migration deploy || fail
+  step=migration-postconditions
+  migration closed || fail
+  touch -- "$state/migration-verified"
+  sync -f "$state"
+  check_state
+  verify_artifacts
   for unit in "${units[@]}"; do
     step="install-override $unit"
     path=$(override "$unit")
@@ -443,7 +566,7 @@ if [[ $mode != rollback ]]; then
   verify_config "$new"
   start_units "$new"
   step=confirm-new-runtime
-  ask NEW-HEALTH-VERIFIED 'Confirm the private post-start worker, dependency, flag, firewall and workload evidence.'
+  ask HEALTH-0a4afa1-VERIFIED 'Confirm the private post-start worker, dependency, flag, firewall and workload evidence.'
   for unit in "${units[@]}"; do live_unit "$unit" "$new" || fail; done
   no_jobs || fail
   dependencies_unchanged || fail
@@ -470,14 +593,22 @@ else
   [[ -f $state/interruption-started && ! -L $state/interruption-started &&
      $(stat -c "%u:%a" "$state/interruption-started") == 0:600 ]] || fail
   [[ $(git_read "$old" rev-parse --verify HEAD) == "$old_sha" ]] || fail
-  ask ROLLBACK-DRAIN-VERIFIED 'Confirm ingress remains blocked, workloads are drained, jobs have settled, and the old release is safe to start.'
-  ask ROLLBACK-b41e226 'Confirm production interruption to restore the existing release.'
+  ask ROLLBACK-DRAIN-0a4afa1-VERIFIED 'Confirm ingress remains blocked, workloads are drained, jobs have settled, and the old release is safe to start.'
+  ask ROLLBACK-0a4afa1-TO-b41e226 'Confirm production interruption to restore the existing release.'
   check_state
   check_evidence release
   check_evidence drain
   step=rollback-dependencies
   dependencies_unchanged || fail
   stop_units
+  step=rollback-migration-state
+  if [[ -e $state/migration-started || -L $state/migration-started ]]; then
+    private_input "$state/migration-started" || fail
+    private_input "$state/migration-verified" || fail
+    migration settled || fail
+  else
+    migration baseline || fail
+  fi
   for unit in "${units[@]}"; do
     step="rollback-remove-override $unit"
     path=$(override "$unit")

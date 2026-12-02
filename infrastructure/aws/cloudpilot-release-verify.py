@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 from urllib.parse import urlsplit
 
-STAGED = "9bf5b11dfb0cbfa237466556a93929417064908a"
+STAGED = "0a4afa180bb5a4481548b619606fac031800b4b0"
 INCIDENT_PATHS = (
     Path("/var/lib/cloudpilot-release-5.8.3b"),
     Path("/var/lib/cloudpilot-emergency-recovery.b6FQfcBX"),
@@ -31,6 +31,13 @@ class Refusal(Exception):
 def check(ok, stage):
     if not ok:
         raise Refusal(stage)
+
+
+def verify_frontend_origin(origin, provenance):
+    # The sole cleartext origin is the operator's local SSH port forward.
+    check(origin == "http://localhost:8100" or re.fullmatch(r"https://[a-zA-Z0-9.-]+(?::[0-9]+)?", origin),
+          "unsupported-frontend-origin")
+    check(provenance["frontend_inputs"] == origin, "frontend-origin-mismatch")
 
 
 def json_object(pairs):
@@ -73,7 +80,7 @@ def open_root(root, flags):
         raise
 
 
-def scan(root, *, incident=False):
+def scan(root, *, incident=False, immutable=False):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     if incident:
         flags |= os.O_NOATIME
@@ -84,6 +91,9 @@ def scan(root, *, incident=False):
         info = os.stat(name, dir_fd=directory, follow_symlinks=False)
         check(info.st_dev == allowed_device, "unexpected-device")
         mode = stat.S_IMODE(info.st_mode)
+        if immutable:
+            check(info.st_uid == 0 and (stat.S_ISLNK(info.st_mode) or not mode & 0o022), "writable-release-artifact")
+            check(not stat.S_ISREG(info.st_mode) or info.st_nlink == 1, "linked-release-artifact")
         item = {"mode": mode}
         if incident:
             item.update(uid=info.st_uid, gid=info.st_gid, size=info.st_size,
@@ -127,6 +137,8 @@ def scan(root, *, incident=False):
     fd = open_root(root, flags)
     try:
         info = os.fstat(fd)
+        if immutable:
+            check(info.st_uid == 0 and not info.st_mode & 0o022, "writable-release-root")
         if incident:
             entries["."] = dict(type="directory", mode=stat.S_IMODE(info.st_mode),
                                 uid=info.st_uid, gid=info.st_gid, size=info.st_size,
@@ -194,23 +206,30 @@ def check_git(root, entries, commit):
         check(actual == oid, "tracked-source-mismatch")
 
 
-def inspect(root, commit):
-    entries = scan(root)
+def inspect(root, commit, *, immutable=False):
+    if immutable:
+        parent_fd = open_root(root.parent, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            parent = os.fstat(parent_fd)
+            check(parent.st_uid == 0 and not parent.st_mode & 0o022, "writable-release-parent")
+        finally:
+            os.close(parent_fd)
+    entries = scan(root, immutable=immutable)
     check(all(entries.get(name, {}).get("type") == ("directory" if name in REQUIRED[-3:] else "file")
               for name in REQUIRED), "required-artifact-missing")
     check_git(root, entries, commit)
     return entries
 
 
-def create_manifest(root, provenance, commit=STAGED):
+def create_manifest(root, provenance, commit=STAGED, *, immutable=False):
     check(set(provenance) == {"platform", "node", "npm", "build", "tests", "frontend_inputs"}
           and all(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,255}", value)
                   for value in provenance.values()), "invalid-provenance")
     return {"format": 1, "commit": commit, "provenance": provenance,
-            "entries": inspect(root, commit)}
+            "entries": inspect(root, commit, immutable=immutable)}
 
 
-def verify_manifest(root, manifest_path, signature, public_key, key_digest, commit=STAGED):
+def verify_manifest(root, manifest_path, signature, public_key, key_digest, commit=STAGED, *, immutable=False):
     raw = manifest_path.read_bytes()
     check(len(raw) <= 128 * 1024 * 1024, "manifest-too-large")
     key = public_key.read_bytes()
@@ -226,7 +245,7 @@ def verify_manifest(root, manifest_path, signature, public_key, key_digest, comm
             raise Refusal("invalid-manifest-signature") from None
     decoded = json.loads(raw, object_pairs_hook=json_object)
     check(isinstance(decoded, dict) and decoded.get("commit") == commit, "unexpected-manifest-commit")
-    check(decoded == create_manifest(root, decoded["provenance"], commit), "manifest-tree-mismatch")
+    check(decoded == create_manifest(root, decoded["provenance"], commit, immutable=immutable), "manifest-tree-mismatch")
     return decoded["provenance"]
 
 
@@ -371,7 +390,7 @@ for path, required, denied in json.load(sys.stdin):
 def permissions_plan(path):
     plan = private_plan(path)
     check(set(plan) == {"api", "worker", "web"}, "invalid-permissions-plan")
-    roots = ("/home/ubuntu/CloudPilot", "/home/ubuntu/cloudpilot-releases/9bf5b11")
+    roots = ("/home/ubuntu/CloudPilot", "/home/ubuntu/cloudpilot-releases/0a4afa1")
     artifacts = {"api": "apps/api/dist/server.js", "worker": "apps/worker/dist/worker.js",
                  "web": "apps/web/.next/BUILD_ID"}
     for role, entry in plan.items():
@@ -426,6 +445,8 @@ def main():
     for argument in ("root", "manifest", "signature", "public_key"):
         verify.add_argument(argument, type=Path)
     verify.add_argument("key_digest")
+    verify.add_argument("--immutable", action="store_true")
+    verify.add_argument("--frontend-origin")
     config = sub.add_parser("configuration-diagnostic")
     config.add_argument("private_plan", type=Path)
     permissions = sub.add_parser("permissions-diagnostic")
@@ -440,7 +461,10 @@ def main():
             print(json.dumps(value, sort_keys=True, separators=(",", ":")))
             return 0
         if args.action == "verify":
-            verify_manifest(args.root, args.manifest, args.signature, args.public_key, args.key_digest)
+            provenance = verify_manifest(args.root, args.manifest, args.signature, args.public_key, args.key_digest,
+                                         immutable=args.immutable)
+            if args.frontend_origin is not None:
+                verify_frontend_origin(args.frontend_origin, provenance)
         elif args.action == "configuration-diagnostic":
             configuration_plan(args.private_plan)
             print("DIAGNOSTIC [configuration-literals-match]")

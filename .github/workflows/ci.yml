@@ -130,9 +130,85 @@ jobs:
       - name: Run deployment fixtures
         if: success() || failure()
         run: sudo python3 infrastructure/aws/cloudpilot-release.test.py -v
+      - name: Test target migration and rollback gates
+        if: success() || failure()
+        run: python3 -B infrastructure/aws/cloudpilot-release-migrate.test.py -v
       - name: Test a synthetic service on the disposable runner systemd
         if: success() || failure()
         run: sudo bash infrastructure/aws/cloudpilot-release.systemd-test.sh --disposable-systemd-vm
+
+  release-pinned-builds:
+    name: Release build (${{ matrix.release.name }})
+    if: github.event_name == 'pull_request' && github.head_ref == 'feat/ec2-release-99eab4d-tooling'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        release:
+          - name: original
+            sha: b41e226c7605e6431f2116c01ad250b690537789
+          - name: target
+            sha: 0a4afa180bb5a4481548b619606fac031800b4b0
+    env:
+      DATABASE_URL: postgresql://fixture:fixture@127.0.0.1:1/cloudpilot_build
+      NEXT_PUBLIC_API_URL: ${{ matrix.release.name == 'target' && 'http://localhost:8100' || 'https://release-api.example.test' }}
+      NEXT_TELEMETRY_DISABLED: '1'
+      AWS_EC2_METADATA_DISABLED: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.release.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Build pinned app and check browser API origin
+        run: |
+          test "$(git rev-parse HEAD)" = '${{ matrix.release.sha }}'
+          npm ci
+          npm run build
+          test -s apps/api/dist/server.js
+          test -s apps/worker/dist/worker.js
+          test -s apps/web/.next/BUILD_ID
+          grep -rFq -- "$NEXT_PUBLIC_API_URL" apps/web/.next/static
+      - name: Smoke-test polished login and signup from the production build
+        if: matrix.release.name == 'target'
+        working-directory: apps/web
+        run: |
+          node ../../node_modules/next/dist/bin/next start --hostname 127.0.0.1 --port 3100 &
+          web_pid=$!
+          trap 'kill "$web_pid" 2>/dev/null || true' EXIT
+          curl --noproxy '*' --fail --silent --show-error --retry 10 --retry-connrefused --max-time 5 \
+            http://127.0.0.1:3100/login -o "$RUNNER_TEMP/release-login.html"
+          curl --noproxy '*' --fail --silent --show-error --max-time 5 \
+            http://127.0.0.1:3100/signup -o "$RUNNER_TEMP/release-signup.html"
+          for page in login signup; do
+            html="$RUNNER_TEMP/release-$page.html"
+            grep -Fq 'Deploy smarter. Monitor better. Build with confidence.' "$html"
+            grep -Fq 'Continue with GitHub' "$html"
+            grep -Fq 'All rights reserved.' "$html"
+            if grep -Eiq 'development preview|authentication integration is pending|github oauth login is ready' "$html"; then exit 1; fi
+          done
+          grep -Fq 'Welcome back' "$RUNNER_TEMP/release-login.html"
+          grep -Fq 'Create your account' "$RUNNER_TEMP/release-signup.html"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: release-test-tooling
+          persist-credentials: false
+          sparse-checkout: infrastructure/aws/cloudpilot-release-oauth.test.mjs
+          sparse-checkout-cone-mode: false
+      - name: Check OAuth callback and session contract on compiled route
+        env:
+          NODE_ENV: production
+          REDIS_URL: redis://127.0.0.1:1
+          CORS_ORIGIN: ${{ matrix.release.name == 'target' && 'http://localhost:3100' || 'https://release-web.example.test' }}
+          AUTH_SECRET: fixture-only-credential-for-the-isolated-test
+          GITHUB_CLIENT_ID: fixture-client-id
+          GITHUB_CLIENT_SECRET: fixture-client-secret
+          GITHUB_CALLBACK_URL: ${{ matrix.release.name == 'target' && 'http://localhost:8100/api/v1/auth/github/callback' || 'https://release-api.example.test/api/v1/auth/github/callback' }}
+        run: node release-test-tooling/infrastructure/aws/cloudpilot-release-oauth.test.mjs "$PWD"
 
   evidence-collectors:
     name: Evidence collectors
@@ -190,6 +266,13 @@ jobs:
         run: |
           sudo env CLOUDPILOT_DISPOSABLE_FIXTURE=yes FIXTURE_POSTGRES_PORT="$FIXTURE_POSTGRES_PORT" \
             python3 -B infrastructure/aws/cloudpilot-maintenance-admission.test.py -v
+
+      - name: Probe release migration ledger and rollback gates on disposable PostgreSQL
+        env:
+          FIXTURE_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          sudo env CLOUDPILOT_DISPOSABLE_FIXTURE=yes FIXTURE_POSTGRES_PORT="$FIXTURE_POSTGRES_PORT" \
+            python3 -B infrastructure/aws/cloudpilot-release-migrate.test.py -v
 
       - name: Rehearse five-identity dispatch and dual-pin containment on disposable services
         env:
