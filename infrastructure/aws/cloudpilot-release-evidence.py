@@ -456,9 +456,12 @@ def iptables_chain_rules(rules, chain):
 
 
 def docker_forwarding(rules):
-    policies = re.findall(r"^:FORWARD\s+(\S+)", rules, re.MULTILINE)
-    forward = iptables_chain_rules(rules, "FORWARD")
-    docker = iptables_chain_rules(rules, "DOCKER-USER")
+    filter_table = re.search(r"(?ms)^\*filter\r?\n(.*?)^COMMIT\r?$", rules)
+    require(filter_table is not None, "docker-forwarding-order-unverified")
+    filter_rules = filter_table.group(1)
+    policies = re.findall(r"^:FORWARD\s+(\S+)", filter_rules, re.MULTILINE)
+    forward = iptables_chain_rules(filter_rules, "FORWARD")
+    docker = iptables_chain_rules(filter_rules, "DOCKER-USER")
     require(policies == ["DROP"] and forward
             and forward[0][0] == "-A FORWARD -j DOCKER-USER"
             and len(docker) == 2
@@ -622,7 +625,7 @@ def verify_metadata_reachability(service_ids, container_pid):
         increase_counter("output_imds", rule_index, before)
     before = nft_rule_counters(json.loads(run(
         ["nft", "-j", "-n", "list", "table", "inet", "cloudpilot_metadata"])), "forward_imds")
-    run(["nsenter", "--net", f"/proc/{container_pid}/ns/net", "--",
+    run(["nsenter", f"--net=/proc/{container_pid}/ns/net", "--",
          "runuser", "-u", "rehearsal-producer", "--", "python3", "-I", "-c",
          "import socket,sys\n"
          "try:socket.create_connection(('169.254.169.254',80),timeout=1)\n"
@@ -649,7 +652,7 @@ def verify_docker_egress_nat(container_pid):
         port = process.stdout.readline().strip()
         require(re.fullmatch(r"[1-9][0-9]{0,4}", port) and int(port) <= 65535,
                 "docker-nat-probe-unavailable")
-        command = ["nsenter", "--net", f"/proc/{container_pid}/ns/net", "--",
+        command = ["nsenter", f"--net=/proc/{container_pid}/ns/net", "--",
                    "runuser", "-u", "rehearsal-producer", "--", "python3", "-I", "-c",
                    "import socket,sys; s=socket.create_connection(('198.18.0.2',int(sys.argv[1])),timeout=3); s.close()",
                    port]
