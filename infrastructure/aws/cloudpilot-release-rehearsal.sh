@@ -187,6 +187,7 @@ EnvironmentFile=$inputs/runtime.env
 ExecStartPre=/usr/bin/test ! -e /var/lib/cloudpilot-rehearsal-fail-start
 ExecStart=$command
 TimeoutStopSec=30
+SuccessExitStatus=143
 UNIT
   chmod 0644 "/etc/systemd/system/cloudpilot-$role.service"
 done
