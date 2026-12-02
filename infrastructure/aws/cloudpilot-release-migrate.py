@@ -83,7 +83,7 @@ def config(path):
 def postgres(target, query):
     sql = ("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; "
            "SET LOCAL statement_timeout = '5s'; SET LOCAL lock_timeout = '2s'; "
-           "SET LOCAL row_security = off; " + IDENTITY + query + "COMMIT;")
+           "SET LOCAL row_security = off; SET LOCAL search_path = pg_catalog; " + IDENTITY + query + "COMMIT;")
     env = dict(ENV, PGHOST="127.0.0.1", PGPORT=str(target["port"]), PGDATABASE=target["database"],
                PGUSER=target["user"], PGPASSWORD=target["password"], PGCONNECT_TIMEOUT="3")
     result = subprocess.run(["/usr/bin/psql", "-XwqAt", "-F", "|", "-v", "ON_ERROR_STOP=1"],

@@ -125,7 +125,7 @@ no_jobs() {
 
 # Keep the allowlist explicit. WorkingDirectory is checked separately.
 settings_fingerprints() {
-  local unit=$1 object service=org.freedesktop.systemd1
+  local unit=$1 verify_flags=${2:-no} object service=org.freedesktop.systemd1
   local -a properties=(
     FragmentPath User Group SupplementaryGroups DynamicUser Type
     Environment EnvironmentFiles PassEnvironment UnsetEnvironment ExecSearchPath
@@ -152,6 +152,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sys
 
 with open(sys.argv[1], encoding="ascii") as key_file:
@@ -160,7 +161,8 @@ if len(key) != 32:
     raise ValueError("invalid fingerprint key")
 override = sys.argv[2]
 release_roots = set(sys.argv[3:5])
-expected = set(sys.argv[5:])
+unit, verify_flags = sys.argv[5:7]
+expected = set(sys.argv[7:])
 dependencies = set("Requires Wants After Before BindsTo PartOf Requisite Conflicts Upholds RequiresMountsFor OnFailure OnSuccess PropagatesReloadTo PropagatesStopTo".split())
 properties = {}
 for line in sys.stdin:
@@ -207,26 +209,58 @@ settings["EnvironmentFileContents"] = []
 environment_files = properties["EnvironmentFiles"]
 if environment_files["type"] != "a(sb)":
     raise ValueError("unexpected environment file signature")
+disabled = {
+    "cloudpilot-api.service": {"AWS_INVENTORY_ENABLED", "AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED"},
+    "cloudpilot-web.service": {"PERSONA_ASSISTANT_READ_ONLY"},
+    "cloudpilot-worker.service": {"AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED"},
+}.get(unit, set()) if verify_flags == "yes" else set()
+effective = {}
+if disabled:
+    if properties["Environment"]["type"] != "as" or properties["UnsetEnvironment"]["type"] != "as":
+        raise ValueError("unexpected environment signature")
+    for entry in properties["Environment"]["data"]:
+        name, _, value = entry.partition("=")
+        if name in disabled:
+            effective[name] = value
 for path, optional in environment_files["data"]:
     if not os.path.isabs(path):
         raise ValueError("unexpected environment file path")
     try:
         with open(path, "rb") as environment:
             digest = hashlib.file_digest(environment, "sha256").hexdigest()
+            if disabled:
+                environment.seek(0)
+                # Refuse syntax that could change the meaning of later lines.
+                raw = environment.read(1024 * 1024 + 1)
+                if len(raw) > 1024 * 1024:
+                    raise ValueError("oversized environment file")
+                for line in raw.decode("utf-8").splitlines():
+                    if not line or line.startswith("#"):
+                        continue
+                    entry = re.fullmatch(r"([A-Za-z_][A-Za-z_0-9]*)=([A-Za-z0-9_.,:/@%+?&=~-]*)", line)
+                    if not entry:
+                        raise ValueError("unsupported environment file syntax")
+                    name, value = entry.groups()
+                    if name in disabled:
+                        effective[name] = value
     except FileNotFoundError:
         if not optional:
             raise
         digest = None
     settings["EnvironmentFileContents"].append([path, digest])
+if disabled:
+    unset = {entry.partition("=")[0] for entry in properties["UnsetEnvironment"]["data"]}
+    if any(effective.get(name) != "false" or name in unset for name in disabled):
+        raise ValueError("unsafe effective feature flags")
 for name, value in sorted(settings.items()):
     payload = json.dumps([name, value], ensure_ascii=True, separators=(",", ":"))
     print(name, hmac.new(key, payload.encode(), hashlib.sha256).hexdigest())
-' "$state/fingerprint-key" "$(override "$unit")" "$old" "$new" "${properties[@]}" "${commands[@]}"
+' "$state/fingerprint-key" "$(override "$unit")" "$old" "$new" "$unit" "$verify_flags" "${properties[@]}" "${commands[@]}"
 }
 
 verify_settings() {
   local unit=$1 current expected changed
-  current=$(settings_fingerprints "$unit") || fail
+  current=$(settings_fingerprints "$unit" "${2:-no}") || fail
   expected=$(<"$state/$unit.settings")
   if [[ $current != "$expected" ]]; then
     changed=$(printf '%s\n' "$current" | awk '
@@ -413,7 +447,7 @@ verify_config() {
     [[ $(property "$unit" LoadState) == loaded && $(property "$unit" NeedDaemonReload) == no && \
        $(property "$unit" WorkingDirectory) == "$root" ]] || fail
     step="verify-settings $unit"
-    verify_settings "$unit"
+    if [[ $root == "$new" ]]; then verify_settings "$unit" yes; else verify_settings "$unit"; fi
   done
 }
 
@@ -491,7 +525,7 @@ if [[ $mode != rollback ]]; then
   python3 -I -c 'import secrets; print(secrets.token_hex(32))' >"$state/fingerprint-key"
   for unit in "${units[@]}"; do
     step="record-settings $unit"
-    settings_fingerprints "$unit" >"$state/$unit.settings"
+    settings_fingerprints "$unit" yes >"$state/$unit.settings"
   done
   step=record-prepared
   printf '%s\n' "$docker_invocation" >"$state/docker-invocation"
@@ -569,7 +603,8 @@ else
   stop_units
   step=rollback-migration-state
   if [[ -e $state/migration-started || -L $state/migration-started ]]; then
-    private_input "$state/migration-started" && private_input "$state/migration-verified" || fail
+    private_input "$state/migration-started" || fail
+    private_input "$state/migration-verified" || fail
     migration settled || fail
   else
     migration baseline || fail

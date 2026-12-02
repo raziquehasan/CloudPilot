@@ -112,6 +112,12 @@ for name in os.environ["dependency_names"].split():
 props["FragmentPath"]["data"] = str(root / "unit")
 props["DropInPaths"] = {"type": "as", "data": [str(root / "unrelated.conf")]}
 props["EnvironmentFiles"] = {"type": "a(sb)", "data": [[str(root / "environment"), False]]}
+props["Environment"] = {"type": "as", "data": [f"{key}=false" for key in (
+    "AWS_INVENTORY_ENABLED", "AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED", "PERSONA_ASSISTANT_READ_ONLY"
+)]}
+props["UnsetEnvironment"] = {"type": "as", "data": []}
+if os.environ["fault"] == "unsafe-flags":
+    props["Environment"]["data"].append("AUTO_RECOVERY_ENABLED=true")
 if loaded:
     props["DropInPaths"]["data"].append(str(root / unit / "99-cloudpilot-release.conf"))
 props["ActiveState"] = {"type": "s", "data": "inactive" if stopped else "active"}
@@ -242,6 +248,11 @@ class ReleaseTests(unittest.TestCase):
         log = (self.root / "log").read_text()
         self.assertNotIn("start ", log)
         self.assertNotIn("reload", log)
+
+    def test_enabled_recovery_prevents_interruption(self):
+        self.release("deploy", "unsafe-flags", "record-settings")
+        self.assertFalse((self.state / "interruption-started").exists())
+        self.assertFalse((self.root / "log").exists())
 
     def test_partial_override_and_interrupted_deployment(self):
         for fault in ("link", "interrupt"):
