@@ -148,6 +148,89 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(collector.Refusal, "firewall-policy-mismatch"):
             collector.nft_policy(document, 2001)
 
+    def test_production_firewall_evidence_remains_fail_closed(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(collector.Refusal, "firewall-topology-review-required"):
+                collector.firewall_check()
+
+    @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "Linux root required")
+    def test_rehearsal_paths_are_run_scoped_and_marker_bound(self):
+        run_id = "12345"
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        with tempfile.TemporaryDirectory() as directory:
+            marker_root = Path(directory)
+            marker = marker_root / f"cloudpilot-release-rehearsal-{run_id}"
+            marker.write_text(f"{run_id} {boot_id}\n", encoding="ascii")
+            marker.chmod(0o600)
+            environment = {"RUNNER_ENVIRONMENT": "github-hosted", "GITHUB_ACTIONS": "true",
+                           "GITHUB_RUN_ID": run_id}
+            with patch.dict(os.environ, environment, clear=True), \
+                 patch.object(collector, "REHEARSAL_MARKER", marker_root):
+                self.assertEqual(collector.evidence_directory(),
+                                 Path(f"/var/lib/cloudpilot-release-rehearsal-evidence-{run_id}"))
+                self.assertEqual(collector.scope_path(),
+                                 Path(f"/etc/cloudpilot/release-rehearsal-{run_id}-observers.json"))
+                self.assertNotEqual(collector.evidence_directory(), collector.DIRECTORY)
+                marker.write_text("wrong run\n", encoding="ascii")
+                with self.assertRaisesRegex(collector.Refusal, "invalid-rehearsal-context"):
+                    collector.evidence_directory()
+
+    def test_nft_hook_order_rejects_unreviewed_preemption(self):
+        ruleset = {"nftables": [
+            {"chain": {"family": "ip", "table": "filter", "name": "FORWARD",
+                       "hook": "forward", "prio": 0}},
+            {"chain": {"family": "ip", "table": "filter", "name": "OUTPUT",
+                       "hook": "output", "prio": 0}},
+        ]}
+        collector.nft_hook_reachability(ruleset)
+        earlier = {"nftables": [*ruleset["nftables"], {
+            "chain": {"family": "ip", "table": "raw", "name": "OUTPUT",
+                      "hook": "output", "prio": -10},
+        }]}
+        with self.assertRaisesRegex(collector.Refusal, "firewall-hook-order-unverified"):
+            collector.nft_hook_reachability(earlier)
+        with self.assertRaisesRegex(collector.Refusal, "firewall-flowtable-unreviewed"):
+            collector.nft_hook_reachability({"nftables": [{"flowtable": {}}]})
+
+    def test_docker_forwarding_order_and_default_policy(self):
+        rules = """*filter
+:FORWARD DROP [0:0]
+:DOCKER-USER - [0:0]
+-A FORWARD -j DOCKER-USER
+-A FORWARD -j DOCKER-FORWARD
+[3:120] -A DOCKER-USER -d 169.254.169.254/32 -j DROP
+[7:280] -A DOCKER-USER -j RETURN
+COMMIT
+"""
+        self.assertEqual(collector.docker_forwarding(rules), 7)
+        for invalid in (
+            rules.replace(":FORWARD DROP", ":FORWARD ACCEPT"),
+            rules.replace("-A DOCKER-USER -d 169.254.169.254/32 -j DROP",
+                          "-A DOCKER-USER -j RETURN\n-A DOCKER-USER -d 169.254.169.254/32 -j DROP"),
+            rules.replace("-A FORWARD -j DOCKER-USER", "-A FORWARD -j ACCEPT"),
+        ):
+            with self.assertRaisesRegex(collector.Refusal, "docker-forwarding-order-unverified"):
+                collector.docker_forwarding(invalid)
+
+    def test_docker_nat_is_loopback_scoped_and_matches_live_container(self):
+        rules = """*nat
+:PREROUTING ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+:DOCKER - [0:0]
+-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER
+-A OUTPUT ! -d 127.0.0.0/8 -m addrtype --dst-type LOCAL -j DOCKER
+-A POSTROUTING -s 172.18.0.0/16 ! -o docker0 -j MASQUERADE
+-A DOCKER ! -i docker0 -p tcp -m tcp -d 127.0.0.1/32 --dport 55432 -j DNAT --to-destination 172.18.0.2:5432
+COMMIT
+"""
+        collector.docker_nat_topology(
+            rules, "172.18.0.0/16", {55432: ("172.18.0.2", 5432)})
+        with self.assertRaisesRegex(collector.Refusal, "docker-nat-port-unverified"):
+            collector.docker_nat_topology(
+                rules.replace("-d 127.0.0.1/32 ", ""), "172.18.0.0/16",
+                {55432: ("172.18.0.2", 5432)})
+
     def test_observer_failures_and_timeouts_are_sanitized(self):
         for error, reason in (
             (subprocess.TimeoutExpired("fixture", 8, output="secret"), "observer-timeout"),

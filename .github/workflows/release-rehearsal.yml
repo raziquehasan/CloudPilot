@@ -1,0 +1,62 @@
+name: Full-stack release rehearsal
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release-rehearsal.yml
+      - infrastructure/aws/cloudpilot-release*
+
+permissions:
+  contents: read
+
+jobs:
+  rehearsal:
+    name: Actual runner (${{ matrix.scenario }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [cutover, migration-failure, startup-failure, interrupted-cutover]
+    env:
+      DATABASE_URL: postgresql://fixture:fixture@127.0.0.1:1/cloudpilot_build
+      NEXT_PUBLIC_API_URL: http://localhost:8100
+      NEXT_TELEMETRY_DISABLED: '1'
+      AWS_EC2_METADATA_DISABLED: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Build both pinned applications
+        run: |
+          for entry in original:b41e226c7605e6431f2116c01ad250b690537789 target:0a4afa180bb5a4481548b619606fac031800b4b0; do
+            destination="$RUNNER_TEMP/${entry%%:*}"
+            git clone --quiet --no-local "$GITHUB_WORKSPACE" "$destination"
+            git -C "$destination" checkout --quiet --detach "${entry#*:}"
+            (cd "$destination" && npm ci && npm run build)
+          done
+      - name: Run the pinned release and rollback on the disposable VM
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client redis-tools nftables
+          sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+            GITHUB_RUN_ID="$GITHUB_RUN_ID" bash infrastructure/aws/cloudpilot-release-rehearsal.sh \
+            "$RUNNER_TEMP/original" "$RUNNER_TEMP/target" "$(command -v node)" '${{ matrix.scenario }}'
+      - name: Reuse compiled OAuth fixture with tunnel settings
+        if: success() && matrix.scenario == 'cutover'
+        env:
+          NODE_ENV: production
+          REDIS_URL: redis://127.0.0.1:1
+          CORS_ORIGIN: http://localhost:3100
+          AUTH_SECRET: fixture-only-credential-for-the-isolated-test
+          GITHUB_CLIENT_ID: fixture-client-id
+          GITHUB_CLIENT_SECRET: fixture-client-secret
+          GITHUB_CALLBACK_URL: http://localhost:8100/api/v1/auth/github/callback
+          LOG_LEVEL: silent
+        run: node infrastructure/aws/cloudpilot-release-oauth.test.mjs /home/ubuntu/cloudpilot-releases/0a4afa1

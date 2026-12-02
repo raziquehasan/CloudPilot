@@ -3,12 +3,16 @@
 import argparse
 import configparser
 from contextlib import contextmanager
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import select
+import shlex
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -18,6 +22,7 @@ DIRECTORY = Path("/var/lib/cloudpilot-release-evidence-0a4afa1")
 SCOPE = Path("/etc/cloudpilot/release-0a4afa1-observers.json")
 PG_SERVICE = Path("/etc/cloudpilot/release-0a4afa1-observer.pg_service.conf")
 PG_PASS = Path("/etc/cloudpilot/release-0a4afa1-observer.pgpass")
+REHEARSAL_MARKER = Path("/run")
 MODES = ("preflight", "deploy", "rollback")
 DRAIN = ("queue-drain", "database-outbox-drain", "recovery-drain")
 GATES = (
@@ -51,6 +56,47 @@ class Refusal(Exception):
 def require(condition, stage):
     if not condition:
         raise Refusal(stage)
+
+
+def rehearsal_run_id():
+    keys = ("RUNNER_ENVIRONMENT", "GITHUB_ACTIONS", "GITHUB_RUN_ID")
+    if not any(os.environ.get(key) for key in keys):
+        return None
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    require(os.geteuid() == 0 and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and os.environ.get("GITHUB_ACTIONS") == "true"
+            and re.fullmatch(r"[0-9]+", run_id), "invalid-rehearsal-context")
+    marker = REHEARSAL_MARKER / f"cloudpilot-release-rehearsal-{run_id}"
+    expected = f"{run_id} {Path('/proc/sys/kernel/random/boot_id').read_text().strip()}\n"
+    try:
+        fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        raise Refusal("invalid-rehearsal-context") from None
+    with os.fdopen(fd, encoding="ascii") as file:
+        verify_private_file(os.fstat(file.fileno()))
+        require(file.read(256) == expected, "invalid-rehearsal-context")
+    return run_id
+
+
+def evidence_directory():
+    run_id = rehearsal_run_id()
+    return Path(f"/var/lib/cloudpilot-release-rehearsal-evidence-{run_id}") if run_id else DIRECTORY
+
+
+def scope_path():
+    run_id = rehearsal_run_id()
+    return Path(f"/etc/cloudpilot/release-rehearsal-{run_id}-observers.json") if run_id else SCOPE
+
+
+def pg_service_path():
+    run_id = rehearsal_run_id()
+    return (Path(f"/etc/cloudpilot/release-rehearsal-{run_id}-observer.pg_service.conf")
+            if run_id else PG_SERVICE)
+
+
+def pg_pass_path():
+    run_id = rehearsal_run_id()
+    return Path(f"/etc/cloudpilot/release-rehearsal-{run_id}-observer.pgpass") if run_id else PG_PASS
 
 
 def unique_dict(pairs):
@@ -178,7 +224,7 @@ def publish(path, record, identity):
 
 
 def load_scope(identity, mode, gate):
-    scope = secure_json(SCOPE)
+    scope = secure_json(scope_path())
     require(scope.get("old_sha") == OLD and scope.get("new_sha") == NEW
             and scope.get("mode") == mode
             and all(scope.get(key) == value for key, value in identity.items()), "unapproved-observer-scope")
@@ -238,9 +284,11 @@ def lease_sql(table, columns):
 
 
 def postgres_target():
-    verify_private_file(PG_PASS.lstat())
+    password_file = pg_pass_path()
+    service_file = pg_service_path()
+    verify_private_file(password_file.lstat())
     service = configparser.ConfigParser(interpolation=None, strict=True)
-    with os.fdopen(os.open(PG_SERVICE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), encoding="ascii") as file:
+    with os.fdopen(os.open(service_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), encoding="ascii") as file:
         verify_private_file(os.fstat(file.fileno()))
         content = file.read(4097)
         require(len(content) <= 4096, "invalid-postgres-service")
@@ -259,7 +307,7 @@ def postgres_target():
 
 def postgres_environment(target):
     return {"PGHOST": target["host"], "PGPORT": target["port"], "PGDATABASE": target["dbname"],
-            "PGUSER": target["user"], "PGPASSFILE": str(PG_PASS), "PGCONNECT_TIMEOUT": "3"}
+            "PGUSER": target["user"], "PGPASSFILE": str(pg_pass_path()), "PGCONNECT_TIMEOUT": "3"}
 
 
 def postgres(sql):
@@ -380,27 +428,271 @@ def nft_policy(document, api_uid):
     require(len(actual) == len(expected), "firewall-policy-mismatch")
 
 
+def nft_hook_reachability(document):
+    priorities = {"forward": -300, "output": -10}
+    require(isinstance(document, dict) and isinstance(document.get("nftables"), list),
+            "firewall-hook-order-unverified")
+    for entry in document["nftables"]:
+        require(isinstance(entry, dict) and "flowtable" not in entry, "firewall-flowtable-unreviewed")
+        chain = entry.get("chain")
+        if not isinstance(chain, dict) or chain.get("hook") not in priorities:
+            continue
+        hook = chain["hook"]
+        priority = chain.get("prio")
+        require(type(priority) is int, "firewall-hook-order-unverified")
+        if chain.get("table") == "cloudpilot_metadata":
+            require(priority == priorities[hook], "firewall-hook-order-unverified")
+        else:
+            require(priority != priorities[hook], "firewall-hook-order-unverified")
+
+
+def iptables_chain_rules(rules, chain):
+    result = []
+    for raw in rules.splitlines():
+        match = re.fullmatch(r"(?:\[(\d+):(\d+)\]\s+)?(-A\s+\S+.*)", raw)
+        if match and match.group(3).split()[1] == chain:
+            result.append((match.group(3), int(match.group(1) or 0)))
+    return result
+
+
 def docker_forwarding(rules):
-    lines = rules.splitlines()
-    # Restrict the supported prefix to unconditional jumps and drops. A
-    # conditional or earlier verdict requires manual topology review.
-    forward = [line for line in lines if line.startswith("-A FORWARD ")]
-    docker = [line for line in lines if line.startswith("-A DOCKER-USER ")]
-    require(forward[:1] == ["-A FORWARD -j DOCKER-USER"]
-            and docker[:1] == ["-A DOCKER-USER -d 169.254.169.254/32 -j DROP"],
+    filter_table = re.search(r"(?ms)^\*filter\r?\n(.*?)^COMMIT\r?$", rules)
+    require(filter_table is not None, "docker-forwarding-order-unverified")
+    filter_rules = filter_table.group(1)
+    policies = re.findall(r"^:FORWARD\s+(\S+)", filter_rules, re.MULTILINE)
+    forward = iptables_chain_rules(filter_rules, "FORWARD")
+    docker = iptables_chain_rules(filter_rules, "DOCKER-USER")
+    require(policies == ["DROP"] and forward
+            and forward[0][0] == "-A FORWARD -j DOCKER-USER"
+            and len(docker) == 2
+            and docker[0][0] == "-A DOCKER-USER -d 169.254.169.254/32 -j DROP"
+            and docker[1][0] == "-A DOCKER-USER -j RETURN",
             "docker-forwarding-order-unverified")
+    return docker[1][1]
 
 
-def firewall_check():
-    ids = [run(["id", "-u", f"cloudpilot-{role}"]) for role in ("api", "web", "worker")]
-    require(all(re.fullmatch(UID, value) for value in ids) and len(set(ids)) == 3,
-            "firewall-service-identities")
+def docker_nat_topology(rules, subnet, published):
+    network = ipaddress.ip_network(subnet, strict=True)
+    nat_rules = []
+    for raw, _ in iptables_chain_rules(rules, "DOCKER"):
+        nat_rules.append(shlex.split(raw))
+    for host_port, (container_ip, container_port) in published.items():
+        matches = [tokens for tokens in nat_rules if "-j" in tokens and tokens[tokens.index("-j") + 1] == "DNAT"
+                   and "--dport" in tokens and tokens[tokens.index("--dport") + 1] == str(host_port)]
+        require(len(matches) == 1, "docker-nat-port-unverified")
+        tokens = matches[0]
+        require("-d" in tokens and tokens[tokens.index("-d") + 1] == "127.0.0.1/32"
+                and "--to-destination" in tokens
+                and tokens[tokens.index("--to-destination") + 1] == f"{container_ip}:{container_port}",
+                "docker-nat-port-unverified")
+    postrouting = [shlex.split(raw) for raw, _ in iptables_chain_rules(rules, "POSTROUTING")]
+    source = str(network)
+    require(any("-s" in tokens and tokens[tokens.index("-s") + 1] == source and "-j" in tokens
+                and tokens[tokens.index("-j") + 1] == "MASQUERADE" for tokens in postrouting),
+            "docker-nat-masquerade-unverified")
+    prerouting = [shlex.split(raw) for raw, _ in iptables_chain_rules(rules, "PREROUTING")]
+    output = [shlex.split(raw) for raw, _ in iptables_chain_rules(rules, "OUTPUT")]
+    require(any("-j" in tokens and tokens[tokens.index("-j") + 1] == "DOCKER" for tokens in prerouting)
+            and any("-j" in tokens and tokens[tokens.index("-j") + 1] == "DOCKER" for tokens in output),
+            "docker-nat-dispatch-unverified")
+
+
+def nft_rule_counters(document, chain):
+    counters = []
+    for entry in document["nftables"]:
+        rule = entry.get("rule")
+        if not isinstance(rule, dict) or rule.get("chain") != chain:
+            continue
+        counter = next((expression["counter"] for expression in rule.get("expr", [])
+                        if isinstance(expression, dict) and "counter" in expression), None)
+        require(isinstance(counter, dict) and type(counter.get("packets")) is int,
+                "firewall-counter-unavailable")
+        counters.append(counter["packets"])
+    return counters
+
+
+def increase_counter(chain, index, before):
+    after = nft_rule_counters(
+        json.loads(run(["nft", "-j", "-n", "list", "table", "inet", "cloudpilot_metadata"])), chain)
+    require(index < len(before) and index < len(after) and after[index] > before[index],
+            "firewall-rule-unreachable")
+
+
+def metadata_probe(identity, address, ipv6=False):
+    script = (
+        "import socket,sys\n"
+        "family=socket.AF_INET6 if sys.argv[2]=='6' else socket.AF_INET\n"
+        "target=(sys.argv[1],80,0,0) if family==socket.AF_INET6 else (sys.argv[1],80)\n"
+        "s=socket.socket(family,socket.SOCK_STREAM);s.settimeout(1)\n"
+        "try:s.connect(target)\n"
+        "except OSError:sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    command = ["python3", "-I", "-c", script, address, "6" if ipv6 else "4"]
+    if identity == "root":
+        run(command)
+    else:
+        run(["runuser", "-u", identity, "--", *command])
+
+
+def verify_service_network_and_identities(allow_stopped=False):
+    host_namespace = os.stat("/proc/1/ns/net").st_ino
+    identities = {}
+    for role in ("api", "web", "worker"):
+        account = f"cloudpilot-{role}"
+        unit = f"{account}.service"
+        state = unit_property(unit, "ActiveState")
+        require(unit_property(unit, "User") == account
+                and unit_property(unit, "Group") == account, "firewall-service-identity")
+        uid = run(["id", "-u", account])
+        group = run(["id", "-g", account])
+        require(re.fullmatch(UID, uid) and re.fullmatch(UID, group), "firewall-service-identity")
+        pid = unit_property(unit, "MainPID")
+        if state == "active" and unit_property(unit, "SubState") == "running":
+            require(re.fullmatch(UID, pid), "firewall-service-process")
+            status = dict(line.split(":", 1) for line in (Path("/proc") / pid / "status").read_text().splitlines()
+                          if ":" in line)
+            require(status["Uid"].split()[1] == uid and status["Gid"].split()[1] == group
+                    and os.stat(Path("/proc") / pid / "ns/net").st_ino == host_namespace,
+                    "firewall-service-identity")
+        else:
+            require(allow_stopped and state in ("inactive", "failed") and pid == "0",
+                    "firewall-service-process")
+        identities[role] = int(uid)
+    require(len(set(identities.values())) == 3, "firewall-service-identity")
+    return identities
+
+
+def docker_fixture_topology():
+    expected = {"release-fixture-pg": ("5432/tcp", "55432"),
+                "release-fixture-redis": ("6379/tcp", "56379")}
+    published = {}
+    namespace_ids = set()
+    network_info = json.loads(run(["docker", "network", "inspect", "bridge"]))[0]
+    require(network_info.get("Driver") == "bridge" and network_info.get("Scope") == "local"
+            and network_info.get("EnableIPv6") is False
+            and network_info.get("Internal") is False, "docker-network-topology-unverified")
+    configuration = network_info.get("IPAM", {}).get("Config", [])
+    require(len(configuration) == 1, "docker-network-topology-unverified")
+    subnet = configuration[0].get("Subnet")
+    ipaddress.ip_network(subnet, strict=True)
+    network_id = network_info.get("Id")
+    for name, (container_port, host_port) in expected.items():
+        item = json.loads(run(["docker", "inspect", name]))[0]
+        require(item.get("State", {}).get("Running") is True
+                and item.get("HostConfig", {}).get("NetworkMode") in ("default", "bridge")
+                and item.get("HostConfig", {}).get("Privileged") is False,
+                "docker-container-topology-unverified")
+        binding = item.get("NetworkSettings", {}).get("Ports", {}).get(container_port)
+        require(isinstance(binding, list) and len(binding) == 1
+                and binding[0] == {"HostIp": "127.0.0.1", "HostPort": host_port},
+                "docker-port-exposure-unverified")
+        networks = item["NetworkSettings"].get("Networks", {})
+        bridge = networks.get("bridge")
+        require(set(networks) == {"bridge"} and bridge and bridge.get("NetworkID") == network_id,
+                "docker-network-topology-unverified")
+        container_ip = bridge.get("IPAddress")
+        require(ipaddress.ip_address(container_ip) in ipaddress.ip_network(subnet),
+                "docker-network-topology-unverified")
+        pid = item.get("State", {}).get("Pid")
+        require(type(pid) is int and pid > 1, "docker-container-topology-unverified")
+        namespace_id = os.stat(f"/proc/{pid}/ns/net").st_ino
+        require(namespace_id != os.stat("/proc/1/ns/net").st_ino and namespace_id not in namespace_ids,
+                "docker-network-namespace-unverified")
+        namespace_ids.add(namespace_id)
+        published[int(host_port)] = (container_ip, int(container_port.split("/")[0]))
+    return subnet, published, item["State"]["Pid"]
+
+
+def verify_metadata_reachability(service_ids, container_pid):
+    require("cpmeta0" in run(["ip", "route", "get", "169.254.169.254"]),
+            "rehearsal-metadata-route-unverified")
+    require("cpmeta0" in run(["ip", "-6", "route", "get", "fd00:ec2::254"]),
+            "rehearsal-metadata-route-unverified")
+    cases = (("root", 0, "169.254.169.254", False, 0),
+             ("cloudpilot-api", service_ids["api"], "169.254.169.254", False, 1),
+             ("cloudpilot-web", service_ids["web"], "169.254.169.254", False, 2),
+             ("cloudpilot-worker", service_ids["worker"], "169.254.169.254", False, 2),
+             ("root", 0, "fd00:ec2::254", True, 3),
+             ("cloudpilot-api", service_ids["api"], "fd00:ec2::254", True, 3),
+             ("cloudpilot-web", service_ids["web"], "fd00:ec2::254", True, 3),
+             ("cloudpilot-worker", service_ids["worker"], "fd00:ec2::254", True, 3))
+    for identity, uid, address, ipv6, rule_index in cases:
+        require(run(["id", "-u", identity]) == str(uid), "firewall-service-identity")
+        before = nft_rule_counters(json.loads(run(
+            ["nft", "-j", "-n", "list", "table", "inet", "cloudpilot_metadata"])), "output_imds")
+        metadata_probe(identity, address, ipv6)
+        increase_counter("output_imds", rule_index, before)
+    before = nft_rule_counters(json.loads(run(
+        ["nft", "-j", "-n", "list", "table", "inet", "cloudpilot_metadata"])), "forward_imds")
+    run(["nsenter", f"--net=/proc/{container_pid}/ns/net", "--",
+         "runuser", "-u", "rehearsal-producer", "--", "python3", "-I", "-c",
+         "import socket,sys\n"
+         "try:socket.create_connection(('169.254.169.254',80),timeout=1)\n"
+         "except OSError:sys.exit(0)\n"
+         "sys.exit(1)"], deadline=5)
+    increase_counter("forward_imds", 0, before)
+
+
+def verify_docker_egress_nat(container_pid):
+    require(run(["sysctl", "-n", "net.ipv4.ip_forward"]) == "1", "docker-forwarding-disabled")
+    before_forwarding = docker_forwarding(run(["iptables-save", "-c"]))
+    server = (
+        "import socket\n"
+        "s=socket.socket();s.bind(('198.18.0.2',0));s.listen(1)\n"
+        "print(s.getsockname()[1],flush=True)\n"
+        "c,_=s.accept();print(c.getpeername()[0],flush=True);c.close();s.close()\n"
+    )
+    process = subprocess.Popen(
+        ["ip", "netns", "exec", "cloudpilot-release-nat", "python3", "-I", "-c", server],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=ENVIRONMENT)
+    try:
+        require(process.stdout is not None and select.select([process.stdout], [], [], 5)[0],
+                "docker-nat-probe-timeout")
+        port = process.stdout.readline().strip()
+        require(re.fullmatch(r"[1-9][0-9]{0,4}", port) and int(port) <= 65535,
+                "docker-nat-probe-unavailable")
+        command = ["nsenter", f"--net=/proc/{container_pid}/ns/net", "--",
+                   "runuser", "-u", "rehearsal-producer", "--", "python3", "-I", "-c",
+                   "import socket,sys; s=socket.create_connection(('198.18.0.2',int(sys.argv[1])),timeout=3); s.close()",
+                   port]
+        try:
+            client = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    env=ENVIRONMENT, text=True, timeout=5)
+        except subprocess.TimeoutExpired:
+            raise Refusal("docker-nat-probe-timeout") from None
+        except OSError:
+            raise Refusal("docker-nat-probe-unavailable") from None
+        if client.returncode != 0:
+            details = client.stderr.rstrip().splitlines()
+            if details:
+                print(f"Disposable Docker NAT client probe: {details[-1][:256]}", file=sys.stderr)
+            raise Refusal("docker-nat-client-unverified") from None
+        output, _ = process.communicate(timeout=5)
+        require(process.returncode == 0 and output.strip() == "198.18.0.1",
+                "docker-nat-source-unverified")
+        require(docker_forwarding(run(["iptables-save", "-c"])) > before_forwarding,
+                "docker-forwarding-unreachable")
+    except subprocess.TimeoutExpired:
+        raise Refusal("docker-nat-probe-timeout") from None
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=2)
+
+
+def firewall_check(mode="preflight"):
+    require(mode in MODES, "invalid-evidence-mode")
+    require(rehearsal_run_id() is not None, "firewall-topology-review-required")
+    identities = verify_service_network_and_identities(allow_stopped=mode == "rollback")
     nft_policy(json.loads(run(["nft", "-j", "-n", "list", "table", "inet", "cloudpilot_metadata"])),
-               int(ids[0]))
-    docker_forwarding(run(["iptables-save"]))
-    # The full gate requires reviewed rule reachability, NAT, namespace and
-    # workload topology observations beyond the provisioned table.
-    raise Refusal("firewall-topology-review-required")
+               identities["api"])
+    nft_hook_reachability(json.loads(run(["nft", "-j", "-n", "list", "ruleset"])))
+    docker_forwarding(run(["iptables-save", "-c"]))
+    subnet, published, container_pid = docker_fixture_topology()
+    docker_nat_topology(run(["iptables-save", "-t", "nat", "-c"]), subnet, published)
+    verify_docker_egress_nat(container_pid)
+    verify_metadata_reachability(identities, container_pid)
 
 
 def identity_check():
@@ -468,7 +760,7 @@ def collect(mode, gate, write):
     require(scope_identity() == identity and load_scope(identity, mode, gate) == scope,
             "observation-scope-changed")
     if write:
-        publish(DIRECTORY, evidence(gate, mode, identity, scope["reference"], observed_at), identity)
+        publish(evidence_directory(), evidence(gate, mode, identity, scope["reference"], observed_at), identity)
     return {"gate": gate, "verdict": "pass", "counts": second, "published": write}
 
 

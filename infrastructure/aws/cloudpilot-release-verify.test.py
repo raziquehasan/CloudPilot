@@ -139,10 +139,17 @@ class VerificationTests(unittest.TestCase):
                     verify.permission_probe(65534, 65534, [], probe)
 
     def test_forwarding_order_and_missing_dependency_observation(self):
-        rules = "-A FORWARD -j DOCKER-USER\n-A DOCKER-USER -d 169.254.169.254/32 -j DROP"
+        rules = ("*security\n:FORWARD ACCEPT [0:0]\nCOMMIT\n"
+                 "*filter\n:FORWARD DROP [0:0]\n-A FORWARD -j DOCKER-USER\n"
+                 "-A DOCKER-USER -d 169.254.169.254/32 -j DROP\n"
+                 "-A DOCKER-USER -j RETURN\nCOMMIT\n")
         evidence.docker_forwarding(rules)
+        invalid_rules = ("*filter\n:FORWARD DROP [0:0]\n-A FORWARD -j ACCEPT\n"
+                         "-A FORWARD -j DOCKER-USER\n"
+                         "-A DOCKER-USER -d 169.254.169.254/32 -j DROP\n"
+                         "-A DOCKER-USER -j RETURN\nCOMMIT\n")
         with self.assertRaisesRegex(evidence.Refusal, "docker-forwarding-order"):
-            evidence.docker_forwarding("-A FORWARD -j ACCEPT\n" + rules)
+            evidence.docker_forwarding(invalid_rules)
         with patch.object(evidence, "scope_identity", return_value={"fixture": True}):
             with self.assertRaisesRegex(evidence.Refusal, "authoritative-container-health-unavailable"):
                 evidence.dependency_check()
