@@ -295,7 +295,7 @@ verify_artifacts() {
   input_fingerprints >/dev/null || fail
   digest=$(<"$inputs/signing.sha256")
   origin=$(<"$inputs/frontend-origin")
-  [[ $digest =~ ^[a-f0-9]{64}$ && $origin =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ ]] || fail
+  [[ $digest =~ ^[a-f0-9]{64}$ ]] || fail
   bounded 180s python3 -I "$toolkit/cloudpilot-release-verify.py" verify "$new" "$inputs/manifest.json" "$inputs/manifest.sig" "$inputs/signing.pub" "$digest" --immutable --frontend-origin "$origin" >/dev/null || fail
 }
 

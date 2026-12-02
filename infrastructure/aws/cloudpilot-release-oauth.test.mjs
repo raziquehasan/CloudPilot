@@ -1,17 +1,13 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
 
 const root = resolve(process.argv[2] ?? ".");
-const fromRelease = createRequire(resolve(root, "apps/api/package.json"));
 const { prisma } = await import(pathToFileURL(resolve(root, "packages/database/dist/index.js")));
-const { githubAuthRouter } = await import(pathToFileURL(resolve(root, "apps/api/dist/routes/github-auth.routes.js")));
+const { createApp } = await import(pathToFileURL(resolve(root, "apps/api/dist/app.js")));
 const { hashSecret } = await import(pathToFileURL(resolve(root, "apps/api/dist/services/session.service.js")));
-const express = fromRelease("express");
-const cookieParser = fromRelease("cookie-parser");
 const browserFetch = globalThis.fetch;
 
 test("pinned OAuth route checks state and creates a scoped secure session", async (t) => {
@@ -38,13 +34,21 @@ test("pinned OAuth route checks state and creates a scoped secure session", asyn
     throw new Error("Unexpected outbound fixture request");
   });
 
-  const app = express();
-  app.use(cookieParser());
-  app.use("/api/v1/auth/github", githubAuthRouter);
-  const server = app.listen(0, "127.0.0.1");
+  const server = createApp().listen(0, "127.0.0.1");
   t.after(() => new Promise((done) => server.close(done)));
   await once(server, "listening");
-  const origin = `http://127.0.0.1:${server.address().port}/api/v1/auth/github`;
+  const auth = `http://127.0.0.1:${server.address().port}/api/v1/auth`;
+  for (const path of ["login", "register"]) {
+    const response = await browserFetch(`${auth}/${path}`, {
+      method: "POST", headers: { origin: process.env.CORS_ORIGIN, "content-type": "application/json" }, body: "{}",
+    });
+    assert.equal(response.status, 400);
+    assert.equal(response.headers.get("access-control-allow-origin"), process.env.CORS_ORIGIN);
+    assert.equal(response.headers.get("access-control-allow-credentials"), "true");
+  }
+  const forbidden = await browserFetch(`${auth}/login`, { method: "POST", headers: { origin: "https://foreign.example.test" } });
+  assert.equal(forbidden.status, 403);
+  const origin = `${auth}/github`;
   const start = await browserFetch(`${origin}/start`, { redirect: "manual" });
   assert.equal(start.status, 302);
   const location = new URL(start.headers.get("location"));

@@ -33,6 +33,13 @@ def check(ok, stage):
         raise Refusal(stage)
 
 
+def verify_frontend_origin(origin, provenance):
+    # The sole cleartext origin is the operator's local SSH port forward.
+    check(origin == "http://localhost:8100" or re.fullmatch(r"https://[a-zA-Z0-9.-]+(?::[0-9]+)?", origin),
+          "unsupported-frontend-origin")
+    check(provenance["frontend_inputs"] == origin, "frontend-origin-mismatch")
+
+
 def json_object(pairs):
     value = dict(pairs)
     check(len(value) == len(pairs), "duplicate-json-key")
@@ -457,7 +464,7 @@ def main():
             provenance = verify_manifest(args.root, args.manifest, args.signature, args.public_key, args.key_digest,
                                          immutable=args.immutable)
             if args.frontend_origin is not None:
-                check(provenance["frontend_inputs"] == args.frontend_origin, "frontend-origin-mismatch")
+                verify_frontend_origin(args.frontend_origin, provenance)
         elif args.action == "configuration-diagnostic":
             configuration_plan(args.private_plan)
             print("DIAGNOSTIC [configuration-literals-match]")

@@ -27,6 +27,15 @@ evidence = load("cloudpilot-release-evidence")
 
 
 class VerificationTests(unittest.TestCase):
+    def test_only_the_approved_tunnel_origin_allows_http(self):
+        for origin in ("http://localhost:8100", "https://api.example.test"):
+            verify.verify_frontend_origin(origin, {"frontend_inputs": origin})
+        for origin in ("http://127.0.0.1:8100", "http://localhost:8000", "http://api.example.test", "http://localhost:8100/"):
+            with self.assertRaisesRegex(verify.Refusal, "unsupported-frontend-origin"):
+                verify.verify_frontend_origin(origin, {"frontend_inputs": origin})
+        with self.assertRaisesRegex(verify.Refusal, "frontend-origin-mismatch"):
+            verify.verify_frontend_origin("http://localhost:8100", {"frontend_inputs": "https://api.example.test"})
+
     def test_signed_manifest_and_unexpected_inputs(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
