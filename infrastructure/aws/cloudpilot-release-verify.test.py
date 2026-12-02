@@ -139,7 +139,8 @@ class VerificationTests(unittest.TestCase):
                     verify.permission_probe(65534, 65534, [], probe)
 
     def test_forwarding_order_and_missing_dependency_observation(self):
-        rules = "-A FORWARD -j DOCKER-USER\n-A DOCKER-USER -d 169.254.169.254/32 -j DROP"
+        rules = (":FORWARD DROP [0:0]\n-A FORWARD -j DOCKER-USER\n"
+                 "-A DOCKER-USER -d 169.254.169.254/32 -j DROP\n-A DOCKER-USER -j RETURN")
         evidence.docker_forwarding(rules)
         with self.assertRaisesRegex(evidence.Refusal, "docker-forwarding-order"):
             evidence.docker_forwarding("-A FORWARD -j ACCEPT\n" + rules)

@@ -78,20 +78,20 @@ fi
 iptables -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP
 [[ $(iptables -S DOCKER-USER | grep -c '^-A DOCKER-USER ') == 1 ]]
 iptables -A DOCKER-USER -j RETURN
-ip link add cloudpilot-release-metadata type dummy
-ip address add 192.0.2.1/32 dev cloudpilot-release-metadata
-ip -6 address add 2001:db8::1/128 dev cloudpilot-release-metadata
-ip link set cloudpilot-release-metadata up
-ip route replace 169.254.169.254/32 dev cloudpilot-release-metadata
-ip -6 route replace fd00:ec2::254/128 dev cloudpilot-release-metadata
+ip link add cpmeta0 type dummy
+ip address add 192.0.2.1/32 dev cpmeta0
+ip -6 address add 2001:db8::1/128 dev cpmeta0
+ip link set cpmeta0 up
+ip route replace 169.254.169.254/32 dev cpmeta0
+ip -6 route replace fd00:ec2::254/128 dev cpmeta0
 ip netns add cloudpilot-release-nat
-ip link add cloudpilot-nat-host type veth peer name cloudpilot-nat-peer
-ip link set cloudpilot-nat-peer netns cloudpilot-release-nat
-ip address add 198.18.0.1/30 dev cloudpilot-nat-host
-ip link set cloudpilot-nat-host up
-ip netns exec cloudpilot-release-nat ip address add 198.18.0.2/30 dev cloudpilot-nat-peer
+ip link add cpnat0 type veth peer name cpnat1
+ip link set cpnat1 netns cloudpilot-release-nat
+ip address add 198.18.0.1/30 dev cpnat0
+ip link set cpnat0 up
+ip netns exec cloudpilot-release-nat ip address add 198.18.0.2/30 dev cpnat1
 ip netns exec cloudpilot-release-nat ip link set lo up
-ip netns exec cloudpilot-release-nat ip link set cloudpilot-nat-peer up
+ip netns exec cloudpilot-release-nat ip link set cpnat1 up
 printf '%s\n' 'Disposable metadata firewall and Docker active'
 
 docker run -d --name release-fixture-pg -p 127.0.0.1:55432:5432 \

@@ -601,9 +601,9 @@ def docker_fixture_topology():
 
 
 def verify_metadata_reachability(service_ids, container_pid):
-    require("cloudpilot-release-metadata" in run(["ip", "route", "get", "169.254.169.254"]),
+    require("cpmeta0" in run(["ip", "route", "get", "169.254.169.254"]),
             "rehearsal-metadata-route-unverified")
-    require("cloudpilot-release-metadata" in run(["ip", "-6", "route", "get", "fd00:ec2::254"]),
+    require("cpmeta0" in run(["ip", "-6", "route", "get", "fd00:ec2::254"]),
             "rehearsal-metadata-route-unverified")
     cases = (("root", 0, "169.254.169.254", False, 0),
              ("cloudpilot-api", service_ids["api"], "169.254.169.254", False, 1),
