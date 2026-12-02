@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# Destructive fixture setup. Run only on a fresh GitHub-hosted VM.
+set -Eeuo pipefail
+umask 077
+[[ $# == 4 && $EUID == 0 && ${RUNNER_ENVIRONMENT:-} == github-hosted &&
+   ${GITHUB_ACTIONS:-} == true && ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ &&
+   $(cat /proc/1/comm) == systemd ]]
+[[ $4 =~ ^(cutover|migration-failure|startup-failure)$ ]]
+original_input=$(realpath -- "$1")
+target_input=$(realpath -- "$2")
+node_input=$(realpath -- "$3")
+scenario=$4
+here=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
+old=/home/ubuntu/CloudPilot
+new=/home/ubuntu/cloudpilot-releases/0a4afa1
+tool=/usr/local/libexec/cloudpilot/release-0a4afa1
+inputs=/etc/cloudpilot/release-0a4afa1
+state=/var/lib/cloudpilot-release-0a4afa1
+evidence=/var/lib/cloudpilot-release-evidence-0a4afa1
+scratch=$(mktemp -d /var/lib/cloudpilot-rehearsal.XXXXXXXX)
+for path in "$old" "$new" "$tool" "$inputs" "$state" "$evidence" /var/lib/cloudpilot-release-5.8.3b; do
+  [[ ! -e $path && ! -L $path ]]
+done
+for role in api web worker; do
+  [[ ! -e /etc/systemd/system/cloudpilot-$role.service ]]
+done
+
+diagnostics() {
+  local code=$?
+  if (( code != 0 )); then
+    systemctl show cloudpilot-{api,web,worker}.service -p Id -p ActiveState -p SubState -p Result -p ExecMainStatus || true
+    journalctl -u cloudpilot-api -u cloudpilot-worker -u cloudpilot-web -u cloudpilot-metadata-early --no-pager -n 45 || true
+  fi
+}
+trap diagnostics EXIT
+install -m 0755 "$node_input" /usr/bin/node.rehearsal
+mv -fT /usr/bin/node.rehearsal /usr/bin/node
+for account in ubuntu cloudpilot-api cloudpilot-web cloudpilot-worker rehearsal-migrator; do
+  getent passwd "$account" >/dev/null || useradd --create-home --user-group --shell /usr/sbin/nologin "$account"
+done
+chmod 0755 /home/ubuntu
+install -d -m 0755 /home/ubuntu/cloudpilot-releases "$tool"
+mv -- "$original_input" "$old"
+mv -- "$target_input" "$new"
+chmod 0755 "$old" "$new"
+chown -R root:root "$old" "$new"
+chmod -R go-w "$old" "$new"
+install -m 0755 "$here/cloudpilot-release.sh" "$tool/"
+install -m 0644 "$here"/cloudpilot-release-{migrate,verify,evidence}.py "$tool/"
+install -m 0644 "$here/startup-readiness/readiness.mjs" /usr/local/libexec/cloudpilot/
+install -m 0755 "$here/workload-security/apply-metadata-firewall.sh" /usr/local/sbin/cloudpilot-apply-metadata-firewall
+install -m 0644 "$here/workload-security/cloudpilot-metadata-early.service" /etc/systemd/system/
+install -d -m 0700 "$inputs" "$evidence"
+systemctl daemon-reload
+systemctl start cloudpilot-metadata-early.service docker.service
+iptables -C FORWARD -j DOCKER-USER 2>/dev/null || iptables -I FORWARD 1 -j DOCKER-USER
+iptables -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP
+
+docker run -d --name release-fixture-pg -p 127.0.0.1:55432:5432 \
+  -e POSTGRES_PASSWORD=fixture-admin postgres:16 >/dev/null
+docker run -d --name release-fixture-redis -p 127.0.0.1:56379:6379 redis:7.4 >/dev/null
+admin() {
+  PGPASSWORD=fixture-admin psql -XwqAt -h 127.0.0.1 -p 55432 -U postgres -d "${1:-postgres}" -v ON_ERROR_STOP=1
+}
+timeout 45 bash -c 'until pg_isready -qh 127.0.0.1 -p 55432; do sleep 1; done'
+timeout 45 bash -c 'until [[ $(redis-cli -p 56379 PING) == PONG ]]; do sleep 1; done'
+admin <<'SQL'
+CREATE ROLE fixture_migrator LOGIN PASSWORD 'fixture-migrator';
+CREATE ROLE fixture_app LOGIN PASSWORD 'fixture-app';
+CREATE ROLE fixture_observer LOGIN PASSWORD 'fixture-observer';
+CREATE ROLE fixture_producer LOGIN PASSWORD 'fixture-producer';
+CREATE DATABASE fixture OWNER fixture_migrator;
+SQL
+admin fixture <<'SQL'
+GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO fixture_migrator;
+ALTER DEFAULT PRIVILEGES FOR ROLE fixture_migrator GRANT SELECT ON TABLES TO fixture_observer;
+ALTER DEFAULT PRIVILEGES FOR ROLE fixture_migrator GRANT SELECT,INSERT,UPDATE,DELETE ON TABLES TO fixture_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE fixture_migrator GRANT USAGE,SELECT ON SEQUENCES TO fixture_app;
+SQL
+baseline_url=postgresql://fixture_migrator:fixture-migrator@127.0.0.1:55432/fixture?schema=public
+(cd "$old/packages/database" && runuser -u rehearsal-migrator -- env DATABASE_URL="$baseline_url" \
+  /usr/bin/node "$old/node_modules/prisma/build/index.js" migrate deploy >"$scratch/baseline.log" 2>&1)
+admin fixture <<'SQL'
+CREATE TABLE public.rehearsal_writer (id integer);
+GRANT INSERT ON public.rehearsal_writer TO fixture_producer;
+SQL
+redis() { redis-cli -p 56379 "$@"; }
+redis ACL SETUSER fixture_app on '>fixture-app' '~rehearsal:*' '+@all' >/dev/null
+redis ACL SETUSER fixture_producer on '>fixture-producer' '~rehearsal:*' '+@all' >/dev/null
+redis ACL SETUSER fixture_observer on '>fixture-observer' '~rehearsal:*' \
+  +auth +hello +ping +acl\|whoami +select +role +multi +exec +exists +llen +zcard >/dev/null
+for queue in deployment build runtime rollback diagnostic; do
+  redis HSET "rehearsal:$queue:meta" opts.maxLenEvents 10000 >/dev/null
+done
+
+cat >"$inputs/runtime.env" <<'ENV'
+NODE_ENV=production
+DATABASE_URL=postgresql://fixture_app:fixture-app@127.0.0.1:55432/fixture
+REDIS_URL=redis://fixture_app:fixture-app@127.0.0.1:56379/0
+QUEUE_PREFIX=rehearsal
+HOST=127.0.0.1
+PORT=8000
+CORS_ORIGIN=http://localhost:3100
+API_INTERNAL_URL=http://127.0.0.1:8000
+AUTH_SECRET=fixture-disposable-do-not-use-as-a-real-secret
+GITHUB_CLIENT_ID=fixture-client-id
+GITHUB_CLIENT_SECRET=fixture-client-secret
+GITHUB_CALLBACK_URL=http://localhost:8100/api/v1/auth/github/callback
+AWS_INVENTORY_ENABLED=false
+AWS_EC2_METADATA_DISABLED=true
+AUTO_RECOVERY_ENABLED=false
+MANUAL_RECOVERY_ENABLED=false
+PERSONA_ASSISTANT_READ_ONLY=false
+HEALTH_MONITORING_ENABLED=false
+BUILD_ENABLED=false
+RUNTIME_ENABLED=false
+DEPLOYMENT_LOGS_ENABLED=false
+SOURCE_WORKSPACE_ROOT=/var/lib/cloudpilot-rehearsal-worker
+ENV
+install -d -m 0700 -o cloudpilot-worker -g cloudpilot-worker /var/lib/cloudpilot-rehearsal-worker
+for role in api web worker; do
+  case $role in
+    api) command='/usr/bin/node apps/api/dist/server.js' ;;
+    web) command='/usr/bin/node node_modules/next/dist/bin/next start apps/web --hostname 127.0.0.1 --port 3000' ;;
+    worker) command='/usr/bin/node apps/worker/dist/worker.js' ;;
+  esac
+  install -d -m 0755 "/etc/systemd/system/cloudpilot-$role.service.d"
+  cat >"/etc/systemd/system/cloudpilot-$role.service" <<UNIT
+[Unit]
+Description=Disposable CloudPilot $role
+[Service]
+Type=exec
+User=cloudpilot-$role
+Group=cloudpilot-$role
+WorkingDirectory=$old
+EnvironmentFile=$inputs/runtime.env
+ExecStartPre=/usr/bin/test ! -e /var/lib/cloudpilot-rehearsal-fail-start
+ExecStart=$command
+TimeoutStopSec=30
+UNIT
+  chmod 0644 "/etc/systemd/system/cloudpilot-$role.service"
+done
+systemctl daemon-reload
+systemctl start cloudpilot-{api,web,worker}.service
+
+IFS='|' read -r oid system_id < <(admin fixture <<'SQL'
+SELECT oid, (SELECT system_identifier FROM pg_control_system()) FROM pg_database WHERE datname=current_database();
+SQL
+)
+printf '{"port":55432,"database":"fixture","user":"fixture_migrator","password":"fixture-migrator","system_identifier":%s,"database_oid":%s,"os_user":"rehearsal-migrator"}\n' \
+  "$system_id" "$oid" >"$inputs/migration.json"
+cat >/etc/cloudpilot/release-0a4afa1-observer.pg_service.conf <<'ENV'
+[cloudpilot-release-observer]
+host=127.0.0.1
+port=55432
+dbname=fixture
+user=fixture_observer
+ENV
+printf '%s\n' '127.0.0.1:55432:fixture:fixture_observer:fixture-observer' >/etc/cloudpilot/release-0a4afa1-observer.pgpass
+printf '%s\n' http://localhost:8100 >"$inputs/frontend-origin"
+printf '%s\n' '{"platform":"linux","node":"22","npm":"ci","build":"pinned","tests":"isolated","frontend_inputs":"http://localhost:8100"}' >"$scratch/provenance.json"
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$scratch/key" 2>/dev/null
+openssl pkey -in "$scratch/key" -pubout >"$inputs/signing.pub"
+sha256sum "$inputs/signing.pub" | cut -d ' ' -f1 >"$inputs/signing.sha256"
+python3 -I "$tool/cloudpilot-release-verify.py" manifest "$new" "$scratch/provenance.json" >"$inputs/manifest.json"
+openssl dgst -sha256 -sign "$scratch/key" -out "$inputs/manifest.sig" "$inputs/manifest.json"
+rm -- "$scratch/key"
+
+release() { python3 -I "$here/cloudpilot-release-rehearsal.py" "$@" "$tool" "$scratch"; }
+release smoke-original
+# Use a real accepted BullMQ job and verify the original worker completes it after
+# the external producer credentials are disabled.
+cat >"$old/rehearsal-queue.mjs" <<'JS'
+import { Queue } from 'bullmq';
+const queue = new Queue('diagnostic', { prefix: 'rehearsal', connection: {
+  host: '127.0.0.1', port: 56379, username: 'fixture_producer', password: 'fixture-producer',
+}});
+await queue.add('diagnostic', {kind:'diagnostic', correlationId:'release-rehearsal'}, {
+  jobId:'release-rehearsal', delay: 5000,
+});
+await queue.close();
+JS
+/usr/bin/node "$old/rehearsal-queue.mjs"
+rm -- "$old/rehearsal-queue.mjs"
+PGPASSWORD=fixture-producer psql -Xwq -h 127.0.0.1 -p 55432 -U fixture_producer -d fixture \
+  -v ON_ERROR_STOP=1 -c 'INSERT INTO public.rehearsal_writer VALUES (1)'
+admin fixture <<'SQL'
+ALTER ROLE fixture_producer NOLOGIN;
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename='fixture_producer';
+SQL
+redis ACL SETUSER fixture_producer off >/dev/null
+redis CLIENT KILL USER fixture_producer >/dev/null
+timeout 40 bash -c 'until [[ $(redis-cli -p 56379 ZSCORE rehearsal:diagnostic:completed release-rehearsal) ]]; do sleep 1; done'
+if [[ $scenario == migration-failure ]]; then
+  admin fixture <<< 'CREATE TABLE public.aws_inventory_connections (fixture integer);'
+fi
+release evidence-preflight
+release preflight
+release evidence-deploy
+if [[ $scenario == startup-failure ]]; then touch /var/lib/cloudpilot-rehearsal-fail-start; fi
+release "deploy-$scenario"
+if [[ $scenario == cutover ]]; then release smoke-target; fi
+if [[ $scenario == startup-failure ]]; then rm -- /var/lib/cloudpilot-rehearsal-fail-start; fi
+release evidence-rollback
+release "rollback-$scenario"
+if [[ $scenario != migration-failure ]]; then release smoke-original; fi
+printf 'Actual release runner scenario passed: %s\n' "$scenario"
