@@ -106,9 +106,10 @@ jobs:
         run: npm ci
 
       - name: Verify frontend types
-        run: |
-          npm exec -w web -- next typegen
-          npm exec -w web -- tsc --noEmit
+        run: npm run typecheck -w web
+
+      - name: Verify assistant gateway policy
+        run: npm run test:assistant -w web
 
       - name: Build Next.js for production
         run: npm run build -w web

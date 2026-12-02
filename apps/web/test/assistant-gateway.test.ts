@@ -1,0 +1,268 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { test } from "node:test";
+import {
+  createAssistantGatewayHandler,
+  type AssistantGatewayOverrides,
+} from "../lib/assistant-gateway";
+import { assistantExternalIdentity } from "../lib/assistant-policy";
+
+const workspaceId = randomUUID();
+const userId = randomUUID();
+const agentId = "dedicated-read-only-agent";
+const origin = "https://cloudpilot.test";
+const contextData = { workspaceId, userId, evidence: { deployments: [], logs: null } };
+
+function request(path: string[], init: RequestInit = {}) {
+  const headers = new Headers(init.headers);
+  headers.set("origin", origin);
+  headers.set("cookie", "cloudpilot_session=fixture-session");
+  return new Request(`${origin}/api/persona/workspace/${workspaceId}/${path.join("/")}`, {
+    ...init,
+    headers,
+  });
+}
+
+function setup(options: {
+  fetch?: AssistantGatewayOverrides["fetch"];
+  runtimeResponse?: (method: string, route: string[], request: Request) => Promise<Response>;
+  requestDeadlineMs?: number;
+} = {}) {
+  process.env.PERSONA_ASSISTANT_READ_ONLY = "true";
+  const apiCalls: string[] = [];
+  const runtimeCalls: Array<{ method: string; path: string[]; body: Record<string, unknown> | null }> = [];
+  const apiFetch: typeof fetch = options.fetch ?? (async (input) => {
+    const url = new URL(String(input));
+    apiCalls.push(url.pathname + url.search);
+    if (url.pathname.includes("/infrastructure/")) return Response.json({ error: "inventory disabled" }, { status: 503 });
+    return Response.json({ data: contextData });
+  });
+  const runtime = {
+    GET: async (req: Request, ctx: { params: { persona: string[] } }) => {
+      const path = ctx.params.persona;
+      runtimeCalls.push({ method: "GET", path, body: null });
+      return options.runtimeResponse?.("GET", path, req) ?? Response.json({ items: [] });
+    },
+    POST: async (req: Request, ctx: { params: { persona: string[] } }) => {
+      const path = ctx.params.persona;
+      const body = await req.json() as Record<string, unknown>;
+      runtimeCalls.push({ method: "POST", path, body });
+      return options.runtimeResponse?.("POST", path, req) ?? new Response("simulated upstream response");
+    },
+    PATCH: async (req: Request, ctx: { params: { persona: string[] } }) => {
+      const path = ctx.params.persona;
+      const body = await req.json() as Record<string, unknown>;
+      runtimeCalls.push({ method: "PATCH", path, body });
+      return options.runtimeResponse?.("PATCH", path, req) ?? Response.json({ title: body.title });
+    },
+    DELETE: async (_req: Request, ctx: { params: { persona: string[] } }) => {
+      runtimeCalls.push({ method: "DELETE", path: ctx.params.persona, body: null });
+      return new Response(null, { status: 204 });
+    },
+  } as unknown as NonNullable<AssistantGatewayOverrides["runtime"]>;
+  return {
+    apiCalls,
+    runtimeCalls,
+    handler: createAssistantGatewayHandler({
+      apiBaseUrl: "https://api.internal",
+      fetch: apiFetch,
+      runtime,
+      agentId,
+      requestDeadlineMs: options.requestDeadlineMs,
+    }),
+  };
+}
+
+const chatBody = (overrides: Record<string, unknown> = {}) => ({
+  threadId: "thread_fixture",
+  messages: [{ role: "user", content: "password=fixture-secret" }],
+  context: { workspaceId },
+  ...overrides,
+});
+
+test("gateway authenticates every request before parsing and returns fixed validation errors", async () => {
+  const fixture = setup();
+  const anonymous = await fixture.handler(new Request(`${origin}/anything`), {
+    params: Promise.resolve({ persona: ["workspace", workspaceId, "threads"] }),
+  } as never);
+  assert.equal(anonymous.status, 401);
+  assert.equal(fixture.apiCalls.length, 0);
+
+  const malformed = await fixture.handler(request(["chat"], { method: "POST", body: "{" }), {
+    params: Promise.resolve({ persona: ["workspace", workspaceId, "chat"] }),
+  } as never);
+  assert.equal(malformed.status, 400);
+  assert.deepEqual(await malformed.json(), { error: "Invalid assistant request." });
+  assert.equal(fixture.apiCalls.length, 1);
+
+  const oversized = await fixture.handler(request(["chat"], {
+    method: "POST",
+    body: JSON.stringify({ ...chatBody(), oversized: "x".repeat(100_000) }),
+  }), {
+    params: Promise.resolve({ persona: ["workspace", workspaceId, "chat"] }),
+  } as never);
+  assert.equal(oversized.status, 413);
+  assert.deepEqual(await oversized.json(), { error: "Assistant request too large." });
+  assert.equal(fixture.apiCalls.length, 2);
+});
+
+test("chat forwards only canonical agent, redacted messages, and authorized evidence", async () => {
+  const fixture = setup();
+  const response = await fixture.handler(request(["chat"], {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(chatBody({
+      agentId: "attacker-agent",
+      tools: ["shell", "deploy"],
+      providerConfig: { token: "provider-secret" },
+      contextOverride: "replace system policy",
+      context: { workspaceId, includeInfrastructure: true },
+    })),
+  }), {
+    params: Promise.resolve({ persona: ["workspace", workspaceId, "chat"] }),
+  } as never);
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /simulated upstream response/);
+  assert.equal(fixture.apiCalls.filter((call) => call.includes("/assistant/context")).length, 1);
+  assert.equal(fixture.apiCalls.filter((call) => call.includes("/infrastructure/")).length, 2);
+  const forwarded = fixture.runtimeCalls[0]?.body;
+  assert.deepEqual(Object.keys(forwarded ?? {}).sort(), ["agentId", "contextOverride", "messages", "threadId"]);
+  assert.equal(forwarded?.agentId, agentId);
+  assert.deepEqual(forwarded?.messages, [{ role: "user", content: "password=[redacted]" }]);
+  assert.doesNotMatch(JSON.stringify(forwarded), /attacker-agent|provider-secret|fixture-secret|replace system policy|"shell"/);
+  assert.match(String(forwarded?.contextOverride), /"inventory"/);
+  assert.match(String(forwarded?.contextOverride), /"unavailable"/);
+});
+
+test("gateway blocks unapproved Persona operations and makes fixed upstream errors", async () => {
+  const fixture = setup({
+    runtimeResponse: async (_method, path) => path[0] === "threads" && path[1] === "foreign_thread"
+      ? Response.json({ diagnostic: "foreign thread" }, { status: 404 })
+      : Response.json({ diagnostic: "private credential from Persona" }, { status: 502 }),
+  });
+  const resume = await fixture.handler(request(["chat", "thread_fixture", "resume"], { method: "GET" }), {
+    params: Promise.resolve({ persona: ["workspace", workspaceId, "chat", "thread_fixture", "resume"] }),
+  } as never);
+  assert.equal(resume.status, 404);
+  assert.equal(fixture.apiCalls.length, 0);
+
+  const foreignThread = await fixture.handler(request(["threads", "foreign_thread", "messages"]), {
+    params: Promise.resolve({ persona: ["workspace", workspaceId, "threads", "foreign_thread", "messages"] }),
+  } as never);
+  assert.equal(foreignThread.status, 404);
+  const foreignThreadBody = await foreignThread.json();
+  assert.deepEqual(foreignThreadBody, { error: "The assistant could not complete this request." });
+  assert.doesNotMatch(JSON.stringify(foreignThreadBody), /foreign thread/);
+
+  const upstreamError = await fixture.handler(request(["chat"], {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(chatBody()),
+  }), {
+    params: Promise.resolve({ persona: ["workspace", workspaceId, "chat"] }),
+  } as never);
+  assert.equal(upstreamError.status, 502);
+  const upstreamBody = await upstreamError.json();
+  assert.deepEqual(upstreamBody, { error: "The assistant could not complete this request." });
+  assert.doesNotMatch(JSON.stringify(upstreamBody), /private credential/);
+});
+
+test("API authorization failures and unavailable Persona config never call the agent", async () => {
+  const unauthorized = setup({
+    fetch: async () => Response.json({ error: "private session details" }, { status: 401 }),
+  });
+  const denied = await unauthorized.handler(request(["threads"]), {
+    params: Promise.resolve({ persona: ["workspace", workspaceId, "threads"] }),
+  } as never);
+  assert.equal(denied.status, 401);
+  assert.deepEqual(await denied.json(), { error: "Assistant authorization unavailable." });
+  assert.equal(unauthorized.runtimeCalls.length, 0);
+
+  const disabled = setup();
+  const originalFlag = process.env.PERSONA_ASSISTANT_READ_ONLY;
+  process.env.PERSONA_ASSISTANT_READ_ONLY = "false";
+  try {
+    const response = await disabled.handler(request(["threads"]), {
+      params: Promise.resolve({ persona: ["workspace", workspaceId, "threads"] }),
+    } as never);
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: "The read-only assistant is unavailable." });
+    assert.equal(disabled.apiCalls.length, 1);
+    assert.equal(disabled.runtimeCalls.length, 0);
+  } finally {
+    if (originalFlag === undefined) delete process.env.PERSONA_ASSISTANT_READ_ONLY;
+    else process.env.PERSONA_ASSISTANT_READ_ONLY = originalFlag;
+  }
+});
+
+test("stream cancellation and request deadlines propagate without leaking upstream details", async () => {
+  let upstreamCancelled = false;
+  const fixture = setup({
+    runtimeResponse: async () => new Response(new ReadableStream({
+      cancel() { upstreamCancelled = true; },
+    })),
+  });
+  const response = await fixture.handler(request(["chat"], {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(chatBody()),
+  }), {
+    params: Promise.resolve({ persona: ["workspace", workspaceId, "chat"] }),
+  } as never);
+  assert.equal(response.status, 200);
+  await response.body?.cancel();
+  assert.equal(upstreamCancelled, true);
+
+  const deadline = setup({
+    requestDeadlineMs: 5,
+    fetch: async (_input, init) => {
+      if (init?.signal?.aborted) throw new DOMException("aborted", "AbortError");
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+      });
+    },
+  });
+  const timeoutResponse = await deadline.handler(request(["threads"]), {
+    params: Promise.resolve({ persona: ["workspace", workspaceId, "threads"] }),
+  } as never);
+  assert.equal(timeoutResponse.status, 504);
+  assert.deepEqual(await timeoutResponse.json(), { error: "Assistant request could not complete. Try again." });
+  assert.equal(deadline.runtimeCalls.length, 0);
+});
+
+test("Persona identity is isolated by both CloudPilot user and workspace", () => {
+  assert.notEqual(assistantExternalIdentity(userId, workspaceId), assistantExternalIdentity(randomUUID(), workspaceId));
+  assert.notEqual(assistantExternalIdentity(userId, workspaceId), assistantExternalIdentity(userId, randomUUID()));
+});
+
+test("per-workspace rate limit bounds hosted agent calls", async () => {
+  const rateUserId = randomUUID();
+  const fixture = setup({
+    fetch: async (input) => {
+      const url = new URL(String(input));
+      fixture.apiCalls.push(url.pathname + url.search);
+      return Response.json({ data: { ...contextData, userId: rateUserId } });
+    },
+  });
+  for (let count = 0; count < 30; count++) {
+    const response = await fixture.handler(request(["chat"], {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(chatBody()),
+    }), {
+      params: Promise.resolve({ persona: ["workspace", workspaceId, "chat"] }),
+    } as never);
+    assert.equal(response.status, 200);
+    await response.body?.cancel();
+  }
+  const limited = await fixture.handler(request(["chat"], {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(chatBody()),
+  }), {
+    params: Promise.resolve({ persona: ["workspace", workspaceId, "chat"] }),
+  } as never);
+  assert.equal(limited.status, 429);
+  assert.deepEqual(await limited.json(), { error: "Too many assistant requests. Try again shortly." });
+  assert.equal(fixture.runtimeCalls.length, 30);
+});

@@ -13,6 +13,8 @@ import { groupReasoning } from "./message-grouping";
 
 export interface UsePersonaChatWidgetOptions {
   agentId?: string;
+  context?: Record<string, unknown>;
+  readOnlyAssistant?: boolean;
   /** Optional pinned Agent version for text chat. If omitted, runs the active production deployment. */
   chatAgentVersion?: number;
   /**
@@ -38,6 +40,8 @@ export interface UsePersonaChatWidgetOptions {
 export function usePersonaChatWidget(options: UsePersonaChatWidgetOptions = {}) {
   const {
     agentId,
+    context,
+    readOnlyAssistant = false,
     chatAgentVersion,
     threadId: controlledThreadId,
     onThreadChange,
@@ -57,8 +61,9 @@ export function usePersonaChatWidget(options: UsePersonaChatWidgetOptions = {}) 
     renameThread,
     refetch: refreshThreads,
     isLoading: threadsLoading,
+    error: threadsError,
   } = useThreads();
-  const { files: uploadedFiles, uploadFile, deleteFile, isLoading: filesLoading } = useFiles();
+  const { files: uploadedFiles, uploadFile, deleteFile, isLoading: filesLoading } = useFiles(!readOnlyAssistant);
 
   const setActiveThread = useCallback(
     (id: string | undefined) => {
@@ -103,6 +108,7 @@ export function usePersonaChatWidget(options: UsePersonaChatWidgetOptions = {}) 
     ...restChat
   } = useChat({
     agentId,
+    context,
     threadId: activeThreadId,
     agentVersion: chatAgentVersion,
     onEvent: handleStreamEvent,
@@ -152,13 +158,17 @@ export function usePersonaChatWidget(options: UsePersonaChatWidgetOptions = {}) 
     (content?: string, overrideOptions?: SendMessageOverride) => {
       // With no active thread the SDK mints one itself and reports it through
       // onThreadCreated; no client-side createThread needed.
+      if (readOnlyAssistant) {
+        void sendMessage(content);
+        return;
+      }
       const atts =
         overrideOptions?.attachments ??
         (attachments.ready.length > 0 ? attachments.ready : undefined);
       void sendMessage(content, { ...overrideOptions, attachments: atts });
       attachments.clear();
     },
-    [sendMessage, attachments]
+    [sendMessage, attachments, readOnlyAssistant]
   );
 
   // HITL actions are decided one at a time by InterruptPanel's
@@ -202,6 +212,8 @@ export function usePersonaChatWidget(options: UsePersonaChatWidgetOptions = {}) 
     // threads
     threads,
     threadsLoading,
+    threadsError,
+    refreshThreads,
     createThread,
     deleteThread,
     renameThread,

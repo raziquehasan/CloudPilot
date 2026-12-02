@@ -1,3 +1,4 @@
+import { assistantContextRouter } from "../controllers/assistant-context.controller.js";
 import { Router } from "express";
 import { metricsRoutePrefix } from "../metrics/http.js";
 import { env } from "../config/env.js";
@@ -41,4 +42,5 @@ mount(`/api/${env.API_VERSION}/projects`, deploymentMonitoringRouter);
 mount(`/api/${env.API_VERSION}/monitoring`, platformMonitoringRouter);
 mount(`/api/${env.API_VERSION}/alerts`, alertRouter);
 mount(`/api/${env.API_VERSION}/infrastructure`, infrastructureRouter);
+mount(`/api/${env.API_VERSION}/assistant`, assistantContextRouter);
 mount(`/api/${env.API_VERSION}`, workspaceRouter);

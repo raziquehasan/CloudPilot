@@ -9,7 +9,7 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test test/project-intelligence.test.ts test/aws-inventory.test.ts test/workspace-infrastructure.test.ts",
+    "test": "node --import tsx --test test/project-intelligence.test.ts test/aws-inventory.test.ts test/workspace-infrastructure.test.ts test/assistant-evidence.test.ts test/assistant-context-http.test.ts",
     "test:repository-live": "node test/live-repository-smoke.mjs"
   },
   "keywords": [],

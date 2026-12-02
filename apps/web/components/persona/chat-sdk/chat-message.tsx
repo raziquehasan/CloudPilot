@@ -166,6 +166,7 @@ function MessageFeedback({ runId }: { runId: string }) {
  */
 function ChatMessage({
   message,
+  readOnlyAssistant = false,
   reasoningPhases,
   todos,
   onOpenSubagent,
@@ -173,6 +174,7 @@ function ChatMessage({
   onSendMessage,
 }: {
   message: PersonaMessage;
+  readOnlyAssistant?: boolean;
   /** `role:"reasoning"` messages that streamed right before this one — see `groupReasoning` in `./message-grouping`. */
   reasoningPhases?: PersonaMessage[];
   todos?: PersonaTodo[];
@@ -180,6 +182,11 @@ function ChatMessage({
   onOpenWorkspaceFile?: (path: string) => void;
   onSendMessage?: (text: string) => void;
 }) {
+  const sources = React.useMemo(() => {
+    const calls = [...(message.toolCalls ?? [])];
+    return extractAllSearchSources(calls);
+  }, [message.toolCalls]);
+
   if (message.role === "user") {
     return (
       <Message align="end">
@@ -189,7 +196,7 @@ function ChatMessage({
               <ChannelBadge channel={message.channel} />
             </div>
           )}
-          {message.attachments && message.attachments.length > 0 && (
+          {!readOnlyAssistant && message.attachments && message.attachments.length > 0 && (
             <div className="mb-1.5 flex flex-wrap gap-2 justify-end">
               {message.attachments.map((att) => (
                 <MessageAttachmentThumbnail key={att.fileId} attachment={att} />
@@ -215,11 +222,6 @@ function ChatMessage({
   const isEmptyStreaming =
     !!message.isStreaming && !message.content?.trim() && !hasToolCalls;
 
-  const sources = React.useMemo(() => {
-    const calls = [...(message.toolCalls ?? [])];
-    return extractAllSearchSources(calls);
-  }, [message.toolCalls]);
-
   return (
     <Message align="start" className="group/chat-message">
       <MessageContent className="gap-1">
@@ -229,41 +231,51 @@ function ChatMessage({
           </div>
         )}
 
-        {/* Thinking, text and tool calls in the order they happened — never
-            grouped by kind. Consecutive tool calls share one trace group. */}
-        {groupTimeline(buildMessageTimeline(message, [...reasoning, message])).map((block, i, all) => {
-          if (block.type === "reasoning") {
-            return <ReasoningBlock key={block.key} reasoning={block.message} />;
-          }
-          if (block.type === "tools") {
+        {readOnlyAssistant ? (
+          message.content ? (
+            <MessageMarkdown content={message.content} disableExternalMedia className="text-sm/relaxed" />
+          ) : message.isStreaming ? (
+            <ThinkingIndicator />
+          ) : null
+        ) : (
+          <>
+          {/* Thinking, text and tool calls in the order they happened — never
+              grouped by kind. Consecutive tool calls share one trace group. */}
+          {groupTimeline(buildMessageTimeline(message, [...reasoning, message])).map((block, i, all) => {
+            if (block.type === "reasoning") {
+              return <ReasoningBlock key={block.key} reasoning={block.message} />;
+            }
+            if (block.type === "tools") {
+              return (
+                <ToolCallTrace
+                  key={block.key}
+                  toolCalls={block.toolCalls}
+                  todos={todos}
+                  onOpenSubagent={onOpenSubagent}
+                  onOpenWorkspaceFile={onOpenWorkspaceFile}
+                  onSendMessage={onSendMessage}
+                />
+              );
+            }
             return (
-              <ToolCallTrace
+              <MessageContentWithSvg
                 key={block.key}
-                toolCalls={block.toolCalls}
-                todos={todos}
-                onOpenSubagent={onOpenSubagent}
-                onOpenWorkspaceFile={onOpenWorkspaceFile}
-                onSendMessage={onSendMessage}
+                content={block.content}
+                sources={sources}
+                // Only the last text block can still be receiving tokens.
+                streaming={!!message.isStreaming && i === all.length - 1}
               />
             );
-          }
-          return (
-            <MessageContentWithSvg
-              key={block.key}
-              content={block.content}
-              sources={sources}
-              // Only the last text block can still be receiving tokens.
-              streaming={!!message.isStreaming && i === all.length - 1}
-            />
-          );
-        })}
+          })}
 
-        {isEmptyStreaming && !hasLiveReasoning ? <ThinkingIndicator /> : null}
+          {isEmptyStreaming && !hasLiveReasoning ? <ThinkingIndicator /> : null}
+          </>
+        )}
 
         {!message.isStreaming && message.content && (
-          <div className="flex items-center gap-1 pt-1 opacity-0 transition-opacity group-hover/chat-message:opacity-100">
+          <div className="flex items-center gap-1 pt-1">
             <CopyButton text={message.content} label="Copy message" />
-            {message.runId && <MessageFeedback runId={message.runId} />}
+            {!readOnlyAssistant && message.runId && <MessageFeedback runId={message.runId} />}
           </div>
         )}
       </MessageContent>
