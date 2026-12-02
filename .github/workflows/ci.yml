@@ -149,7 +149,7 @@ jobs:
           - name: original
             sha: b41e226c7605e6431f2116c01ad250b690537789
           - name: target
-            sha: 99eab4d9512aa6a8ccf82a446a96c7c26e35037f
+            sha: 0a4afa180bb5a4481548b619606fac031800b4b0
     env:
       DATABASE_URL: postgresql://fixture:fixture@127.0.0.1:1/cloudpilot_build
       NEXT_PUBLIC_API_URL: https://release-api.example.test
@@ -173,6 +173,26 @@ jobs:
           test -s apps/worker/dist/worker.js
           test -s apps/web/.next/BUILD_ID
           grep -rFq -- "$NEXT_PUBLIC_API_URL" apps/web/.next/static
+      - name: Smoke-test polished login and signup from the production build
+        if: matrix.release.name == 'target'
+        working-directory: apps/web
+        run: |
+          node ../../node_modules/next/dist/bin/next start --hostname 127.0.0.1 --port 3100 &
+          web_pid=$!
+          trap 'kill "$web_pid" 2>/dev/null || true' EXIT
+          curl --noproxy '*' --fail --silent --show-error --retry 10 --retry-connrefused --max-time 5 \
+            http://127.0.0.1:3100/login -o "$RUNNER_TEMP/release-login.html"
+          curl --noproxy '*' --fail --silent --show-error --max-time 5 \
+            http://127.0.0.1:3100/signup -o "$RUNNER_TEMP/release-signup.html"
+          for page in login signup; do
+            html="$RUNNER_TEMP/release-$page.html"
+            grep -Fq 'Deploy smarter. Monitor better. Build with confidence.' "$html"
+            grep -Fq 'Continue with GitHub' "$html"
+            grep -Fq 'All rights reserved.' "$html"
+            if grep -Eiq 'development preview|authentication integration is pending|github oauth login is ready' "$html"; then exit 1; fi
+          done
+          grep -Fq 'Welcome back' "$RUNNER_TEMP/release-login.html"
+          grep -Fq 'Create your account' "$RUNNER_TEMP/release-signup.html"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: release-test-tooling

@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 from urllib.parse import urlsplit
 
-STAGED = "99eab4d9512aa6a8ccf82a446a96c7c26e35037f"
+STAGED = "0a4afa180bb5a4481548b619606fac031800b4b0"
 INCIDENT_PATHS = (
     Path("/var/lib/cloudpilot-release-5.8.3b"),
     Path("/var/lib/cloudpilot-emergency-recovery.b6FQfcBX"),
@@ -383,7 +383,7 @@ for path, required, denied in json.load(sys.stdin):
 def permissions_plan(path):
     plan = private_plan(path)
     check(set(plan) == {"api", "worker", "web"}, "invalid-permissions-plan")
-    roots = ("/home/ubuntu/CloudPilot", "/home/ubuntu/cloudpilot-releases/99eab4d")
+    roots = ("/home/ubuntu/CloudPilot", "/home/ubuntu/cloudpilot-releases/0a4afa1")
     artifacts = {"api": "apps/api/dist/server.js", "worker": "apps/worker/dist/worker.js",
                  "web": "apps/web/.next/BUILD_ID"}
     for role, entry in plan.items():

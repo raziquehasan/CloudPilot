@@ -159,10 +159,10 @@ class ReleaseTests(unittest.TestCase):
         (self.root / "properties").write_text(json.dumps(PROPERTY_NAMES))
         script = LIBRARY + FIXTURE + ENTRY + MAIN
         replacements = {
-            "/var/lib/cloudpilot-release-99eab4d": str(self.state),
-            "/var/lib/cloudpilot-release-evidence-99eab4d": str(self.evidence),
+            "/var/lib/cloudpilot-release-0a4afa1": str(self.state),
+            "/var/lib/cloudpilot-release-evidence-0a4afa1": str(self.evidence),
             "/var/lib": str(self.root),
-            "/home/ubuntu/cloudpilot-releases/99eab4d": str(self.root / "new"),
+            "/home/ubuntu/cloudpilot-releases/0a4afa1": str(self.root / "new"),
             "/home/ubuntu/CloudPilot": str(self.root / "old"),
             "/etc/systemd/system/%s.d": str(self.root / "%s"),
         }

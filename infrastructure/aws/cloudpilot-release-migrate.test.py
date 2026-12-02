@@ -33,6 +33,12 @@ class MigrationGateTests(unittest.TestCase):
             with self.assertRaisesRegex(migrate.Refusal, "baseline-ledger-mismatch"):
                 self.run_phase("deploy", rows)
 
+    def test_migration_launcher_uses_the_aligned_release_root_and_config(self):
+        runner = Path(__file__).with_name("cloudpilot-release.sh").read_text()
+        self.assertIn("new=/home/ubuntu/cloudpilot-releases/0a4afa1\n", runner)
+        self.assertIn("inputs=/etc/cloudpilot/release-0a4afa1\n", runner)
+        self.assertIn('"$1" "$new" "$inputs/migration.json"', runner)
+
     def test_activation_and_rollback_require_empty_dispatch_and_closed_admission(self):
         self.assertEqual(self.run_phase("closed", self.ledger + ["closed|0", "0", "0", "0"]), 0)
         self.assertEqual(self.run_phase("settled", self.ledger + ["closed|2", "0", "0", "0"]), 0)

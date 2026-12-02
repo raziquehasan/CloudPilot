@@ -5,11 +5,11 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 unset CDPATH
 
 old=/home/ubuntu/CloudPilot
-new=/home/ubuntu/cloudpilot-releases/99eab4d
+new=/home/ubuntu/cloudpilot-releases/0a4afa1
 old_sha=b41e226c7605e6431f2116c01ad250b690537789
-new_sha=99eab4d9512aa6a8ccf82a446a96c7c26e35037f
-state=/var/lib/cloudpilot-release-99eab4d
-inputs=/etc/cloudpilot/release-99eab4d
+new_sha=0a4afa180bb5a4481548b619606fac031800b4b0
+state=/var/lib/cloudpilot-release-0a4afa1
+inputs=/etc/cloudpilot/release-0a4afa1
 toolkit=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
 units=(cloudpilot-api.service cloudpilot-web.service cloudpilot-worker.service)
 stop_order=(cloudpilot-web.service cloudpilot-api.service cloudpilot-worker.service)
@@ -54,7 +54,7 @@ ask() {
 }
 
 check_evidence() {
-  local phase=$1 directory=/var/lib/cloudpilot-release-evidence-99eab4d gate max_age
+  local phase=$1 directory=/var/lib/cloudpilot-release-evidence-0a4afa1 gate max_age
   local -a gates
   case $phase in
     release)
@@ -459,7 +459,7 @@ check_state() {
     [[ -f $state/$expected && ! -L $state/$expected && \
        $(stat -c '%u:%a' "$state/$expected") == 0:600 ]] || fail
   done
-  [[ $(<"$state/prepared") == 99eab4d-fingerprint-v2 ]] || fail
+  [[ $(<"$state/prepared") == 0a4afa1-fingerprint-v2 ]] || fail
   input_fingerprints | cmp -s - "$state/inputs.sha256" || fail
   printf '[Service]\nWorkingDirectory=%s\n' "$new" | cmp -s - "$state/release.conf" || fail
   for unit in "${units[@]}"; do
@@ -496,7 +496,7 @@ if [[ $mode != rollback ]]; then
   step=release-preconditions
   [[ ! -e $state && ! -L $state ]] || fail
   check_evidence release
-  ask RELEASE-REVIEWED 'Confirm the private provenance, configuration, service access and dependency evidence in the runbook.'
+  ask RELEASE-0a4afa1-REVIEWED 'Confirm the private provenance, configuration, service access and dependency evidence.'
   check_stage
   for unit in "${units[@]}"; do
     path=$(override "$unit")
@@ -510,8 +510,8 @@ if [[ $mode != rollback ]]; then
   fi
 
   step=drain-and-authorization
-  ask DRAIN-VERIFIED 'Confirm all producers are blocked and current queue, database, outbox and recovery evidence passes.'
-  ask DEPLOY-99eab4d 'Confirm production interruption, verified backup, migration, and recorded dependency risk acceptance.'
+  ask DRAIN-0a4afa1-VERIFIED 'Confirm all producers are blocked and current queue, database, outbox and recovery evidence passes.'
+  ask DEPLOY-0a4afa1 'Confirm production interruption, verified backup, migration, and recorded dependency risk acceptance.'
   no_jobs || fail
   for unit in "${units[@]}"; do live_unit "$unit" "$old" || fail; done
   check_stage
@@ -531,7 +531,7 @@ if [[ $mode != rollback ]]; then
   printf '%s\n' "$docker_invocation" >"$state/docker-invocation"
   printf '%s\n' "$firewall_invocation" >"$state/firewall-invocation"
   input_fingerprints >"$state/inputs.sha256"
-  printf '99eab4d-fingerprint-v2\n' >"$state/prepared"
+  printf '0a4afa1-fingerprint-v2\n' >"$state/prepared"
   sync -f "$state"
   check_state
   check_evidence drain
@@ -566,7 +566,7 @@ if [[ $mode != rollback ]]; then
   verify_config "$new"
   start_units "$new"
   step=confirm-new-runtime
-  ask NEW-HEALTH-VERIFIED 'Confirm the private post-start worker, dependency, flag, firewall and workload evidence.'
+  ask HEALTH-0a4afa1-VERIFIED 'Confirm the private post-start worker, dependency, flag, firewall and workload evidence.'
   for unit in "${units[@]}"; do live_unit "$unit" "$new" || fail; done
   no_jobs || fail
   dependencies_unchanged || fail
@@ -593,8 +593,8 @@ else
   [[ -f $state/interruption-started && ! -L $state/interruption-started &&
      $(stat -c "%u:%a" "$state/interruption-started") == 0:600 ]] || fail
   [[ $(git_read "$old" rev-parse --verify HEAD) == "$old_sha" ]] || fail
-  ask ROLLBACK-DRAIN-VERIFIED 'Confirm ingress remains blocked, workloads are drained, jobs have settled, and the old release is safe to start.'
-  ask ROLLBACK-b41e226 'Confirm production interruption to restore the existing release.'
+  ask ROLLBACK-DRAIN-0a4afa1-VERIFIED 'Confirm ingress remains blocked, workloads are drained, jobs have settled, and the old release is safe to start.'
+  ask ROLLBACK-0a4afa1-TO-b41e226 'Confirm production interruption to restore the existing release.'
   check_state
   check_evidence release
   check_evidence drain

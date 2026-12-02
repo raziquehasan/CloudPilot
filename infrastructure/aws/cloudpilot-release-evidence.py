@@ -13,11 +13,11 @@ import tempfile
 import time
 
 OLD = "b41e226c7605e6431f2116c01ad250b690537789"
-NEW = "99eab4d9512aa6a8ccf82a446a96c7c26e35037f"
-DIRECTORY = Path("/var/lib/cloudpilot-release-evidence-99eab4d")
-SCOPE = Path("/etc/cloudpilot/release-99eab4d-observers.json")
-PG_SERVICE = Path("/etc/cloudpilot/release-observer.pg_service.conf")
-PG_PASS = Path("/etc/cloudpilot/release-observer.pgpass")
+NEW = "0a4afa180bb5a4481548b619606fac031800b4b0"
+DIRECTORY = Path("/var/lib/cloudpilot-release-evidence-0a4afa1")
+SCOPE = Path("/etc/cloudpilot/release-0a4afa1-observers.json")
+PG_SERVICE = Path("/etc/cloudpilot/release-0a4afa1-observer.pg_service.conf")
+PG_PASS = Path("/etc/cloudpilot/release-0a4afa1-observer.pgpass")
 MODES = ("preflight", "deploy", "rollback")
 DRAIN = ("queue-drain", "database-outbox-drain", "recovery-drain")
 GATES = (
