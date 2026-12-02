@@ -19,6 +19,17 @@ GATE = "queue-drain"
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_durable_dispatch_requires_all_tables_closed_and_settled(self):
+        empty = {"closed_admission": 1, "unsettled_intents": 0, "scheduled_dispatch": 0}
+        with patch.object(collector, "postgres", side_effect=[{"durable_tables": 3}, empty]):
+            self.assertEqual(collector.require_dispatch_settled(), empty)
+        with patch.object(collector, "postgres", return_value={"durable_tables": 1}):
+            with self.assertRaisesRegex(collector.Refusal, "incomplete-durable-dispatch-schema"):
+                collector.require_dispatch_settled()
+        with patch.object(collector, "postgres", side_effect=[{"durable_tables": 3}, {**empty, "scheduled_dispatch": 1}]):
+            with self.assertRaisesRegex(collector.Refusal, "durable-admission-or-dispatch-unsettled"):
+                collector.require_dispatch_settled()
+
     def record(self):
         return collector.evidence(GATE, MODE, IDENTITY, "review-1", NOW)
 

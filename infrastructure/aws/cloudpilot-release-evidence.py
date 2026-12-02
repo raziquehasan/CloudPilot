@@ -13,9 +13,9 @@ import tempfile
 import time
 
 OLD = "b41e226c7605e6431f2116c01ad250b690537789"
-NEW = "9bf5b11dfb0cbfa237466556a93929417064908a"
-DIRECTORY = Path("/var/lib/cloudpilot-release-evidence")
-SCOPE = Path("/etc/cloudpilot/release-observers.json")
+NEW = "99eab4d9512aa6a8ccf82a446a96c7c26e35037f"
+DIRECTORY = Path("/var/lib/cloudpilot-release-evidence-99eab4d")
+SCOPE = Path("/etc/cloudpilot/release-99eab4d-observers.json")
 PG_SERVICE = Path("/etc/cloudpilot/release-observer.pg_service.conf")
 PG_PASS = Path("/etc/cloudpilot/release-observer.pgpass")
 MODES = ("preflight", "deploy", "rollback")
@@ -305,6 +305,27 @@ def database_counts(scope):
     return counts
 
 
+def require_dispatch_settled():
+    presence = postgres("""
+SELECT 'durable_tables', count(*) FROM (VALUES
+    (to_regclass('public.maintenance_admission')),
+    (to_regclass('public.runtime_lifecycle_intents')),
+    (to_regclass('public.runtime_dispatch_outbox'))
+) AS tables(name) WHERE name IS NOT NULL;
+""")
+    if presence == {"durable_tables": 0}:
+        return {}
+    require(presence == {"durable_tables": 3}, "incomplete-durable-dispatch-schema")
+    counts = postgres("""
+SELECT 'closed_admission', count(*) FROM public.maintenance_admission WHERE singleton AND NOT open;
+SELECT 'unsettled_intents', count(*) FROM public.runtime_lifecycle_intents WHERE state IN ('PENDING','ISSUING','REVIEW');
+SELECT 'scheduled_dispatch', count(*) FROM public.runtime_dispatch_outbox WHERE "nextAttemptAt" IS NOT NULL;
+""")
+    require(counts == {"closed_admission": 1, "unsettled_intents": 0, "scheduled_dispatch": 0},
+            "durable-admission-or-dispatch-unsettled")
+    return counts
+
+
 def recovery_counts(_scope):
     columns = ("leaseOwnerId", "leaseToken", "leaseExpiresAt")
     counts = postgres("\n".join([
@@ -435,6 +456,8 @@ def collect(mode, gate, write):
     scope = load_scope(identity, mode, gate)
     observer = {"queue-drain": queue_counts, "database-outbox-drain": database_counts,
                 "recovery-drain": recovery_counts}[gate]
+    if gate == "database-outbox-drain":
+        observer = lambda selected: {**database_counts(selected), **require_dispatch_settled()}
     first = observer(scope)
     if gate == "queue-drain":
         require(all(count == 0 for count in first.values()), "queue-not-drained")

@@ -130,9 +130,49 @@ jobs:
       - name: Run deployment fixtures
         if: success() || failure()
         run: sudo python3 infrastructure/aws/cloudpilot-release.test.py -v
+      - name: Test target migration and rollback gates
+        if: success() || failure()
+        run: python3 -B infrastructure/aws/cloudpilot-release-migrate.test.py -v
       - name: Test a synthetic service on the disposable runner systemd
         if: success() || failure()
         run: sudo bash infrastructure/aws/cloudpilot-release.systemd-test.sh --disposable-systemd-vm
+
+  release-pinned-builds:
+    name: Release build (${{ matrix.release.name }})
+    if: github.event_name == 'pull_request' && github.head_ref == 'feat/ec2-release-99eab4d-tooling'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        release:
+          - name: original
+            sha: b41e226c7605e6431f2116c01ad250b690537789
+          - name: target
+            sha: 99eab4d9512aa6a8ccf82a446a96c7c26e35037f
+    env:
+      DATABASE_URL: postgresql://fixture:fixture@127.0.0.1:1/cloudpilot_build
+      NEXT_PUBLIC_API_URL: https://release-api.example.test
+      NEXT_TELEMETRY_DISABLED: '1'
+      AWS_EC2_METADATA_DISABLED: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.release.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Build pinned app and check browser API origin
+        run: |
+          test "$(git rev-parse HEAD)" = '${{ matrix.release.sha }}'
+          npm ci
+          npm run build
+          test -s apps/api/dist/server.js
+          test -s apps/worker/dist/worker.js
+          test -s apps/web/.next/BUILD_ID
+          grep -rFq -- "$NEXT_PUBLIC_API_URL" apps/web/.next/static
 
   evidence-collectors:
     name: Evidence collectors

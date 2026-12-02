@@ -17,6 +17,13 @@ API, WEB, WORKER = ("cloudpilot-" + role + ".service" for role in ("api", "web",
 FIXTURE = r"""
 ask() { :; }
 check_stage() { :; }
+verify_artifacts() { :; }
+verify_disabled_features() { :; }
+input_fingerprints() { printf 'approved-inputs\n'; }
+migration() {
+  printf 'migration %s\n' "$1" >>"$sandbox/log"
+  [[ $fault != "migration:$1" ]]
+}
 git_read() { printf '%s\n' "$old_sha"; }
 no_jobs() { :; }
 live_unit() {
@@ -104,6 +111,7 @@ for name in os.environ["dependency_names"].split():
     props[name] = {"type": "as", "data": values[::-1] if stopped else values}
 props["FragmentPath"]["data"] = str(root / "unit")
 props["DropInPaths"] = {"type": "as", "data": [str(root / "unrelated.conf")]}
+props["EnvironmentFiles"] = {"type": "a(sb)", "data": [[str(root / "environment"), False]]}
 if loaded:
     props["DropInPaths"]["data"].append(str(root / unit / "99-cloudpilot-release.conf"))
 props["ActiveState"] = {"type": "s", "data": "inactive" if stopped else "active"}
@@ -139,16 +147,16 @@ class ReleaseTests(unittest.TestCase):
         self.script = self.root / "release.sh"
         for unit in (API, WEB, WORKER):
             (self.root / unit).mkdir(mode=0o700)
-        for name in ("unit", "unrelated.conf"):
+        for name in ("unit", "unrelated.conf", "environment"):
             (self.root / name).write_text("# fixture\n")
         (self.root / "bus.py").write_text(BUS)
         (self.root / "properties").write_text(json.dumps(PROPERTY_NAMES))
         script = LIBRARY + FIXTURE + ENTRY + MAIN
         replacements = {
-            "/var/lib/cloudpilot-release-5.8.3b": str(self.state),
-            "/var/lib/cloudpilot-release-evidence": str(self.evidence),
+            "/var/lib/cloudpilot-release-99eab4d": str(self.state),
+            "/var/lib/cloudpilot-release-evidence-99eab4d": str(self.evidence),
             "/var/lib": str(self.root),
-            "/home/ubuntu/cloudpilot-releases/9bf5b11": str(self.root / "new"),
+            "/home/ubuntu/cloudpilot-releases/99eab4d": str(self.root / "new"),
             "/home/ubuntu/CloudPilot": str(self.root / "old"),
             "/etc/systemd/system/%s.d": str(self.root / "%s"),
         }
@@ -216,6 +224,24 @@ class ReleaseTests(unittest.TestCase):
         self.assertGreaterEqual((self.root / "probes").read_text().count("8000"), 3)
         self.release("rollback")
         self.assert_restored()
+
+    def test_migration_is_after_stop_and_before_override_and_start(self):
+        self.release("deploy")
+        log = (self.root / "log").read_text().splitlines()
+        self.assertLess(log.index(f"stop {WORKER}"), log.index("migration baseline"))
+        self.assertLess(log.index("migration baseline"), log.index("migration deploy"))
+        self.assertLess(log.index("migration deploy"), log.index("migration closed"))
+        self.assertLess(log.index("migration closed"), log.index("reload"))
+        self.assertTrue((self.state / "migration-verified").is_file())
+
+    def test_uncertain_migration_prevents_activation_and_automatic_rollback(self):
+        self.release("deploy", "migration:deploy", "migration-apply")
+        self.assertTrue((self.state / "migration-started").is_file())
+        self.assertFalse((self.state / "migration-verified").exists())
+        self.release("rollback", failure="rollback-migration-state")
+        log = (self.root / "log").read_text()
+        self.assertNotIn("start ", log)
+        self.assertNotIn("reload", log)
 
     def test_partial_override_and_interrupted_deployment(self):
         for fault in ("link", "interrupt"):

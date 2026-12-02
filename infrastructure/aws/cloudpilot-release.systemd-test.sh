@@ -47,6 +47,14 @@ ctl daemon-reload
 ctl start "$unit"
 [[ $(property "$unit" ActiveState) == active ]]
 running=$(settings_fingerprints "$unit")
+step=integration-legacy-rendering
+# Reorder actual systemctl records deterministically. The old byte digest was
+# sensitive to the enumeration order even when all property values matched.
+legacy_view=$(ctl show "$unit" -p ExecStart -p Requires -p After)
+legacy_digest() {
+  sed -E 's/; (start_time|stop_time|pid|code|status)=[^;}]*//g' | sha256sum
+}
+[[ $(legacy_digest <<<"$legacy_view") != "$(tac <<<"$legacy_view" | legacy_digest)" ]] || fail
 step=integration-stop
 ctl stop "$unit"
 [[ $(property "$unit" ActiveState) == inactive ]]
@@ -57,6 +65,14 @@ printf '[Service]\nWorkingDirectory=%s\n' "$new" >"$(override "$unit")"
 ctl daemon-reload
 [[ $(property "$unit" WorkingDirectory) == "$new" ]] || fail
 [[ $(settings_fingerprints "$unit") == "$running" ]] || fail
+step=integration-rollback-directory
+rm -- "$(override "$unit")"
+ctl daemon-reload
+[[ $(property "$unit" WorkingDirectory) == "$old" ]] || fail
+[[ $(settings_fingerprints "$unit") == "$running" ]] || fail
+ctl start "$unit"
+[[ $(settings_fingerprints "$unit") == "$running" ]] || fail
+ctl stop "$unit"
 step=integration-static-drift
 sed -i 's/ExecStartPre=-/ExecStartPre=/' "$fragment"
 ctl daemon-reload
