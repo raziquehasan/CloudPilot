@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import select
 import shlex
 import stat
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 OLD = "b41e226c7605e6431f2116c01ad250b690537789"
 NEW = "0a4afa180bb5a4481548b619606fac031800b4b0"
@@ -22,6 +24,8 @@ DIRECTORY = Path("/var/lib/cloudpilot-release-evidence-0a4afa1")
 SCOPE = Path("/etc/cloudpilot/release-0a4afa1-observers.json")
 PG_SERVICE = Path("/etc/cloudpilot/release-0a4afa1-observer.pg_service.conf")
 PG_PASS = Path("/etc/cloudpilot/release-0a4afa1-observer.pgpass")
+CONSOLE = False
+CONSOLE_INPUTS = Path("/etc/cloudpilot/release-33ace87")
 REHEARSAL_MARKER = Path("/run")
 MODES = ("preflight", "deploy", "rollback")
 DRAIN = ("queue-drain", "database-outbox-drain", "recovery-drain")
@@ -56,6 +60,16 @@ class Refusal(Exception):
 def require(condition, stage):
     if not condition:
         raise Refusal(stage)
+
+
+def select_console():
+    global CONSOLE, NEW, DIRECTORY, SCOPE, PG_SERVICE, PG_PASS
+    CONSOLE = True
+    NEW = "33ace87af6caec657ec8dc07479690a2b7b3a527"
+    DIRECTORY = Path("/var/lib/cloudpilot-release-evidence-33ace87")
+    SCOPE = Path("/etc/cloudpilot/release-33ace87-observers.json")
+    PG_SERVICE = Path("/etc/cloudpilot/release-33ace87-observer.pg_service.conf")
+    PG_PASS = Path("/etc/cloudpilot/release-33ace87-observer.pgpass")
 
 
 def rehearsal_run_id():
@@ -232,7 +246,7 @@ def load_scope(identity, mode, gate):
     require(isinstance(reference, str) and re.fullmatch(REFER, reference), "invalid-reference")
     interval = scope.get("interval_seconds")
     require(type(interval) is int and 1 <= interval <= 90, "unverified-observation-interval")
-    if gate == "queue-drain":
+    if gate in ("queue-drain", "dependency-health"):
         require(type(scope.get("redis_port")) is int and 1 <= scope["redis_port"] <= 65535
                 and type(scope.get("redis_db")) is int and 0 <= scope["redis_db"] <= 2147483647
                 and isinstance(scope.get("redis_prefix"), str)
@@ -736,8 +750,136 @@ def dependency_check():
     raise Refusal("authoritative-container-health-unavailable")
 
 
+def console_containers(scope):
+    dependencies = scope.get("dependency_containers")
+    require(isinstance(dependencies, dict) and set(dependencies) == {"postgres", "redis"}
+            and all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)
+                    for value in dependencies.values()) and len(set(dependencies.values())) == 2,
+            "unapproved-dependency-containers")
+    migration = secure_json(CONSOLE_INPUTS / "migration.json")
+    pg = postgres_target()
+    require((int(pg["port"]), pg["dbname"]) == (migration.get("port"), migration.get("database")),
+            "observer-migration-target-mismatch")
+    bindings = {"postgres": (5432, int(pg["port"])), "redis": (6379, scope["redis_port"])}
+    snapshots = []
+    for role, (internal, external) in bindings.items():
+        item = json.loads(run(["docker", "inspect", dependencies[role]]))[0]
+        state = item["State"]
+        require(item["Id"] == dependencies[role] and state["Running"] is True
+                and state["Status"] == "running" and state.get("Health", {}).get("Status", "healthy") == "healthy"
+                and item["HostConfig"]["Privileged"] is False, "dependency-container-not-ready")
+        settings = item["NetworkSettings"]
+        require(settings["Ports"] == {f"{internal}/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(external)}]}
+                and len(settings["Networks"]) == 1, "dependency-port-or-network-unapproved")
+        endpoint = next(iter(settings["Networks"].values()))
+        network = json.loads(run(["docker", "network", "inspect", endpoint["NetworkID"]]))[0]
+        ipam = network["IPAM"]["Config"]
+        require(network["Id"] == endpoint["NetworkID"] and network["Driver"] == "bridge"
+                and network["Scope"] == "local" and not network["EnableIPv6"] and not network["Internal"]
+                and len(ipam) == 1 and isinstance(state["Pid"], int) and state["Pid"] > 1,
+                "dependency-network-unapproved")
+        subnet = ipam[0]["Subnet"]
+        pid = state["Pid"]
+        namespace = os.stat(f"/proc/{pid}/ns/net").st_ino
+        require(namespace != os.stat("/proc/1/ns/net").st_ino
+                and ipaddress.ip_address(endpoint["IPAddress"]) in ipaddress.ip_network(subnet),
+                "dependency-namespace-unapproved")
+        snapshots.append((item["Id"], pid, namespace, subnet, external, endpoint["IPAddress"], internal))
+    require(snapshots[0][2] != snapshots[1][2], "dependency-namespace-unapproved")
+    return tuple(snapshots)
+
+
+def console_dependency_health(scope):
+    containers = console_containers(scope)
+    require(postgres("SELECT 'connected', 1;") == {"connected": 1}, "postgres-readiness-unverified")
+    queue_counts(scope)
+    return containers
+
+
+def console_firewall(mode, scope):
+    if rehearsal_run_id() is not None:
+        firewall_check(mode)
+        return ()
+    identities = verify_service_network_and_identities(allow_stopped=mode == "rollback")
+    nft_policy(json.loads(run(["nft", "-j", "-n", "list", "table", "inet", "cloudpilot_metadata"])), identities["api"])
+    nft_hook_reachability(json.loads(run(["nft", "-j", "-n", "list", "ruleset"])))
+    docker_forwarding(run(["iptables-save", "-c"]))
+    containers = console_containers(scope)
+    nat = run(["iptables-save", "-t", "nat", "-c"])
+    for _, _, _, subnet, port, ip, internal in containers:
+        docker_nat_topology(nat, subnet, {port: (ip, internal)})
+    require(run(["sysctl", "-n", "net.ipv4.ip_forward"]) == "1", "docker-forwarding-disabled")
+    return containers
+
+
+def console_effective_flags(mode, scope):
+    config = runpy.run_path(str(Path(__file__).with_name("cloudpilot-release-console-config.py")))
+    api, web = config["validate"](CONSOLE_INPUTS)
+    allowed = scope.get("approved_repositories")
+    require(isinstance(allowed, list) and all(isinstance(item, str) and re.fullmatch(r"[a-z0-9_.-]+/[a-z0-9_.-]+", item)
+                                              for item in allowed), "unapproved-repository-policy")
+    snapshot = []
+    pg = postgres_target()
+    for role in ("api", "web", "worker"):
+        unit = f"cloudpilot-{role}.service"
+        state = unit_property(unit, "ActiveState")
+        root = unit_property(unit, "WorkingDirectory")
+        pid = unit_property(unit, "MainPID")
+        invocation = unit_property(unit, "InvocationID")
+        require(unit_property(unit, "NeedDaemonReload") == "no"
+                and root in ("/home/ubuntu/CloudPilot", "/home/ubuntu/cloudpilot-releases/33ace87")
+                and (mode == "rollback" or root == "/home/ubuntu/CloudPilot"), "unapproved-unit-configuration")
+        if state == "active":
+            require(re.fullmatch(UID, pid), "unverified-service-process")
+            values = dict(entry.decode().split("=", 1) for entry in
+                          Path(f"/proc/{pid}/environ").read_bytes().split(b"\0") if entry)
+            if root.endswith("/33ace87"):
+                expected = {"api": api, "web": web, "worker": {}}[role]
+                require(all(values.get(key) == value for key, value in expected.items()), "console-process-configuration-mismatch")
+        else:
+            require(mode == "rollback" and state in {"failed", "inactive"} and pid == "0",
+                    "unverified-service-process")
+            # No stopped process can submit. The runner independently compares
+            # the recorded full unit fingerprints before starting rollback units.
+            snapshot.append((unit, root, state, invocation, pid))
+            continue
+        disabled = {"api": {"AWS_INVENTORY_ENABLED", "AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED"},
+                    "web": {"PERSONA_ASSISTANT_READ_ONLY"},
+                    "worker": {"AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED", "HEALTH_MONITORING_ENABLED"}}[role]
+        require(all(values.get(flag) == "false" for flag in disabled), "unsafe-effective-feature-policy")
+        if role != "web":
+            trusted = {"RUNTIME_TRUSTED_LOCAL_ONLY"} | ({"BUILD_TRUSTED_LOCAL_ONLY"} if role == "worker" else set())
+            require(all(values.get(flag) == "true" for flag in trusted)
+                    and "BUILD_TRUSTED_REPOSITORIES" in values, "untrusted-execution-enabled")
+            seen = set(filter(None, (name.strip().lower() for name in values.get("BUILD_TRUSTED_REPOSITORIES", "").split(","))))
+            require(seen == set(allowed), "unapproved-repository-policy")
+            database = urlsplit(values.get("DATABASE_URL", ""))
+            redis = urlsplit(values.get("REDIS_URL", ""))
+            require(database.scheme in {"postgres", "postgresql"} and database.hostname == "127.0.0.1"
+                    and (database.port or 5432, database.path) == (int(pg["port"]), "/" + pg["dbname"])
+                    and redis.scheme == "redis" and redis.hostname == "127.0.0.1"
+                    and (redis.port or 6379, redis.path) == (scope["redis_port"], "/" + str(scope["redis_db"]))
+                    and values.get("QUEUE_PREFIX") == scope["redis_prefix"], "unapproved-process-dependency-scope")
+        require(unit_property(unit, "MainPID") == pid and unit_property(unit, "InvocationID") == invocation,
+                "service-process-changed")
+        snapshot.append((unit, root, state, invocation, pid))
+    return tuple(snapshot)
+
+
 def collect(mode, gate, write):
     require(os.geteuid() == 0, "root-required")
+    if CONSOLE and gate in ("dependency-health", "metadata-firewall", "effective-flags"):
+        identity = scope_identity()
+        scope = load_scope(identity, mode, "dependency-health")
+        observer = {"dependency-health": lambda: console_dependency_health(scope),
+                    "metadata-firewall": lambda: console_firewall(mode, scope),
+                    "effective-flags": lambda: console_effective_flags(mode, scope)}[gate]
+        first = observer()
+        require(first == observer() and scope_identity() == identity and secure_json(scope_path()) == scope,
+                "observation-scope-changed")
+        if write:
+            publish(evidence_directory(), evidence(gate, mode, identity, scope["reference"], int(time.time())), identity)
+        return {"gate": gate, "verdict": "pass", "published": write}
     diagnostic = {"metadata-firewall": firewall_check, "identity-permissions": identity_check,
                   "dependency-health": dependency_check}.get(gate)
     if diagnostic:
@@ -764,18 +906,39 @@ def collect(mode, gate, write):
     return {"gate": gate, "verdict": "pass", "counts": second, "published": write}
 
 
+def attest(mode, gate):
+    require(CONSOLE and os.geteuid() == 0 and sys.stdin.isatty()
+            and gate in {"release-provenance", "identity-permissions", "submission-barrier"}
+            and (gate != "submission-barrier" or mode != "preflight"), "operator-attestation-not-allowed")
+    identity = scope_identity()
+    scope = load_scope(identity, mode, gate)
+    token = f"approve {gate} {scope['reference']}"
+    print("Confirm the independently reviewed evidence for this pinned gate. Type " + token, file=sys.stderr)
+    require(input() == token and scope_identity() == identity and load_scope(identity, mode, gate) == scope,
+            "operator-attestation-not-confirmed")
+    record = evidence(gate, mode, identity, scope["reference"], int(time.time()))
+    record["source"] = "operator-attestation"
+    publish(evidence_directory(), record, identity)
+    return {"gate": gate, "verdict": "pass", "published": True, "source": "operator-attestation"}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=MODES)
     parser.add_argument("gate", choices=GATES)
-    parser.add_argument("--publish", action="store_true")
+    write = parser.add_mutually_exclusive_group()
+    write.add_argument("--publish", action="store_true")
+    write.add_argument("--attest", action="store_true")
+    parser.add_argument("--console", action="store_true")
     args = parser.parse_args()
+    if args.console:
+        select_console()
     try:
-        result = collect(args.mode, args.gate, args.publish)
+        result = attest(args.mode, args.gate) if args.attest else collect(args.mode, args.gate, args.publish)
     except Refusal as error:
         print(json.dumps({"gate": args.gate, "verdict": "no-go", "reason": str(error)}))
         return 1
-    except (OSError, ValueError, KeyError, TypeError, IndexError, configparser.Error):
+    except (OSError, ValueError, KeyError, TypeError, IndexError, EOFError, configparser.Error):
         print(json.dumps({"gate": args.gate, "verdict": "no-go", "reason": "invalid-or-unavailable-observation"}))
         return 1
     print(json.dumps(result, sort_keys=True))

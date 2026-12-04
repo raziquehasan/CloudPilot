@@ -2,7 +2,7 @@
 # Destructive fixture setup. Run only on a fresh GitHub-hosted VM.
 set -Eeuo pipefail
 umask 077
-[[ $# == 4 && $EUID == 0 && ${RUNNER_ENVIRONMENT:-} == github-hosted &&
+[[ ( $# == 4 || $# == 5 ) && $EUID == 0 && ${RUNNER_ENVIRONMENT:-} == github-hosted &&
    ${GITHUB_ACTIONS:-} == true && ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ &&
    $(cat /proc/1/comm) == systemd ]]
 [[ $4 =~ ^(cutover|migration-failure|startup-failure|interrupted-cutover)$ ]]
@@ -10,6 +10,9 @@ original_input=$(realpath -- "$1")
 target_input=$(realpath -- "$2")
 node_input=$(realpath -- "$3")
 scenario=$4
+profile=${5:-tunnel}
+[[ $profile == tunnel || $profile == console ]]
+export CLOUDPILOT_REHEARSAL_PROFILE=$profile
 here=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
 old=/home/ubuntu/CloudPilot
 new=/home/ubuntu/cloudpilot-releases/0a4afa1
@@ -17,6 +20,13 @@ tool=/usr/local/libexec/cloudpilot/release-0a4afa1
 inputs=/etc/cloudpilot/release-0a4afa1
 state=/var/lib/cloudpilot-release-0a4afa1
 production_evidence=/var/lib/cloudpilot-release-evidence-0a4afa1
+if [[ $profile == console ]]; then
+  new=/home/ubuntu/cloudpilot-releases/33ace87
+  tool=/usr/local/libexec/cloudpilot/release-33ace87
+  inputs=/etc/cloudpilot/release-33ace87
+  state=/var/lib/cloudpilot-release-33ace87
+  production_evidence=/var/lib/cloudpilot-release-evidence-33ace87
+fi
 evidence=/var/lib/cloudpilot-release-rehearsal-evidence-$GITHUB_RUN_ID
 marker=/run/cloudpilot-release-rehearsal-$GITHUB_RUN_ID
 scope_file=/etc/cloudpilot/release-rehearsal-$GITHUB_RUN_ID-observers.json
@@ -68,6 +78,7 @@ chown -R root:root "$old" "$new"
 chmod -R go-w "$old" "$new"
 install -m 0755 "$here/cloudpilot-release.sh" "$tool/"
 install -m 0644 "$here"/cloudpilot-release-{migrate,verify,evidence}.py "$tool/"
+install -m 0644 "$here/cloudpilot-release-console-config.py" "$tool/"
 install -m 0644 "$here/startup-readiness/readiness.mjs" /usr/local/libexec/cloudpilot/
 install -m 0755 "$here/workload-security/apply-metadata-firewall.sh" /usr/local/sbin/cloudpilot-apply-metadata-firewall
 install -m 0644 "$here/workload-security/cloudpilot-metadata-early.service" /etc/systemd/system/
@@ -165,6 +176,9 @@ HEALTH_MONITORING_ENABLED=false
 BUILD_ENABLED=false
 RUNTIME_ENABLED=false
 DEPLOYMENT_LOGS_ENABLED=false
+BUILD_TRUSTED_LOCAL_ONLY=true
+RUNTIME_TRUSTED_LOCAL_ONLY=true
+BUILD_TRUSTED_REPOSITORIES=
 SOURCE_WORKSPACE_ROOT=/var/lib/cloudpilot-rehearsal-worker
 ENV
 install -d -m 0700 -o cloudpilot-worker -g cloudpilot-worker /var/lib/cloudpilot-rehearsal-worker
@@ -208,17 +222,52 @@ dbname=fixture
 user=fixture_observer
 ENV
 printf '%s\n' '127.0.0.1:55432:fixture:fixture_observer:fixture-observer' >"$observer_pass"
-printf '%s\n' http://localhost:8100 >"$inputs/frontend-origin"
-printf '%s\n' '{"platform":"linux","node":"22","npm":"ci","build":"pinned","tests":"isolated","frontend_inputs":"http://localhost:8100"}' >"$scratch/provenance.json"
+origin=http://localhost:8100
+profile_args=()
+if [[ $profile == console ]]; then
+  origin=https://getcloudpilot.in
+  release_id=$(<"$new/apps/web/.next/BUILD_ID")
+  profile_args=(--console-release-id "$release_id")
+  printf '%s\n' "$release_id" >"$inputs/console-release-id"
+  cat >"$inputs/api.env" <<'ENV'
+NODE_ENV=production
+PUBLIC_EDGE_ENABLED=true
+HOST=127.0.0.1
+PORT=8101
+API_VERSION=v1
+CORS_ORIGIN=https://getcloudpilot.in
+GITHUB_CALLBACK_URL=https://getcloudpilot.in/api/v1/auth/github/callback
+GITHUB_INSTALLATION_OAUTH_CALLBACK_URL=https://getcloudpilot.in/api/v1/github/installations/authorize/callback
+GITHUB_CLIENT_ID=fixture-client-id
+GITHUB_CLIENT_SECRET=fixture-client-secret
+GITHUB_APP_ID=123
+GITHUB_APP_SLUG=fixture-app
+GITHUB_APP_CLIENT_ID=fixture-app-id
+GITHUB_APP_CLIENT_SECRET=fixture-app-secret
+GITHUB_APP_PRIVATE_KEY_PATH=/etc/cloudpilot/rehearsal-only.pem
+ENV
+  cat >"$inputs/web.env" <<ENV
+NODE_ENV=production
+NEXT_PUBLIC_EDGE=true
+NEXT_PUBLIC_API_URL=https://getcloudpilot.in
+CLOUDPILOT_RELEASE_ID=$release_id
+API_INTERNAL_URL=http://127.0.0.1:8101
+CLOUDPILOT_READINESS_API_PORT=8101
+PERSONA_PUBLIC_AGENT_ID=
+NEXT_PUBLIC_PERSONA_PUBLIC_AGENT_ID=
+ENV
+fi
+printf '%s\n' "$origin" >"$inputs/frontend-origin"
+printf '{"platform":"linux","node":"22","npm":"ci","build":"pinned","tests":"isolated","frontend_inputs":"%s"}\n' "$origin" >"$scratch/provenance.json"
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$scratch/key" 2>/dev/null
 openssl pkey -in "$scratch/key" -pubout >"$inputs/signing.pub"
 sha256sum "$inputs/signing.pub" | cut -d ' ' -f1 >"$inputs/signing.sha256"
-python3 -I "$tool/cloudpilot-release-verify.py" manifest "$new" "$scratch/provenance.json" >"$inputs/manifest.json"
+python3 -I "$tool/cloudpilot-release-verify.py" manifest "$new" "$scratch/provenance.json" "${profile_args[@]}" >"$inputs/manifest.json"
 openssl dgst -sha256 -sign "$scratch/key" -out "$inputs/manifest.sig" "$inputs/manifest.json"
 rm -- "$scratch/key"
 python3 -I "$tool/cloudpilot-release-verify.py" verify "$new" \
   "$inputs/manifest.json" "$inputs/manifest.sig" "$inputs/signing.pub" "$(cat "$inputs/signing.sha256")" \
-  --immutable --frontend-origin http://localhost:8100
+  --immutable --frontend-origin "$origin" "${profile_args[@]}"
 
 release() { python3 -I "$here/cloudpilot-release-rehearsal.py" "$@" "$tool" "$scratch"; }
 release smoke-original
@@ -244,7 +293,9 @@ SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename='fixture_pr
 SQL
 redis ACL SETUSER fixture_producer off >/dev/null
 redis CLIENT KILL USER fixture_producer >/dev/null
-iptables -I OUTPUT 1 -p tcp -d 127.0.0.1 --dport 8000 -m owner --uid-owner rehearsal-producer -j REJECT
+for port in 8000 8101; do
+  iptables -I OUTPUT 1 -p tcp -d 127.0.0.1 --dport "$port" -m owner --uid-owner rehearsal-producer -j REJECT
+done
 [[ $(redis ZSCORE rehearsal:diagnostic:delayed release-rehearsal) ]]
 timeout 40 bash -c 'until [[ $(REDISCLI_AUTH=fixture-redis-admin redis-cli -p 56379 --user fixture_admin ZSCORE rehearsal:diagnostic:completed release-rehearsal) =~ ^[0-9]+$ ]]; do sleep 1; done'
 if [[ $scenario == migration-failure ]]; then
