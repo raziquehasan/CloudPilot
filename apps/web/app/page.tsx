@@ -17,7 +17,9 @@ import {
   Terminal,
 } from "lucide-react";
 import type { Metadata } from "next";
+import { PublicChatPanel } from "@/components/persona/chat-sdk/public-chat-panel";
 import { GitHubIcon } from "@/components/shared/github-icon";
+import { LandingArchitecture, LandingAssistant, LandingFaq } from "./landing-sections";
 import { LandingTheme } from "./landing-theme";
 import styles from "./landing.module.css";
 
@@ -160,6 +162,7 @@ export default function Home() {
             <a href="#workflow">Workflow</a>
             <a href="#platform">Platform</a>
             <a href="#roadmap">Roadmap</a>
+            <a href="#faq">FAQ</a>
           </div>
           <div className={styles.navActions}>
             <LandingTheme />
@@ -248,6 +251,9 @@ export default function Home() {
             </div>
           </section>
 
+          <LandingArchitecture />
+          <LandingAssistant />
+
           <section id="roadmap" className={styles.roadmap} aria-labelledby="roadmap-title">
             <div>
               <p className={styles.eyebrow}>Upcoming</p>
@@ -259,6 +265,8 @@ export default function Home() {
               <li><GitBranch size={19} aria-hidden="true" /> Opt-in automatic deployments from GitHub</li>
             </ul>
           </section>
+
+          <LandingFaq sourceUrl={sourceUrl} />
 
           <section className={styles.bottomCall} aria-labelledby="access-title">
             <div>
@@ -276,9 +284,15 @@ export default function Home() {
       <footer className={styles.footer}>
         <div className={`${styles.container} ${styles.footerInner}`}>
           <Wordmark />
-          <a href={sourceUrl}><GitHubIcon /> View source on GitHub <ArrowUpRight size={14} aria-hidden="true" /></a>
+          <nav className={styles.footerLinks} aria-label="Footer navigation">
+            <a href="#architecture">Architecture</a>
+            <a href="#ai-assistant">AI assistant</a>
+            <a href="#faq">FAQ</a>
+          </nav>
+          <a href={sourceUrl} className={styles.sourceLink}><GitHubIcon /> View source on GitHub <ArrowUpRight size={14} aria-hidden="true" /></a>
         </div>
       </footer>
+      <PublicChatPanel />
     </div>
   );
 }

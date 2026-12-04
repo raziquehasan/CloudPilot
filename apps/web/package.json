@@ -8,7 +8,7 @@
     "start": "next start",
     "lint": "eslint",
     "typecheck": "next typegen && tsc --noEmit",
-    "test:assistant": "node --import tsx --test test/assistant-policy.test.ts test/assistant-gateway.test.ts"
+    "test:assistant": "node --import tsx --test test/assistant-policy.test.ts test/assistant-gateway.test.ts test/public-assistant.test.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",

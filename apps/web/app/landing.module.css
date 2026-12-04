@@ -120,7 +120,8 @@
 
 .navLinks a:hover,
 .loginLink:hover,
-.footerInner a:last-child:hover {
+.footerLinks a:hover,
+.sourceLink:hover {
   color: var(--accent-ink);
 }
 
@@ -738,7 +739,14 @@
   padding-block: 12px;
 }
 
-.footerInner a:last-child {
+.footerLinks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 clamp(14px, 2.4vw, 32px);
+}
+
+.footerLinks a,
+.sourceLink {
   display: inline-flex;
   min-height: 44px;
   align-items: center;
@@ -762,6 +770,10 @@
 
   .steps li {
     padding: 18px;
+  }
+
+  .footerInner {
+    padding-inline-end: 56px;
   }
 }
 
