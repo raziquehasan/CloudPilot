@@ -8,7 +8,7 @@
     "start": "next start",
     "lint": "eslint",
     "typecheck": "next typegen && tsc --noEmit",
-    "test:assistant": "node --import tsx --test test/assistant-policy.test.ts test/assistant-gateway.test.ts"
+    "test:assistant": "node --import tsx --test test/assistant-policy.test.ts test/assistant-gateway.test.ts test/public-assistant.test.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",
@@ -27,6 +27,7 @@
     "date-fns": "^4.4.0",
     "embla-carousel-react": "^8.6.0",
     "input-otp": "^1.5.0",
+    "ioredis": "6.1.0",
     "katex": "^0.19.1",
     "lucide-react": "^1.79.0",
     "next": "16.4.6",
