@@ -85,7 +85,6 @@ async function gateway(
   ctx?: NextRouteContext
 ): Promise<Response> {
   if (
-    process.env.NODE_ENV !== "development" ||
     process.env.PERSONA_PUBLIC_ENABLED !== "true"
   ) {
     return fail(404);
@@ -93,12 +92,14 @@ async function gateway(
 
   const agentId = process.env.PERSONA_PUBLIC_AGENT_ID;
   const baseUrl = process.env.PERSONA_BASE_URL;
-  const credential = process.env.PERSONA_CREDENTIAL;
+  const credential = process.env.PERSONA_PUBLIC_CREDENTIAL;
   const secret = process.env.PERSONA_PUBLIC_SESSION_SECRET;
 
   if (
     !agentId || !baseUrl || !credential ||
     !secret || secret.length < 32 ||
+    credential === process.env.PERSONA_CREDENTIAL ||
+    agentId === process.env.NEXT_PUBLIC_PERSONA_AGENT_ID ||
     agentId === process.env.PERSONA_ASSISTANT_AGENT_ID
   ) {
     return fail(503);
@@ -122,7 +123,9 @@ async function gateway(
   const origin = req.headers.get("origin");
   const requestUrl = new URL(req.url);
 
-  let expectedOrigin = requestUrl.origin;
+  let expectedOrigin = process.env.NODE_ENV === "production"
+    ? "https://getcloudpilot.in"
+    : requestUrl.origin;
 
   if (
     process.env.NODE_ENV === "development" &&
@@ -132,12 +135,6 @@ async function gateway(
     expectedOrigin = `http://127.0.0.1:${requestUrl.port}`;
   }
 
-  console.info("[Persona Public Origin]", {
-    origin,
-    requestOrigin: new URL(req.url).origin,
-    host: req.headers.get("host"),
-    fetchSite: req.headers.get("sec-fetch-site"),
-  });
 
   if (
     req.headers.get("sec-fetch-site") === "cross-site" ||
@@ -181,7 +178,7 @@ async function gateway(
   if (newToken) {
     responseHeaders.set(
       "Set-Cookie",
-      `${GUEST_COOKIE}=${newToken}; Path=/api/persona/public; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL}`
+      `${GUEST_COOKIE}=${newToken}; Path=/api/persona/public; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL}${process.env.NODE_ENV === "production" ? "; Secure" : ""}`
     );
   }
 
@@ -310,8 +307,6 @@ async function gateway(
     );
 
     if (!response.ok) {
-      console.warn("[Persona Upstream Status]", response.status);
-      console.warn("[Persona Upstream Status]", response.status);
       await response.body?.cancel().catch(() => {});
       return fail(response.status);
     }
