@@ -11,17 +11,20 @@ import subprocess
 import sys
 import time
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 OLD = Path("/home/ubuntu/CloudPilot")
-NEW = Path("/home/ubuntu/cloudpilot-releases/0a4afa1")
-STATE = Path("/var/lib/cloudpilot-release-0a4afa1")
-INPUTS = Path("/etc/cloudpilot/release-0a4afa1")
+CONSOLE = os.environ.get("CLOUDPILOT_REHEARSAL_PROFILE") == "console"
+TAG = "33ace87" if CONSOLE else "0a4afa1"
+NEW = Path(f"/home/ubuntu/cloudpilot-releases/{TAG}")
+STATE = Path(f"/var/lib/cloudpilot-release-{TAG}")
+INPUTS = Path(f"/etc/cloudpilot/release-{TAG}")
 UNITS = tuple(f"cloudpilot-{role}.service" for role in ("api", "web", "worker"))
 APPROVALS = {
-    "RELEASE-0a4afa1-REVIEWED", "DRAIN-0a4afa1-VERIFIED", "DEPLOY-0a4afa1",
-    "HEALTH-0a4afa1-VERIFIED", "ROLLBACK-DRAIN-0a4afa1-VERIFIED",
-    "ROLLBACK-0a4afa1-TO-b41e226", "OLD-HEALTH-VERIFIED",
+    f"RELEASE-{TAG}-REVIEWED", f"DRAIN-{TAG}-VERIFIED", f"DEPLOY-{TAG}",
+    f"HEALTH-{TAG}-VERIFIED", f"ROLLBACK-DRAIN-{TAG}-VERIFIED",
+    f"ROLLBACK-{TAG}-TO-b41e226", "OLD-HEALTH-VERIFIED",
 }
 
 
@@ -50,8 +53,10 @@ def prop(unit, key):
     return command("systemctl", "show", "--value", "-p", key, unit).stdout.strip()
 
 
-def response(url, body=None, cookie=None):
-    headers = {"Origin": "http://localhost:3100"}
+def response(url, body=None, cookie=None, origin=None):
+    headers = {}
+    if origin is not None:
+        headers["Origin"] = origin
     if body is not None:
         headers["Content-Type"] = "application/json"
     if cookie:
@@ -64,10 +69,15 @@ def response(url, body=None, cookie=None):
 
 
 def ready(root):
+    def healthy(url):
+        with response(url) as result:
+            return result.status == 200
+
     assert all(prop(unit, "WorkingDirectory") == str(root) and prop(unit, "ActiveState") == "active"
                for unit in UNITS)
-    for url in ("http://127.0.0.1:8000/api/v1/health/ready", "http://127.0.0.1:3000/login"):
-        eventually(lambda: response(url).status == 200)
+    api, web = (8101, 3101) if CONSOLE and root == NEW else (8000, 3000)
+    for url in (f"http://127.0.0.1:{api}/api/v1/health/ready", f"http://127.0.0.1:{web}/login"):
+        eventually(lambda: healthy(url))
     invocation = prop(UNITS[-1], "InvocationID")
     eventually(lambda: "CloudPilot worker startup completed" in
                command("journalctl", "--no-pager", "-o", "cat", f"_SYSTEMD_INVOCATION_ID={invocation}").stdout)
@@ -75,22 +85,47 @@ def ready(root):
 
 def smoke(root, scratch):
     ready(root)
+    console_target = CONSOLE and root == NEW
+    api, web = (8101, 3101) if console_target else (8000, 3000)
+    origin = "https://getcloudpilot.in" if console_target else "http://localhost:3100"
     if root == NEW:
-        assert b"Deploy smarter. Monitor better." in response("http://127.0.0.1:3000/signup").read()
-        assert response("http://127.0.0.1:3000/assistant-preview").status == 404
-    base = "http://127.0.0.1:8000/api/v1/auth"
+        assert b"Deploy smarter. Monitor better." in response(f"http://127.0.0.1:{web}/signup").read()
+        assert response(f"http://127.0.0.1:{web}/assistant-preview").status == 404
+    base = f"http://127.0.0.1:{api}/api/v1/auth"
+    if console_target:
+        health = f"http://127.0.0.1:{api}/api/v1/health/ready"
+        with response(health, origin="http://localhost:3100") as forbidden:
+            assert forbidden.status == 403 and json.load(forbidden)["error"]["code"] == "CORS_ORIGIN_FORBIDDEN"
+
+        class LocalRedirect(HTTPRedirectHandler):
+            def redirect_request(self, *_args):
+                return None
+
+        try:
+            with build_opener(LocalRedirect).open(f"{base}/github/start", timeout=4):
+                raise AssertionError("GitHub authorization redirect missing")
+        except HTTPError as result:
+            location = urlsplit(result.headers["Location"])
+            params = parse_qs(location.query)
+            assert result.code == 302 and location.netloc == "github.com" and location.scheme == "https"
+            assert params["redirect_uri"] == [f"{origin}/api/v1/auth/github/callback"]
+            assert params["code_challenge_method"] == ["S256"]
+            assert any(value.startswith("__Host-cloudpilot_oauth_state=") and "Secure" in value
+                       for value in result.headers.get_all("Set-Cookie"))
     target_account = scratch / "target-account"
     reused = root == OLD and target_account.exists()
     address = target_account.read_text() if reused else f"rehearsal-{time.time_ns()}@example.test"
     credentials = {"email": address, "password": "Disposable1234"}
     if not reused:
-        assert response(f"{base}/register", dict(credentials, name="Release fixture")).status == 201
-    with response(f"{base}/login", credentials) as login:
+        assert response(f"{base}/register", dict(credentials, name="Release fixture"), origin=origin).status == 201
+    with response(f"{base}/login", credentials, origin=origin) as login:
         assert login.status == 200
+        assert login.headers["Access-Control-Allow-Origin"] == origin
         assert login.headers["Access-Control-Allow-Credentials"] == "true"
-        session = next(value for value in login.headers.get_all("Set-Cookie") if value.startswith("cloudpilot_session="))
+        cookie_name = "__Host-cloudpilot_session=" if console_target else "cloudpilot_session="
+        session = next(value for value in login.headers.get_all("Set-Cookie") if value.startswith(cookie_name))
         assert all(attribute in session for attribute in ("HttpOnly", "Secure", "SameSite=Lax"))
-    with response(f"{base}/me", cookie=session.split(";", 1)[0]) as me:
+    with response(f"{base}/me", cookie=session.split(";", 1)[0], origin=origin) as me:
         assert me.status == 200 and json.load(me)["data"]["email"] == address
     if root == NEW:
         target_account.write_text(address)
@@ -110,17 +145,20 @@ def prove_containment():
     assert "PONG" not in result.stdout and "WRONGPASS" in result.stderr + result.stdout
     assert "NOAUTH" in command("redis-cli", "-p", "56379", "PING", ok=False).stdout
     assert psql("postgres", "fixture-admin", "SELECT count(*) FROM public.rehearsal_writer").stdout.strip() == "1"
-    assert command("runuser", "-u", "rehearsal-producer", "--", "curl", "-q", "--noproxy", "*",
-                   "--max-time", "2", "-fsS", "http://127.0.0.1:8000/api/v1/health/ready", ok=False).returncode == 7
+    for port in (8000, 8101):
+        assert command("runuser", "-u", "rehearsal-producer", "--", "curl", "-q", "--noproxy", "*",
+                       "--max-time", "2", "-fsS", f"http://127.0.0.1:{port}/api/v1/health/ready", ok=False).returncode == 7
     # Only loopback has fixture application listeners.
-    sockets = command("ss", "-Hlt", "( sport = :8000 or sport = :3000 )").stdout
-    assert all(re.search(r"\s127\.0\.0\.1:(8000|3000)\s", line) for line in sockets.splitlines())
+    sockets = command("ss", "-Hlt", "( sport = :8000 or sport = :3000 or sport = :8101 or sport = :3101 )").stdout
+    assert all(re.search(r"\s127\.0\.0\.1:(8000|3000|8101|3101)\s", line) for line in sockets.splitlines())
 
 
 def fresh_evidence(mode, tool, scratch):
     spec = importlib.util.spec_from_file_location("observer", tool / "cloudpilot-release-evidence.py")
     obs = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(obs)
+    if CONSOLE:
+        obs.select_console()
     directory = obs.evidence_directory()
     if any(directory.iterdir()):
         directory.rename(scratch / f"observed-before-{mode}")
@@ -131,6 +169,10 @@ def fresh_evidence(mode, tool, scratch):
                  interval_seconds=1, redis_port=56379, redis_db=0, redis_prefix="rehearsal",
                  redis_username="fixture_observer", redis_auth="fixture-observer",
                  expected_workloads=dict.fromkeys(list(obs.DB_TABLES)[:4], 0))
+    if CONSOLE:
+        scope["approved_repositories"] = []
+        scope["dependency_containers"] = {kind: command("docker", "inspect", "--format", "{{.Id}}", name).stdout.strip()
+                                          for kind, name in (("postgres", "release-fixture-pg"), ("redis", "release-fixture-redis"))}
     scope_path = obs.scope_path()
     scope_path.write_text(json.dumps(scope))
     scope_path.chmod(0o600)
@@ -138,10 +180,11 @@ def fresh_evidence(mode, tool, scratch):
     def publish(gate):
         obs.publish(directory, obs.evidence(gate, mode, identity, ref, int(time.time())), identity)
 
+    profile = ["--console-release-id", (INPUTS / "console-release-id").read_text().strip()] if CONSOLE else []
     command("python3", "-I", str(tool / "cloudpilot-release-verify.py"), "verify", str(NEW),
             str(INPUTS / "manifest.json"), str(INPUTS / "manifest.sig"), str(INPUTS / "signing.pub"),
             (INPUTS / "signing.sha256").read_text().strip(), "--immutable",
-            "--frontend-origin", "http://localhost:8100")
+            "--frontend-origin", (INPUTS / "frontend-origin").read_text().strip(), *profile)
     publish("release-provenance")
     expected = {"AWS_INVENTORY_ENABLED", "MANUAL_RECOVERY_ENABLED", "AUTO_RECOVERY_ENABLED", "PERSONA_ASSISTANT_READ_ONLY"}
     environment = dict(line.split("=", 1) for line in (INPUTS / "runtime.env").read_text().splitlines())
@@ -156,16 +199,23 @@ def fresh_evidence(mode, tool, scratch):
             assert all(live[key.encode()] == b"false" for key in expected)
         command("runuser", "-u", identity_name, "--", "test", "-r", str(NEW / "package.json"))
         assert command("runuser", "-u", identity_name, "--", "test", "-w", str(NEW), ok=False).returncode == 1
-    publish("effective-flags")
+    if CONSOLE:
+        obs.collect(mode, "effective-flags", True)
+    else:
+        publish("effective-flags")
     publish("identity-permissions")
     assert psql("fixture_app", "fixture-app", "SELECT NOT pg_is_in_recovery()").stdout.strip() == "t"
     assert command("redis-cli", "-p", "56379", "--user", "fixture_app", "PING",
                    env={"REDISCLI_AUTH": "fixture-app"}).stdout.strip() == "PONG"
     assert all(json.loads(command("docker", "inspect", "--format", "{{json .State.Running}}", name).stdout)
                for name in ("release-fixture-pg", "release-fixture-redis"))
-    publish("dependency-health")
-    obs.firewall_check(mode)
-    publish("metadata-firewall")
+    if CONSOLE:
+        for gate in ("dependency-health", "metadata-firewall"):
+            obs.collect(mode, gate, True)
+    else:
+        publish("dependency-health")
+        obs.firewall_check(mode)
+        publish("metadata-firewall")
     print("Verified live metadata rules, Docker NAT/forwarding, network namespaces and service identities",
           flush=True)
     if mode != "preflight":
@@ -177,9 +227,13 @@ def fresh_evidence(mode, tool, scratch):
 
 
 def runner(tool, mode, expected_failure):
+    # GitHub-hosted VMs can start unrelated systemd jobs between fixture steps.
+    # Wait for the fixture baseline while keeping the runner's own gate intact.
+    eventually(lambda: command("systemctl", "list-jobs", "--no-legend", "--plain").stdout.strip()
+               in {"", "No jobs running."})
     pid, master = pty.fork()
     if pid == 0:
-        os.execv("/bin/bash", ["bash", str(tool / "cloudpilot-release.sh"), mode])
+        os.execv("/bin/bash", ["bash", str(tool / "cloudpilot-release.sh"), *(["--console"] if CONSOLE else []), mode])
     end = time.monotonic() + 600
     output = b""
     sent = set()
@@ -200,7 +254,7 @@ def runner(tool, mode, expected_failure):
                 token = approval.decode()
                 if token not in sent:
                     assert token in APPROVALS
-                    if token == "HEALTH-0a4afa1-VERIFIED":
+                    if token == f"HEALTH-{TAG}-VERIFIED":
                         ready(NEW)
                         if expected_failure == "deploy/confirm-new-runtime":
                             os.kill(pid, signal.SIGTERM)

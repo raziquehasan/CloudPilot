@@ -2,6 +2,11 @@ name: Full-stack release rehearsal
 
 on:
   workflow_dispatch:
+    inputs:
+      recipient_certificate:
+        description: Base64 PEM of the approved public transport certificate, or fixture for a disposable package verification
+        required: false
+        type: string
   pull_request:
     paths:
       - .github/workflows/release-rehearsal.yml
@@ -12,12 +17,14 @@ permissions:
 
 jobs:
   rehearsal:
-    name: Actual runner (${{ matrix.scenario }})
+    if: inputs.recipient_certificate == ''
+    name: Actual runner (${{ matrix.profile }}, ${{ matrix.scenario }})
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
+        profile: [tunnel, console]
         scenario: [cutover, migration-failure, startup-failure, interrupted-cutover]
     env:
       DATABASE_URL: postgresql://fixture:fixture@127.0.0.1:1/cloudpilot_build
@@ -34,12 +41,22 @@ jobs:
           node-version: '22'
           cache: npm
       - name: Build both pinned applications
+        env:
+          PROFILE: ${{ matrix.profile }}
         run: |
-          for entry in original:b41e226c7605e6431f2116c01ad250b690537789 target:0a4afa180bb5a4481548b619606fac031800b4b0; do
+          target=0a4afa180bb5a4481548b619606fac031800b4b0
+          if [[ $PROFILE == console ]]; then target=33ace87af6caec657ec8dc07479690a2b7b3a527; fi
+          for entry in original:b41e226c7605e6431f2116c01ad250b690537789 "target:$target"; do
             destination="$RUNNER_TEMP/${entry%%:*}"
             git clone --quiet --no-local "$GITHUB_WORKSPACE" "$destination"
             git -C "$destination" checkout --quiet --detach "${entry#*:}"
-            (cd "$destination" && npm ci && npm run build)
+            (cd "$destination" && npm ci &&
+              if [[ $PROFILE == console && $entry == target:* ]]; then
+                NEXT_PUBLIC_EDGE=true NEXT_PUBLIC_API_URL=https://getcloudpilot.in \
+                  CLOUDPILOT_RELEASE_ID="$target-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" npm run build
+              else
+                npm run build
+              fi)
           done
       - name: Run the pinned release and rollback on the disposable VM
         run: |
@@ -47,9 +64,9 @@ jobs:
           sudo apt-get install -y -qq postgresql-client redis-tools nftables
           sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_ACTIONS="$GITHUB_ACTIONS" \
             GITHUB_RUN_ID="$GITHUB_RUN_ID" bash infrastructure/aws/cloudpilot-release-rehearsal.sh \
-            "$RUNNER_TEMP/original" "$RUNNER_TEMP/target" "$(command -v node)" '${{ matrix.scenario }}'
+            "$RUNNER_TEMP/original" "$RUNNER_TEMP/target" "$(command -v node)" '${{ matrix.scenario }}' '${{ matrix.profile }}'
       - name: Reuse compiled OAuth fixture with tunnel settings
-        if: success() && matrix.scenario == 'cutover'
+        if: success() && matrix.scenario == 'cutover' && matrix.profile == 'tunnel'
         env:
           NODE_ENV: production
           REDIS_URL: redis://127.0.0.1:1
@@ -60,3 +77,76 @@ jobs:
           GITHUB_CALLBACK_URL: http://localhost:8100/api/v1/auth/github/callback
           LOG_LEVEL: silent
         run: node infrastructure/aws/cloudpilot-release-oauth.test.mjs /home/ubuntu/cloudpilot-releases/0a4afa1
+
+  console-package:
+    name: Exact console build and encrypted bundle
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'raziquehasan/CloudPilot' && inputs.recipient_certificate != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      APPLICATION_COMMIT: 33ace87af6caec657ec8dc07479690a2b7b3a527
+      NEXT_PUBLIC_EDGE: 'true'
+      NEXT_PUBLIC_API_URL: https://getcloudpilot.in
+      NEXT_TELEMETRY_DISABLED: '1'
+      AWS_EC2_METADATA_DISABLED: 'true'
+      DATABASE_URL: postgresql://fixture:fixture@127.0.0.1:1/cloudpilot_build
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+      - name: Build the exact pinned application
+        run: |
+          export CLOUDPILOT_RELEASE_ID="$APPLICATION_COMMIT-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          git init --quiet "$RUNNER_TEMP/application"
+          git -C "$RUNNER_TEMP/application" fetch --quiet --depth 1 "$GITHUB_WORKSPACE" "$APPLICATION_COMMIT"
+          git -C "$RUNNER_TEMP/application" checkout --quiet --detach FETCH_HEAD
+          cd "$RUNNER_TEMP/application"
+          test "$(git rev-parse HEAD)" = "$APPLICATION_COMMIT"
+          npm ci
+          npm run build
+          npm run lint -w web
+          npm run test:assistant -w web
+      - name: Package the application and toolkit for the offline signer
+        env:
+          RECIPIENT: ${{ inputs.recipient_certificate }}
+        run: |
+          umask 077
+          certificate="$RUNNER_TEMP/recipient.pem"
+          if [[ $RECIPIENT == fixture ]]; then
+            openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=DisposableCloudPilotTransport \
+              -keyout "$RUNNER_TEMP/fixture-transport.key" -out "$certificate" 2>/dev/null
+          else
+            printf '%s' "$RECIPIENT" | base64 --decode > "$certificate"
+          fi
+          openssl x509 -in "$certificate" -noout -checkend 0
+          release="$APPLICATION_COMMIT-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          python3 -I infrastructure/aws/cloudpilot-release-console-bundle.py pack \
+            "$RUNNER_TEMP/application" "$GITHUB_WORKSPACE" "$certificate" "$RUNNER_TEMP/transport" "$release"
+          if [[ $RECIPIENT == fixture ]]; then
+            envelope="$RUNNER_TEMP/transport/cloudpilot-console.cms"
+            python3 -I infrastructure/aws/cloudpilot-release-console-bundle.py stage "$envelope" \
+              "$RUNNER_TEMP/fixture-transport.key" "$RUNNER_TEMP/offline" "$(sha256sum "$envelope" | cut -d ' ' -f1)" "$GITHUB_SHA"
+            python3 -I infrastructure/aws/cloudpilot-release-console-bundle.py materialize \
+              "$RUNNER_TEMP/offline" "$RUNNER_TEMP/materialized"
+            openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$RUNNER_TEMP/fixture-signing.key" 2>/dev/null
+            openssl dgst -sha256 -sign "$RUNNER_TEMP/fixture-signing.key" \
+              -out "$RUNNER_TEMP/offline/manifest.sig" "$RUNNER_TEMP/offline/manifest.json"
+            openssl pkey -in "$RUNNER_TEMP/fixture-signing.key" -pubout > "$RUNNER_TEMP/offline/signing.pub"
+            sudo chown -R root:root "$RUNNER_TEMP/offline" "$RUNNER_TEMP/materialized"
+            sudo python3 -I infrastructure/aws/cloudpilot-release-verify.py verify "$RUNNER_TEMP/materialized/application" \
+              "$RUNNER_TEMP/offline/manifest.json" "$RUNNER_TEMP/offline/manifest.sig" "$RUNNER_TEMP/offline/signing.pub" \
+              "$(sudo sha256sum "$RUNNER_TEMP/offline/signing.pub" | cut -d ' ' -f1)" --immutable --console-release-id "$release"
+          fi
+      - name: Store the encrypted envelope for retrieval
+        if: inputs.recipient_certificate != 'fixture'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: console-33ace87-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/transport/cloudpilot-console.cms
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
