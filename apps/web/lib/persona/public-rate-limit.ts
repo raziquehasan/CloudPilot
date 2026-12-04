@@ -17,7 +17,7 @@ function getRedis(): Redis {
       maxRetriesPerRequest: 0,
       connectTimeout: 2000,
       commandTimeout: 2000,
-      retryStrategy: () => null,
+      retryStrategy: attempt => Math.min(attempt * 250, 3000),
     });
 
     redis.on("error", () => {});
