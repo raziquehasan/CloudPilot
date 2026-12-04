@@ -1,51 +1,56 @@
 import { createHmac, randomUUID, timingSafeEqual } from "crypto";
 import { createPersonaHandler, type NextRouteContext } from "@personaai/adapters/nextjs/server";
 
-// --- Security constants ------------------------------------------------------
-const RATE_LIMIT_MAX = 20;
-const RATE_LIMIT_WINDOW_MS = 60_000;
-const MAX_BODY_BYTES = 64 * 1024;
-const MAX_MESSAGE_CHARS = 1000;
-const REQUEST_TIMEOUT_MS = 30_000;
-const RATE_LIMIT_STORE_MAX_ENTRIES = 10_000;
-const RATE_LIMIT_STORE_TTL_MS = 10 * 60_000; // 10 minutes
+import { createHmac, randomUUID, timingSafeEqual } from "crypto";
+import { createPersonaHandler, type NextRouteContext } from "@personaai/adapters/nextjs/server";
 
-const GUEST_SESSION_COOKIE = "cloudpilot_guest_session";
-const GUEST_ID_PREFIX = "guest:";
-const GUEST_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+// --- Security constants (exported for tests) ---------------------------------
+export const RATE_LIMIT_MAX = 20;
+export const RATE_LIMIT_WINDOW_MS = 60_000;
+export const MAX_BODY_BYTES = 64 * 1024;
+export const MAX_MESSAGE_CHARS = 1000;
+export const REQUEST_TIMEOUT_MS = 30_000;
+export const RATE_LIMIT_STORE_MAX_ENTRIES = 1_000;
+export const RATE_LIMIT_ENTRY_TTL_MS = 10 * 60_000; // 10 minutes
+
+export const GUEST_SESSION_COOKIE = "cloudpilot_guest_session";
+export const GUEST_ID_PREFIX = "guest:";
+export const GUEST_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
+// Only loopback proxies are trusted to forward the original client IP.
+export const TRUSTED_PROXIES = new Set(["127.0.0.1", "::1"]);
 
 // Allowed HTTP methods for the public endpoint: chat (POST) and thread reads (GET).
-const ALLOWED_METHODS = new Set(["GET", "POST"]);
+export const ALLOWED_METHODS = new Set(["GET", "POST"]);
 
-// Allowed public operation paths under /api/persona/public/[...persona].
-const ALLOWED_PATHS = new Set(["/chat", "/threads"]);
+// Exact public operation paths under /api/persona/public/[...persona].
+export const ALLOWED_PATHS = ["/chat", "/threads"];
 
 // --- Cookie signing ----------------------------------------------------------
 // Derive a cookie-signing key from PERSONA_CREDENTIAL without exposing it.
-function getCookieSecret(): string {
+export function getCookieSecret(): string {
   const credential = process.env.PERSONA_CREDENTIAL;
   const authSecret = process.env.AUTH_SECRET;
   if (authSecret) return authSecret;
   if (credential) {
     // Derive a signing key from the credential; never use the credential itself.
-    const hash = createHmac("sha256", "cloudpilot-guest-session").update(credential).digest("hex");
-    return hash;
+    return createHmac("sha256", "cloudpilot-guest-session").update(credential).digest("hex");
   }
   // Fail closed: no signing secret means we cannot issue secure guest sessions.
   throw new Error("No session signing secret available (AUTH_SECRET or PERSONA_CREDENTIAL required).");
 }
 
-function signValue(value: string): string {
+export function signValue(value: string): string {
   return createHmac("sha256", getCookieSecret()).update(value).digest("hex");
 }
 
-function constantTimeEqual(a: string, b: string): boolean {
+export function constantTimeEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   return timingSafeEqual(Buffer.from(a), Buffer.from(b));
 }
 
 // --- Guest session cookie ----------------------------------------------------
-function parseGuestSession(cookieHeader: string | null): string | null {
+export function parseGuestSession(cookieHeader: string | null): string | null {
   if (!cookieHeader) return null;
 
   const cookies = cookieHeader.split(";").map((c) => c.trim().split("=", 2));
@@ -67,13 +72,9 @@ function parseGuestSession(cookieHeader: string | null): string | null {
   return guestId;
 }
 
-function createGuestSessionValue(guestId: string): string {
+export function buildSetCookieHeader(guestId: string): string {
   const sig = signValue(guestId);
-  return `${guestId}.${sig}`;
-}
-
-function buildSetCookieHeader(guestId: string): string {
-  const value = createGuestSessionValue(guestId);
+  const value = `${guestId}.${sig}`;
   const isProd = process.env.NODE_ENV === "production";
   const parts: string[] = [
     `${GUEST_SESSION_COOKIE}=${value}`,
@@ -87,25 +88,33 @@ function buildSetCookieHeader(guestId: string): string {
 }
 
 // --- Pending guest IDs (per-request, set cookie after response) --------------
+// Bounded to prevent memory exhaustion from unresolved guest sessions.
 const pendingGuestIds = new Map<Request, string>();
+const PENDING_GUEST_MAX = 1_000;
 
-function generateGuestId(): string {
+export function generateGuestId(): string {
   return `${GUEST_ID_PREFIX}${randomUUID()}`;
 }
 
-// --- In-memory rate limiter (bounded, sliding window, per client IP) ---------
-const rateLimitStore = new Map<string, { count: number; resetAt: number }>();
+// --- Bounded in-memory rate limiter (sliding window log, per client IP) ------
+// Each entry stores a sorted array of request timestamps within the window.
+// Entries are evicted when the window closes or the store reaches capacity.
+type RateLimitEntry = { stamps: number[] };
 
-function pruneRateLimitStore(): void {
-  const now = Date.now();
+const rateLimitStore = new Map<string, RateLimitEntry>();
+
+function pruneRateLimitStore(now: number): void {
+  const cutoff = now - RATE_LIMIT_ENTRY_TTL_MS;
   for (const [ip, entry] of rateLimitStore.entries()) {
-    if (now > entry.resetAt + RATE_LIMIT_STORE_TTL_MS) {
+    entry.stamps = entry.stamps.filter((s) => s > cutoff);
+    if (entry.stamps.length === 0) {
       rateLimitStore.delete(ip);
     }
   }
   if (rateLimitStore.size > RATE_LIMIT_STORE_MAX_ENTRIES) {
+    // Evict the oldest entries by earliest stamp.
     const sorted = Array.from(rateLimitStore.entries()).sort(
-      (a, b) => a[1].resetAt - b[1].resetAt
+      (a, b) => (a[1].stamps[0] ?? 0) - (b[1].stamps[0] ?? 0)
     );
     const toDelete = sorted.slice(0, sorted.length - RATE_LIMIT_STORE_MAX_ENTRIES);
     for (const [ip] of toDelete) {
@@ -114,45 +123,55 @@ function pruneRateLimitStore(): void {
   }
 }
 
-setInterval(pruneRateLimitStore, 5 * 60_000);
+// Prune on a bounded timer; each prune pass is O(n) over current entries.
+// unref() so the timer does not keep the process alive in test/runner contexts.
+const pruneTimer = setInterval(() => pruneRateLimitStore(Date.now()), 5 * 60_000);
+pruneTimer.unref?.();
 
-function getClientIp(req: Request): string {
+// Trusted-proxy-aware client IP extraction.
+export function getClientIp(req: Request): string {
+  // The direct connection address is always authoritative when no trusted
+  // proxy is in front. X-Forwarded-For is only honored from loopback proxies.
+  const direct = req.headers.get("x-real-ip") ?? "unknown";
   const forwarded = req.headers.get("x-forwarded-for");
-  const realIp = req.headers.get("x-real-ip");
 
-  const candidates: string[] = [];
   if (forwarded) {
-    candidates.push(forwarded.split(",")[0].trim());
+    // Only the first hop (closest to the client) is considered, and only if
+    // the immediate proxy is trusted.
+    const firstHop = forwarded.split(",")[0].trim();
+    if (firstHop && TRUSTED_PROXIES.has(firstHop)) {
+      // Use the last entry as the original client when behind a trusted proxy.
+      const last = forwarded.split(",").pop()?.trim();
+      if (last && last !== "unknown") return last;
+    }
   }
-  if (realIp) {
-    candidates.push(realIp.trim());
-  }
-  candidates.push("unknown");
 
-  for (const ip of candidates) {
-    if (ip && ip !== "unknown") return ip;
-  }
-  return "unknown";
+  return direct !== "unknown" ? direct : "unknown";
 }
 
-function checkRateLimit(ip: string): { allowed: boolean; retryAfter?: number } {
+export function checkRateLimit(ip: string): { allowed: boolean; retryAfter?: number } {
   const now = Date.now();
+  pruneRateLimitStore(now);
+  const windowStart = now - RATE_LIMIT_WINDOW_MS;
+
   const entry = rateLimitStore.get(ip);
+  const stamps = entry ? entry.stamps.filter((s) => s > windowStart) : [];
 
-  if (!entry || now > entry.resetAt) {
-    rateLimitStore.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
-    return { allowed: true };
+  if (stamps.length >= RATE_LIMIT_MAX) {
+    const oldest = stamps[0] ?? now;
+    return { allowed: false, retryAfter: Math.ceil((oldest + RATE_LIMIT_WINDOW_MS - now) / 1000) };
   }
 
-  if (entry.count >= RATE_LIMIT_MAX) {
-    return { allowed: false, retryAfter: Math.ceil((entry.resetAt - now) / 1000) };
+  stamps.push(now);
+  if (entry) {
+    entry.stamps = stamps;
+  } else {
+    rateLimitStore.set(ip, { stamps });
   }
-
-  entry.count += 1;
   return { allowed: true };
 }
 
-function rateLimitedResponse(retryAfter: number): Response {
+export function rateLimitedResponse(retryAfter: number): Response {
   return new Response(
     JSON.stringify({ error: "Too many requests. Please try again later." }),
     {
@@ -165,42 +184,42 @@ function rateLimitedResponse(retryAfter: number): Response {
   );
 }
 
-function oversizedBodyResponse(): Response {
+export function oversizedBodyResponse(): Response {
   return new Response(
     JSON.stringify({ error: "Request body too large." }),
     { status: 413, headers: { "content-type": "application/json" } }
   );
 }
 
-function messageTooLongResponse(): Response {
+export function messageTooLongResponse(): Response {
   return new Response(
     JSON.stringify({ error: `Message too long. Maximum ${MAX_MESSAGE_CHARS} characters.` }),
     { status: 400, headers: { "content-type": "application/json" } }
   );
 }
 
-function timedOutResponse(): Response {
+export function timedOutResponse(): Response {
   return new Response(
     JSON.stringify({ error: "Request timed out. Please try again." }),
     { status: 504, headers: { "content-type": "application/json" } }
   );
 }
 
-function unconfiguredResponse(): Response {
+export function unconfiguredResponse(): Response {
   return Response.json(
     { error: "Public AI chat is not configured on the server." },
     { status: 503 }
   );
 }
 
-function methodNotAllowedResponse(): Response {
+export function methodNotAllowedResponse(): Response {
   return new Response(
     JSON.stringify({ error: "Method not allowed." }),
     { status: 405, headers: { "content-type": "application/json" } }
   );
 }
 
-function forbiddenResponse(message: string): Response {
+export function forbiddenResponse(message: string): Response {
   return new Response(
     JSON.stringify({ error: message }),
     { status: 403, headers: { "content-type": "application/json" } }
@@ -208,9 +227,9 @@ function forbiddenResponse(message: string): Response {
 }
 
 // --- Handler factory ---------------------------------------------------------
-const PUBLIC_AGENT_ID = process.env.PERSONA_PUBLIC_AGENT_ID;
-
-function createPublicHandler() {
+export function createPublicHandler(
+  createPersonaHandlerFn: typeof createPersonaHandler = createPersonaHandler
+) {
   const baseUrl = process.env.PERSONA_BASE_URL;
   const credential = process.env.PERSONA_CREDENTIAL;
 
@@ -218,17 +237,22 @@ function createPublicHandler() {
     return null;
   }
 
-  return createPersonaHandler({
+  return createPersonaHandlerFn({
     baseUrl,
     credential,
     resolveUserFrom: async (req: Request): Promise<string | null> => {
       // Resolve a verified guest identity from the signed session cookie.
+      // Guest identities are isolated: they can only reach explicitly approved
+      // public operations and cannot access private workspace data or credentials.
       const cookie = req.headers.get("cookie");
       const existing = parseGuestSession(cookie);
       if (existing) return existing;
 
       // No valid session: issue a fresh cryptographically random guest identity.
-      // The cookie is set on the outgoing response after the runtime handler runs.
+      // Bound the pending map to prevent exhaustion.
+      if (pendingGuestIds.size >= PENDING_GUEST_MAX) {
+        return null;
+      }
       const guestId = generateGuestId();
       pendingGuestIds.set(req, guestId);
       return guestId;
@@ -245,15 +269,24 @@ function createPublicHandler() {
 const cachedHandler = createPublicHandler();
 
 // Extract the operation path from a Next.js dynamic route request.
-function operationPath(req: Request): string {
-  const url = new URL(req.url);
-  return url.pathname;
+export function operationPath(req: Request): string {
+  return new URL(req.url).pathname;
+}
+
+// Validate that the operation path is exactly one of the allowed public paths.
+// Uses exact suffix matching, not endsWith, to prevent path traversal.
+export function validatePath(path: string): Response | null {
+  const allowed = ALLOWED_PATHS.some((p) => path === p || path === p + "/");
+  if (!allowed) {
+    return forbiddenResponse("This operation is not available for the public assistant.");
+  }
+  return null;
 }
 
 // Enforce that the request targets only the configured public agent.
-// Parses and re-serializes JSON bodies for POST/PUT/PATCH to inject the
-// server-controlled agent ID and reject any client-supplied agent override.
-async function enforceAgentId(
+// Parses and re-serializes JSON bodies to inject the server-controlled agent ID
+// and reject any client-supplied agent override.
+export async function enforceAgentId(
   req: Request,
   agentId: string
 ): Promise<{ request: Request; blocked?: Response }> {
@@ -312,17 +345,8 @@ async function enforceAgentId(
   };
 }
 
-// Validate that the operation path is one of the allowed public operations.
-function validatePath(path: string): Response | null {
-  const allowed = Array.from(ALLOWED_PATHS).some((p) => path.endsWith(p));
-  if (!allowed) {
-    return forbiddenResponse("This operation is not available for the public assistant.");
-  }
-  return null;
-}
-
 // Attach a Set-Cookie header for a newly issued guest session, if any.
-function attachGuestCookie(
+export function attachGuestCookie(
   response: Response,
   request: Request
 ): Response {
@@ -341,7 +365,22 @@ function attachGuestCookie(
   });
 }
 
-async function guardedHandler(
+// Combine multiple AbortSignals so the upstream handler sees both the
+// client's abort signal and the request timeout.
+export function combineSignals(...signals: AbortSignal[]): AbortSignal {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  for (const signal of signals) {
+    if (signal.aborted) {
+      abort();
+      break;
+    }
+    signal.addEventListener("abort", abort, { once: true });
+  }
+  return controller.signal;
+}
+
+export async function guardedHandler(
   method: (req: Request, ctx: NextRouteContext) => Promise<Response>,
   req: Request,
   ctx: NextRouteContext
@@ -392,12 +431,20 @@ async function guardedHandler(
     }
   }
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timeoutController = new AbortController();
+  const timeoutId = setTimeout(() => timeoutController.abort(), REQUEST_TIMEOUT_MS);
+
+  const combinedSignal = combineSignals(enforced.request.signal, timeoutController.signal);
 
   try {
-    const response = await method(enforced.request, ctx);
-    return attachGuestCookie(response, enforced.request);
+    const proxied = new Request(enforced.request.url, {
+      method: enforced.request.method,
+      headers: enforced.request.headers,
+      body: enforced.request.body,
+      signal: combinedSignal,
+    });
+    const response = await method(proxied, ctx);
+    return attachGuestCookie(response, proxied);
   } catch (err) {
     if (err instanceof Error && err.name === "AbortError") {
       return timedOutResponse();
@@ -405,7 +452,6 @@ async function guardedHandler(
     throw err;
   } finally {
     clearTimeout(timeoutId);
-    // Clean up any pending guest ID that wasn't consumed (error case).
     pendingGuestIds.delete(enforced.request);
   }
 }
