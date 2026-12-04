@@ -111,11 +111,44 @@ jobs:
       - name: Verify assistant gateway policy
         run: npm run test:assistant -w web
 
-      - name: Check landing and production integration lint
-        run: npm run lint -w web -- app/page.tsx app/landing-theme.tsx app/dashboard/logs/log-terminal.tsx lib/api.ts next.config.ts
+      - name: Lint frontend
+        run: npm run lint -w web
 
       - name: Build Next.js for production
         run: npm run build -w web
+
+  production-console:
+    name: Production console and Nginx
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CLOUDPILOT_RELEASE_ID: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+      NEXT_PUBLIC_EDGE: 'true'
+      NEXT_PUBLIC_API_URL: https://getcloudpilot.in
+      NEXT_TELEMETRY_DISABLED: '1'
+      DATABASE_URL: postgresql://fixture:fixture@127.0.0.1:1/cloudpilot_build
+      AWS_EC2_METADATA_DISABLED: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Build and verify the production artifacts without AWS credentials
+        run: |
+          npm ci
+          npm run build
+          python3 -B infrastructure/aws/public-release.py prepare "$CLOUDPILOT_RELEASE_ID" "$RUNNER_TEMP/public-release"
+          python3 -B infrastructure/aws/public-release.py verify "$CLOUDPILOT_RELEASE_ID" "$RUNNER_TEMP/public-release"
+      - name: Validate Linux Nginx and check HTTPS routing against disposable candidates
+        run: |
+          if ! command -v nginx >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends nginx
+          fi
+          python3 -B infrastructure/nginx/test-routing.py "$RUNNER_TEMP/public-release/landing.tar.gz"
 
   deployment-regression:
     name: Deployment regression

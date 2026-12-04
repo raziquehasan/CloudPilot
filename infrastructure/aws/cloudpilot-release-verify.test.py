@@ -27,6 +27,29 @@ evidence = load("cloudpilot-release-evidence")
 
 
 class VerificationTests(unittest.TestCase):
+    def test_console_build_requires_the_explicit_commit_https_and_versioned_cdn(self):
+        commit = "a" * 40
+        release = f"{commit}-5-1"
+        self.assertEqual(verify.console_commit(release), commit)
+        with self.assertRaisesRegex(verify.Refusal, "invalid-console-release-id"):
+            verify.console_commit(f"{verify.STAGED}-5-1")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            output = root / "apps/web/.next"
+            output.mkdir(parents=True)
+            (output / "BUILD_ID").write_text(release)
+            config = output / "required-server-files.json"
+            config.write_text(json.dumps({"config": {"assetPrefix": f"{verify.CONSOLE_CDN}/assets/{release}"}}))
+            provenance = {"frontend_inputs": verify.CONSOLE_ORIGIN}
+            verify.verify_console_build(root, release, provenance)
+            with self.assertRaisesRegex(verify.Refusal, "frontend-origin-mismatch"):
+                verify.verify_console_build(root, release, {"frontend_inputs": "http://localhost:8100"})
+            with self.assertRaisesRegex(verify.Refusal, "console-build-id-mismatch"):
+                verify.verify_console_build(root, f"{commit}-6-1", provenance)
+            config.write_text(json.dumps({"config": {"assetPrefix": ""}}))
+            with self.assertRaisesRegex(verify.Refusal, "console-asset-prefix-mismatch"):
+                verify.verify_console_build(root, release, provenance)
+
     def test_only_the_approved_tunnel_origin_allows_http(self):
         for origin in ("http://localhost:8100", "https://api.example.test"):
             verify.verify_frontend_origin(origin, {"frontend_inputs": origin})

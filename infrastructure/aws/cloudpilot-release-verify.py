@@ -12,6 +12,8 @@ import tempfile
 from urllib.parse import urlsplit
 
 STAGED = "0a4afa180bb5a4481548b619606fac031800b4b0"
+CONSOLE_ORIGIN = "https://getcloudpilot.in"
+CONSOLE_CDN = "https://d2a6s42jlrl91n.cloudfront.net"
 INCIDENT_PATHS = (
     Path("/var/lib/cloudpilot-release-5.8.3b"),
     Path("/var/lib/cloudpilot-emergency-recovery.b6FQfcBX"),
@@ -38,6 +40,20 @@ def verify_frontend_origin(origin, provenance):
     check(origin == "http://localhost:8100" or re.fullmatch(r"https://[a-zA-Z0-9.-]+(?::[0-9]+)?", origin),
           "unsupported-frontend-origin")
     check(provenance["frontend_inputs"] == origin, "frontend-origin-mismatch")
+
+
+def console_commit(release):
+    match = re.fullmatch(r"([a-f0-9]{40})-[1-9][0-9]*-[1-9][0-9]*", release)
+    check(match and match[1] != STAGED, "invalid-console-release-id")
+    return match[1]
+
+
+def verify_console_build(root, release, provenance):
+    verify_frontend_origin(CONSOLE_ORIGIN, provenance)
+    output = root / "apps/web/.next"
+    check((output / "BUILD_ID").read_text(encoding="ascii").strip() == release, "console-build-id-mismatch")
+    config = json.loads((output / "required-server-files.json").read_bytes(), object_pairs_hook=json_object)["config"]
+    check(config["assetPrefix"] == f"{CONSOLE_CDN}/assets/{release}", "console-asset-prefix-mismatch")
 
 
 def json_object(pairs):
@@ -441,12 +457,14 @@ def main():
     create = sub.add_parser("manifest")
     create.add_argument("root", type=Path)
     create.add_argument("provenance", type=Path)
+    create.add_argument("--console-release-id")
     verify = sub.add_parser("verify")
     for argument in ("root", "manifest", "signature", "public_key"):
         verify.add_argument(argument, type=Path)
     verify.add_argument("key_digest")
     verify.add_argument("--immutable", action="store_true")
     verify.add_argument("--frontend-origin")
+    verify.add_argument("--console-release-id")
     config = sub.add_parser("configuration-diagnostic")
     config.add_argument("private_plan", type=Path)
     permissions = sub.add_parser("permissions-diagnostic")
@@ -457,13 +475,22 @@ def main():
     try:
         if args.action == "manifest":
             # Caller redirects to an approved private path outside the build.
-            value = create_manifest(args.root, json.loads(args.provenance.read_bytes(), object_pairs_hook=json_object))
+            provenance = json.loads(args.provenance.read_bytes(), object_pairs_hook=json_object)
+            commit = console_commit(args.console_release_id) if args.console_release_id is not None else STAGED
+            value = create_manifest(args.root, provenance, commit)
+            if args.console_release_id is not None:
+                verify_console_build(args.root, args.console_release_id, provenance)
             print(json.dumps(value, sort_keys=True, separators=(",", ":")))
             return 0
         if args.action == "verify":
+            if args.console_release_id is not None:
+                check(args.immutable and args.frontend_origin in (None, CONSOLE_ORIGIN), "console-verification-requires-immutable-https")
+            commit = console_commit(args.console_release_id) if args.console_release_id is not None else STAGED
             provenance = verify_manifest(args.root, args.manifest, args.signature, args.public_key, args.key_digest,
-                                         immutable=args.immutable)
-            if args.frontend_origin is not None:
+                                         commit, immutable=args.immutable)
+            if args.console_release_id is not None:
+                verify_console_build(args.root, args.console_release_id, provenance)
+            elif args.frontend_origin is not None:
                 verify_frontend_origin(args.frontend_origin, provenance)
         elif args.action == "configuration-diagnostic":
             configuration_plan(args.private_plan)

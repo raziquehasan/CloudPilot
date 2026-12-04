@@ -88,3 +88,4 @@ To roll back, restore the previous `/srv/cloudpilot/landing/current` symlink and
 The restricted console (dashboard/API), runtime candidates, migration ledger and rollback gates, customer
 deployment engine, ACM certificates, Terraform, ECR images and AWS account upgrades are not part of the
 landing-only procedure and remain unchanged and protected.
+[Restricted production console release](production-console.md)
