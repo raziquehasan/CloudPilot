@@ -3,7 +3,7 @@ import { Router } from "express";
 import { z } from "zod";
 import { prisma } from "@cloudpilot/database";
 import type { Request, Response } from "express";
-import { createSession, clearSessionCookies, revokeSession } from "../services/session.service.js";
+import { createSession, clearSessionCookies, revokeSession, SESSION_COOKIE } from "../services/session.service.js";
 import { requireAuth, requireCsrf } from "../middlewares/auth.middleware.js";
 import { rateLimit } from "express-rate-limit";
 
@@ -96,7 +96,7 @@ export async function changePassword(req: Request, res: Response): Promise<void>
 }
 
 export async function logout(req: Request, res: Response): Promise<void> {
-  await revokeSession(req.cookies?.cloudpilot_session);
+  await revokeSession(req.cookies?.[SESSION_COOKIE]);
   clearSessionCookies(req, res);
   res.status(204).send();
 }

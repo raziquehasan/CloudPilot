@@ -1,10 +1,11 @@
 import type { Request, Response } from "express";
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { prisma } from "@cloudpilot/database";
 import { env } from "../config/env.js";
-import { createSession, clearSessionCookies, revokeSession } from "../services/session.service.js";
+import { createSession, clearSessionCookies, revokeSession, SESSION_COOKIE } from "../services/session.service.js";
 
-const STATE_COOKIE = "cloudpilot_oauth_state";
+const STATE_COOKIE = env.PUBLIC_EDGE_ENABLED ? "__Host-cloudpilot_oauth_state" : "cloudpilot_oauth_state";
+const STATE_TTL_MS = 10 * 60 * 1000;
 
 interface GitHubUser {
   id: number;
@@ -20,7 +21,7 @@ interface GitHubEmail {
   verified: boolean;
 }
 
-function baseCookieOptions(req: Request) {
+function baseCookieOptions() {
   return {
     httpOnly: true,
     secure: env.NODE_ENV === "production",
@@ -74,16 +75,18 @@ function frontendUrl(path: string): string {
   return `${env.corsOrigins[0] ?? "http://localhost:3000"}${path}`;
 }
 
-export function githubStart(req: Request, res: Response): void {
+export function githubStart(_req: Request, res: Response): void {
   if (!authConfigured()) {
     res.redirect(frontendUrl("/login?oauth_error=configuration"));
     return;
   }
 
   const state = randomBytes(24).toString("base64url");
-  res.cookie(STATE_COOKIE, signedValue(state), {
-    ...baseCookieOptions(req),
-    maxAge: 10 * 60 * 1000,
+  const verifier = env.PUBLIC_EDGE_ENABLED ? randomBytes(32).toString("base64url") : null;
+  const payload = verifier ? `${state}.${verifier}.${Date.now() + STATE_TTL_MS}` : state;
+  res.cookie(STATE_COOKIE, signedValue(payload), {
+    ...baseCookieOptions(),
+    maxAge: STATE_TTL_MS,
   });
 
   const authorizeUrl = new URL("https://github.com/login/oauth/authorize");
@@ -91,6 +94,10 @@ export function githubStart(req: Request, res: Response): void {
   authorizeUrl.searchParams.set("redirect_uri", env.GITHUB_CALLBACK_URL!);
   authorizeUrl.searchParams.set("scope", "read:user user:email");
   authorizeUrl.searchParams.set("state", state);
+  if (verifier) {
+    authorizeUrl.searchParams.set("code_challenge", createHash("sha256").update(verifier).digest("base64url"));
+    authorizeUrl.searchParams.set("code_challenge_method", "S256");
+  }
   res.redirect(authorizeUrl.toString());
 }
 
@@ -102,15 +109,16 @@ export async function githubCallback(req: Request, res: Response): Promise<void>
 
   const code = typeof req.query.code === "string" ? req.query.code : null;
   const state = typeof req.query.state === "string" ? req.query.state : null;
-  const stateCookie = verifySignedValue(req.cookies[STATE_COOKIE] as string | undefined);
+  const cookie = req.cookies?.[STATE_COOKIE];
+  const payload = verifySignedValue(typeof cookie === "string" && cookie.length <= 256 ? cookie : undefined);
+  const [stateCookie, verifier, expiry] = payload?.split(".") ?? [];
+  res.clearCookie(STATE_COOKIE, baseCookieOptions());
 
-  if (!code || !state || !stateCookie || stateCookie !== state) {
-    res.clearCookie(STATE_COOKIE, baseCookieOptions(req));
+  if (!code || !state || !stateCookie || stateCookie !== state ||
+    (env.PUBLIC_EDGE_ENABLED && (!verifier || !(Number(expiry) > Date.now())))) {
     res.redirect(frontendUrl("/login?oauth_error=invalid_state"));
     return;
   }
-
-  res.clearCookie(STATE_COOKIE, baseCookieOptions(req));
 
   try {
     const tokenResponse = await fetch("https://github.com/login/oauth/access_token", {
@@ -124,6 +132,7 @@ export async function githubCallback(req: Request, res: Response): Promise<void>
         client_secret: env.GITHUB_CLIENT_SECRET,
         code,
         redirect_uri: env.GITHUB_CALLBACK_URL,
+        ...(verifier ? { code_verifier: verifier } : {}),
       }),
     });
 
@@ -141,7 +150,7 @@ export async function githubCallback(req: Request, res: Response): Promise<void>
     if (!userResponse.ok) throw new Error("GitHub profile fetch failed");
     const githubUser = await userResponse.json() as GitHubUser;
 
-    let email = githubUser.email ?? null;
+    let email = env.PUBLIC_EDGE_ENABLED ? null : githubUser.email ?? null;
     if (!email) {
       const emailResponse = await fetch("https://api.github.com/user/emails", {
         headers: {
@@ -199,14 +208,14 @@ export async function githubCallback(req: Request, res: Response): Promise<void>
     });
     await createSession(user.id, res);
     res.redirect(frontendUrl("/dashboard"));
-  } catch (error) {
+  } catch {
     res.redirect(frontendUrl("/login?oauth_error=oauth_failed"));
   }
 }
 
 export async function githubMe(req: Request, res: Response): Promise<void> {
-  const token = req.cookies?.cloudpilot_session;
-  if (typeof token !== "string") {
+  const token = req.cookies?.[SESSION_COOKIE];
+  if (typeof token !== "string" || token.length > 256) {
     res.status(401).json({ success: false, error: { code: "UNAUTHORIZED", message: "Authentication required." } });
     return;
   }
@@ -228,7 +237,7 @@ export async function githubMe(req: Request, res: Response): Promise<void> {
 }
 
 export async function githubLogout(req: Request, res: Response): Promise<void> {
-  await revokeSession(req.cookies?.cloudpilot_session);
+  await revokeSession(req.cookies?.[SESSION_COOKIE]);
   clearSessionCookies(req, res);
   res.status(204).send();
 }

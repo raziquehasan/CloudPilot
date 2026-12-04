@@ -408,6 +408,8 @@ const envSchema = z.object({
     .regex(/^v[1-9][0-9]{0,3}$/)
     .default("v1"),
 
+  PUBLIC_EDGE_ENABLED: booleanEnv(false),
+
   // ------------------------------------------------
   // Runtime trust (fixed host port authorization)
   // ------------------------------------------------
@@ -690,6 +692,26 @@ const envSchema = z.object({
     .default("cloudpilot:logs"),
 
 }).superRefine((values, context) => {
+
+  if (values.PUBLIC_EDGE_ENABLED) {
+    const origin = "https://getcloudpilot.in";
+    const origins = parseCorsOrigins(values.CORS_ORIGIN);
+    if (values.NODE_ENV !== "production" || values.HOST !== "127.0.0.1" || values.API_VERSION !== "v1") {
+      context.addIssue({ code: "custom", path: ["PUBLIC_EDGE_ENABLED"], message: "The edge profile requires production, IPv4 loopback and API v1." });
+    }
+    if (origins?.length !== 1 || origins[0] !== origin) {
+      context.addIssue({ code: "custom", path: ["CORS_ORIGIN"], message: "The edge profile requires the canonical HTTPS site as its only origin." });
+    }
+    const callbacks = {
+      GITHUB_CALLBACK_URL: "/api/v1/auth/github/callback",
+      GITHUB_INSTALLATION_OAUTH_CALLBACK_URL: "/api/v1/github/installations/authorize/callback",
+    } as const;
+    for (const name of Object.keys(callbacks) as (keyof typeof callbacks)[]) {
+      if (values[name] && values[name] !== `${origin}${callbacks[name]}`) {
+        context.addIssue({ code: "custom", path: [name], message: "Use the canonical HTTPS callback URL." });
+      }
+    }
+  }
 
   // ------------------------------------------------
   // History pagination consistency

@@ -18,6 +18,11 @@ import { ApiError } from "./utils/api-error.js";
 export function createApp(): express.Express {
   const app = express();
   app.disable("x-powered-by");
+  if (env.PUBLIC_EDGE_ENABLED) {
+    app.set("trust proxy", (address: string, hop: number) =>
+      hop === 0 && (address === "127.0.0.1" || address === "::ffff:127.0.0.1"),
+    );
+  }
   if (apiMetrics) app.use(apiMetrics.requests);
 
   app.use(requestIdMiddleware);
@@ -33,6 +38,17 @@ export function createApp(): express.Express {
       crossOriginResourcePolicy: { policy: "cross-origin" },
     }),
   );
+
+  if (env.PUBLIC_EDGE_ENABLED) {
+    app.use((req, res, next) => {
+      res.set("Cache-Control", "private, no-store");
+      if (!["GET", "HEAD", "OPTIONS"].includes(req.method) && req.get("Origin") !== env.corsOrigins[0]) {
+        next(new ApiError(403, "Request origin could not be verified", "CSRF_INVALID"));
+        return;
+      }
+      next();
+    });
+  }
 
   app.use(
     cors({

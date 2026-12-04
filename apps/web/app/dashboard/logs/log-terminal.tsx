@@ -27,7 +27,7 @@ import {
 
 import { DashboardPageShell } from "@/components/dashboard/page-shell";
 import { useDashboard } from "@/components/dashboard/dashboard-provider";
-import { API_ORIGIN, apiFetch } from "@/lib/api";
+import { API_ORIGIN, LOG_SOCKET_PATH, apiFetch } from "@/lib/api";
 
 // ==================================================
 // Types — mirror deployment log contracts
@@ -1295,6 +1295,7 @@ function ScopedLogTerminal({
       recoveryRequired = !loaded;
 
       const client = io(API_ORIGIN, {
+        path: LOG_SOCKET_PATH,
         withCredentials: true,
 
         transports: ["websocket"],

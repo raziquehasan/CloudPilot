@@ -1,0 +1,20 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "CreateVersionedAssetsAndCandidates",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": [
+        "arn:aws:s3:::cloudpilot-prod-static-assets/assets/*/_next/static/*",
+        "arn:aws:s3:::cloudpilot-prod-build-artifacts/candidates/*/landing.tar.gz",
+        "arn:aws:s3:::cloudpilot-prod-build-artifacts/candidates/*/candidate.tar.gz",
+        "arn:aws:s3:::cloudpilot-prod-build-artifacts/candidates/*/publication.json"
+      ],
+      "Condition": {
+        "Bool": { "aws:SecureTransport": "true" },
+        "StringEquals": { "s3:if-none-match": "*", "aws:RequestedRegion": "ap-southeast-2" }
+      }
+    }
+  ]
+}

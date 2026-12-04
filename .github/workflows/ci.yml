@@ -111,6 +111,9 @@ jobs:
       - name: Verify assistant gateway policy
         run: npm run test:assistant -w web
 
+      - name: Check landing and production integration lint
+        run: npm run lint -w web -- app/page.tsx app/landing-theme.tsx app/dashboard/logs/log-terminal.tsx lib/api.ts next.config.ts
+
       - name: Build Next.js for production
         run: npm run build -w web
 
@@ -133,6 +136,8 @@ jobs:
       - name: Test target migration and rollback gates
         if: success() || failure()
         run: python3 -B infrastructure/aws/cloudpilot-release-migrate.test.py -v
+      - name: Test protected publication and integrity checks
+        run: python3 -B infrastructure/aws/public-release.test.py -v
       - name: Test a synthetic service on the disposable runner systemd
         if: success() || failure()
         run: sudo bash infrastructure/aws/cloudpilot-release.systemd-test.sh --disposable-systemd-vm
