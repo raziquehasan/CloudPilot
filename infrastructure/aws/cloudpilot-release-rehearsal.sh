@@ -21,11 +21,11 @@ inputs=/etc/cloudpilot/release-0a4afa1
 state=/var/lib/cloudpilot-release-0a4afa1
 production_evidence=/var/lib/cloudpilot-release-evidence-0a4afa1
 if [[ $profile == console ]]; then
-  new=/home/ubuntu/cloudpilot-releases/33ace87
-  tool=/usr/local/libexec/cloudpilot/release-33ace87
-  inputs=/etc/cloudpilot/release-33ace87
-  state=/var/lib/cloudpilot-release-33ace87
-  production_evidence=/var/lib/cloudpilot-release-evidence-33ace87
+  new=/home/ubuntu/cloudpilot-releases/7403edc
+  tool=/usr/local/libexec/cloudpilot/release-7403edc
+  inputs=/etc/cloudpilot/release-7403edc
+  state=/var/lib/cloudpilot-release-7403edc
+  production_evidence=/var/lib/cloudpilot-release-evidence-7403edc
 fi
 evidence=/var/lib/cloudpilot-release-rehearsal-evidence-$GITHUB_RUN_ID
 marker=/run/cloudpilot-release-rehearsal-$GITHUB_RUN_ID

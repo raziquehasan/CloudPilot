@@ -16,7 +16,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 OLD = Path("/home/ubuntu/CloudPilot")
 CONSOLE = os.environ.get("CLOUDPILOT_REHEARSAL_PROFILE") == "console"
-TAG = "33ace87" if CONSOLE else "0a4afa1"
+TAG = "7403edc" if CONSOLE else "0a4afa1"
 NEW = Path(f"/home/ubuntu/cloudpilot-releases/{TAG}")
 STATE = Path(f"/var/lib/cloudpilot-release-{TAG}")
 INPUTS = Path(f"/etc/cloudpilot/release-{TAG}")

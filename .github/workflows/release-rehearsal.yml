@@ -45,7 +45,7 @@ jobs:
           PROFILE: ${{ matrix.profile }}
         run: |
           target=0a4afa180bb5a4481548b619606fac031800b4b0
-          if [[ $PROFILE == console ]]; then target=33ace87af6caec657ec8dc07479690a2b7b3a527; fi
+          if [[ $PROFILE == console ]]; then target=7403edcf92e6aeb40fd39f9ea3f44d0d64864c8e; fi
           for entry in original:b41e226c7605e6431f2116c01ad250b690537789 "target:$target"; do
             destination="$RUNNER_TEMP/${entry%%:*}"
             git clone --quiet --no-local "$GITHUB_WORKSPACE" "$destination"
@@ -84,7 +84,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      APPLICATION_COMMIT: 33ace87af6caec657ec8dc07479690a2b7b3a527
+      APPLICATION_COMMIT: 7403edcf92e6aeb40fd39f9ea3f44d0d64864c8e
       NEXT_PUBLIC_EDGE: 'true'
       NEXT_PUBLIC_API_URL: https://getcloudpilot.in
       NEXT_TELEMETRY_DISABLED: '1'
@@ -145,7 +145,7 @@ jobs:
         if: inputs.recipient_certificate != 'fixture'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: console-33ace87-${{ github.run_id }}-${{ github.run_attempt }}
+          name: console-7403edc-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/transport/cloudpilot-console.cms
           if-no-files-found: error
           retention-days: 3

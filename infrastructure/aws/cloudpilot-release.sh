@@ -41,7 +41,7 @@ override() { printf '/etc/systemd/system/%s.d/99-cloudpilot-release.conf' "$1"; 
 
 evidence_directory() {
   local directory=/var/lib/cloudpilot-release-evidence-0a4afa1 run_id marker boot_id
-  if [[ $console == yes ]]; then directory=/var/lib/cloudpilot-release-evidence-33ace87; fi
+  if [[ $console == yes ]]; then directory=/var/lib/cloudpilot-release-evidence-7403edc; fi
   if [[ -n ${RUNNER_ENVIRONMENT:-}${GITHUB_ACTIONS:-}${GITHUB_RUN_ID:-} ]]; then
     run_id=${GITHUB_RUN_ID:-}
     [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && ${GITHUB_ACTIONS:-} == true &&
@@ -583,11 +583,11 @@ check_state() {
 if [[ ${1:-} == --console ]]; then
   shift
   console=yes
-  release_tag=33ace87
-  new_sha=33ace87af6caec657ec8dc07479690a2b7b3a527
-  new=/home/ubuntu/cloudpilot-releases/33ace87
-  state=/var/lib/cloudpilot-release-33ace87
-  inputs=/etc/cloudpilot/release-33ace87
+  release_tag=7403edc
+  new_sha=7403edcf92e6aeb40fd39f9ea3f44d0d64864c8e
+  new=/home/ubuntu/cloudpilot-releases/7403edc
+  state=/var/lib/cloudpilot-release-7403edc
+  inputs=/etc/cloudpilot/release-7403edc
 fi
 
 case ${1:-} in

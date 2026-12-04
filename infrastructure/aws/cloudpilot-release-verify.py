@@ -406,7 +406,7 @@ for path, required, denied in json.load(sys.stdin):
 def permissions_plan(path, *, console=False):
     plan = private_plan(path)
     check(set(plan) == {"api", "worker", "web"}, "invalid-permissions-plan")
-    roots = ("/home/ubuntu/CloudPilot", f"/home/ubuntu/cloudpilot-releases/{'33ace87' if console else '0a4afa1'}")
+    roots = ("/home/ubuntu/CloudPilot", f"/home/ubuntu/cloudpilot-releases/{'7403edc' if console else '0a4afa1'}")
     artifacts = {"api": "apps/api/dist/server.js", "worker": "apps/worker/dist/worker.js",
                  "web": "apps/web/.next/BUILD_ID"}
     for role, entry in plan.items():

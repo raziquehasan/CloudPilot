@@ -25,7 +25,7 @@ SCOPE = Path("/etc/cloudpilot/release-0a4afa1-observers.json")
 PG_SERVICE = Path("/etc/cloudpilot/release-0a4afa1-observer.pg_service.conf")
 PG_PASS = Path("/etc/cloudpilot/release-0a4afa1-observer.pgpass")
 CONSOLE = False
-CONSOLE_INPUTS = Path("/etc/cloudpilot/release-33ace87")
+CONSOLE_INPUTS = Path("/etc/cloudpilot/release-7403edc")
 REHEARSAL_MARKER = Path("/run")
 MODES = ("preflight", "deploy", "rollback")
 DRAIN = ("queue-drain", "database-outbox-drain", "recovery-drain")
@@ -65,11 +65,11 @@ def require(condition, stage):
 def select_console():
     global CONSOLE, NEW, DIRECTORY, SCOPE, PG_SERVICE, PG_PASS
     CONSOLE = True
-    NEW = "33ace87af6caec657ec8dc07479690a2b7b3a527"
-    DIRECTORY = Path("/var/lib/cloudpilot-release-evidence-33ace87")
-    SCOPE = Path("/etc/cloudpilot/release-33ace87-observers.json")
-    PG_SERVICE = Path("/etc/cloudpilot/release-33ace87-observer.pg_service.conf")
-    PG_PASS = Path("/etc/cloudpilot/release-33ace87-observer.pgpass")
+    NEW = "7403edcf92e6aeb40fd39f9ea3f44d0d64864c8e"
+    DIRECTORY = Path("/var/lib/cloudpilot-release-evidence-7403edc")
+    SCOPE = Path("/etc/cloudpilot/release-7403edc-observers.json")
+    PG_SERVICE = Path("/etc/cloudpilot/release-7403edc-observer.pg_service.conf")
+    PG_PASS = Path("/etc/cloudpilot/release-7403edc-observer.pgpass")
 
 
 def rehearsal_run_id():
@@ -841,13 +841,13 @@ def console_effective_flags(mode, scope):
         pid = unit_property(unit, "MainPID")
         invocation = unit_property(unit, "InvocationID")
         require(unit_property(unit, "NeedDaemonReload") == "no"
-                and root in ("/home/ubuntu/CloudPilot", "/home/ubuntu/cloudpilot-releases/33ace87")
+                and root in ("/home/ubuntu/CloudPilot", "/home/ubuntu/cloudpilot-releases/7403edc")
                 and (mode == "rollback" or root == "/home/ubuntu/CloudPilot"), "unapproved-unit-configuration")
         if state == "active":
             require(re.fullmatch(UID, pid), "unverified-service-process")
             values = dict(entry.decode().split("=", 1) for entry in
                           Path(f"/proc/{pid}/environ").read_bytes().split(b"\0") if entry)
-            if root.endswith("/33ace87"):
+            if root.endswith("/7403edc"):
                 expected = {"api": api, "web": web, "worker": {}}[role]
                 require(all(values.get(key) == value for key, value in expected.items()), "console-process-configuration-mismatch")
         else:
