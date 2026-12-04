@@ -1,6 +1,6 @@
-# Signed production console release for 33ace87
+# Signed production console release for 7403edc
 
-The application pin is **33ace87af6caec657ec8dc07479690a2b7b3a527**. The reviewed rollback pin is **b41e226c7605e6431f2116c01ad250b690537789** at /home/ubuntu/CloudPilot. A host already running a different baseline needs separate pin and ledger review. The console runner uses its own state and input directories and refuses an unrecognized baseline. The original 0a4afa1 tunnel runner remains available by omitting the console option.
+The application pin is **7403edcf92e6aeb40fd39f9ea3f44d0d64864c8e**. The reviewed rollback pin is **b41e226c7605e6431f2116c01ad250b690537789** at /home/ubuntu/CloudPilot. A host already running a different baseline needs separate pin and ledger review. The console runner uses its own state and input directories and refuses an unrecognized baseline. The original 0a4afa1 tunnel runner remains available by omitting the console option.
 
 ## Prepare and sign off-host
 
@@ -9,7 +9,7 @@ The application pin is **33ace87af6caec657ec8dc07479690a2b7b3a527**. The reviewe
 
 ~~~powershell
 $release = 'infrastructure/aws/ConsoleRelease.ps1'
-$private = Join-Path $env:LOCALAPPDATA 'CloudPilot-33ace87-transport'
+$private = Join-Path $env:LOCALAPPDATA 'CloudPilot-7403edc-transport'
 & $release NewRecipient -PrivateDirectory $private -OpenSsl 'C:\Program Files\Git\usr\bin\openssl.exe'
 & $release Request -Ref $approvedToolkitRef -Certificate (Join-Path $private 'transport.pem') -OpenSsl 'C:\Program Files\Git\usr\bin\openssl.exe'
 & $release Download -RunId $approvedRun -ToolkitCommit $approvedToolkitCommit -EnvelopeSha256 $approvedEnvelopeDigest -PrivateDirectory $private
@@ -23,7 +23,7 @@ Use Python 3.12+ and OpenSSL on the approved Windows signing workstation. Set th
 
 ## Stage the verified console
 
-After independent approval, transfer the signed stage through the existing private channel. On an approved Linux staging system, run the bundle helper with materialize, the transferred stage path and a new destination. It reconstructs the Linux archives and independently compares the full application manifest before installation. The console runner expects the root-owned application at /home/ubuntu/cloudpilot-releases/33ace87, the independently authenticated toolkit at /usr/local/libexec/cloudpilot/release-33ace87 and the inputs below at /etc/cloudpilot/release-33ace87. Preserve signed file modes and independent file inodes. The release root and its parent must be root-owned without group or other write permission. Keep writable service caches and worker state outside the signed tree.
+After independent approval, transfer the signed stage through the existing private channel. On an approved Linux staging system, run the bundle helper with materialize, the transferred stage path and a new destination. It reconstructs the Linux archives and independently compares the full application manifest before installation. The console runner expects the root-owned application at /home/ubuntu/cloudpilot-releases/7403edc, the independently authenticated toolkit at /usr/local/libexec/cloudpilot/release-7403edc and the inputs below at /etc/cloudpilot/release-7403edc. Preserve signed file modes and independent file inodes. The release root and its parent must be root-owned without group or other write permission. Keep writable service caches and worker state outside the signed tree.
 
 Install manifest.json, manifest.sig, signing.pub, signing.sha256, frontend-origin, console-release-id, migration.json, api.env and web.env as separate root-owned mode-0600 files in a mode-0700 input directory. Install migration.json only from the approved operator input for the single local primary and existing restricted Prisma executor. The ledger check requires the original 19 finished migrations and verifies all 22 after deploy, closed admission, and settled dispatch and recovery before rollback.
 
@@ -57,12 +57,12 @@ The runner generates the candidate systemd overrides and checks the exact web co
 
 ## Collect evidence, cut over and roll back
 
-Use a mode-0700 /var/lib/cloudpilot-release-evidence-33ace87 directory and the existing root-owned observer scope format in /etc/cloudpilot/release-33ace87-observers.json. Set the two exact pins, phase, boot and invocation IDs, approved review reference, observation interval, Redis observer values, and independently approved workload counts. Add approved_repositories with the exact allowlist and dependency_containers with postgres and redis mapped to their approved full Docker IDs. Pin the observer PostgreSQL service and pgpass under /etc/cloudpilot/release-33ace87-observer.pg_service.conf and /etc/cloudpilot/release-33ace87-observer.pgpass. The host observer checks actual service settings and process identity, loopback dependency bindings, read-only authenticated PostgreSQL and Redis probes, and the installed metadata firewall and Docker routing policy. A host with a different network topology requires review.
+Use a mode-0700 /var/lib/cloudpilot-release-evidence-7403edc directory and the existing root-owned observer scope format in /etc/cloudpilot/release-7403edc-observers.json. Set the two exact pins, phase, boot and invocation IDs, approved review reference, observation interval, Redis observer values, and independently approved workload counts. Add approved_repositories with the exact allowlist and dependency_containers with postgres and redis mapped to their approved full Docker IDs. Pin the observer PostgreSQL service and pgpass under /etc/cloudpilot/release-7403edc-observer.pg_service.conf and /etc/cloudpilot/release-7403edc-observer.pgpass. The host observer checks actual service settings and process identity, loopback dependency bindings, read-only authenticated PostgreSQL and Redis probes, and the installed metadata firewall and Docker routing policy. A host with a different network topology requires review.
 
 Use the explicit operator attestation mode only after independently verifying release provenance, identity and filesystem permissions, or containment of all producers and ingress for the submission-barrier gate. The existing permissions diagnostic accepts the console pin through the console option. Each record is scoped to the reviewed phase and both commits. Retain prior evidence before switching phases. Keep the authenticated production ingress and all producers contained until separately approved.
 
 ~~~bash
-tool=/usr/local/libexec/cloudpilot/release-33ace87
+tool=/usr/local/libexec/cloudpilot/release-7403edc
 phase=preflight
 for gate in effective-flags dependency-health metadata-firewall; do
   sudo python3 -I "$tool/cloudpilot-release-evidence.py" --console "$phase" "$gate" --publish || exit 1

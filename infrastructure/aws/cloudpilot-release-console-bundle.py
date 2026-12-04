@@ -11,7 +11,7 @@ import subprocess
 import tarfile
 import tempfile
 
-PIN = "33ace87af6caec657ec8dc07479690a2b7b3a527"
+PIN = "7403edcf92e6aeb40fd39f9ea3f44d0d64864c8e"
 ORIGIN = "https://getcloudpilot.in"
 TOOLKIT = (
     "infrastructure/aws/cloudpilot-release.sh",

@@ -72,7 +72,7 @@ switch ($Action) {
         if (Test-Path -LiteralPath (Join-Path $PrivateDirectory 'cloudpilot-console.cms')) { throw 'Use a fresh download directory' }
         $attempt = Invoke-Checked gh @('api', "repos/$repository/actions/runs/$RunId", '--jq', '.run_attempt')
         Invoke-Checked gh @('run', 'download', $RunId, '--repo', $repository,
-            '--name', "console-33ace87-$RunId-$attempt", '--dir', $PrivateDirectory)
+            '--name', "console-7403edc-$RunId-$attempt", '--dir', $PrivateDirectory)
         $payload = Join-Path $PrivateDirectory 'cloudpilot-console.cms'
         if ((Get-FileHash -LiteralPath $payload -Algorithm SHA256).Hash -ine $EnvelopeSha256) { throw 'Encrypted bundle digest mismatch' }
         Write-Output $payload
@@ -101,7 +101,7 @@ switch ($Action) {
         $manifest = Join-Path $stage 'manifest.json'
         $signature = Join-Path $stage 'manifest.sig'
         $public = Join-Path $stage 'signing.pub'
-        $releasePattern = '^33ace87af6caec657ec8dc07479690a2b7b3a527-[1-9][0-9]*-[1-9][0-9]*$'
+        $releasePattern = '^7403edcf92e6aeb40fd39f9ea3f44d0d64864c8e-[1-9][0-9]*-[1-9][0-9]*$'
         if ($receipt.release -cnotmatch $releasePattern -or
             (Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash -ine $receipt.sha256.'manifest.json' -or
             (Test-Path -LiteralPath $signature) -or (Test-Path -LiteralPath $public)) {

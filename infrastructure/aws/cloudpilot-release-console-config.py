@@ -7,7 +7,7 @@ import stat
 import sys
 
 ORIGIN = "https://getcloudpilot.in"
-PIN = "33ace87af6caec657ec8dc07479690a2b7b3a527"
+PIN = "7403edcf92e6aeb40fd39f9ea3f44d0d64864c8e"
 API = {
     "NODE_ENV": "production", "PUBLIC_EDGE_ENABLED": "true", "HOST": "127.0.0.1",
     "PORT": "8101", "API_VERSION": "v1", "CORS_ORIGIN": ORIGIN,
