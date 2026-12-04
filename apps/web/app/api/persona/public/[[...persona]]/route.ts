@@ -13,7 +13,7 @@ import {
   checkPublicRateLimit,
 } from "@/lib/persona/public-rate-limit";
 
-export const runtime = "nodejs";
+
 
 const scope = new AsyncLocalStorage<{
   identity: string;
@@ -333,3 +333,4 @@ export {
   unavailable as DELETE,
   unavailable as OPTIONS,
 };
+
