@@ -80,13 +80,33 @@ test("public API requires the canonical write origin and host-prefixed session a
   const callback = (value: string) => request(`${local}${oauthPath}/callback?code=fixture&state=${value}`, {
     headers: { Cookie: stateCookie.split(";")[0] }, redirect: "manual",
   });
-  const exchange = t.mock.method(globalThis, "fetch", async (_url: unknown, options: RequestInit) => {
-    const body = JSON.parse(String(options.body));
-    assert.equal(createHash("sha256").update(body.code_verifier).digest("base64url"), authorization.searchParams.get("code_challenge"));
-    return Response.json({}, { status: 400 });
+  assert.ok(Reflect.set(prisma.account, "findUnique", async () => ({ userId: "user" })));
+  assert.ok(Reflect.set(prisma.user, "update", async () => ({ id: "user" })));
+  const membership = { workspaceId: "workspace" };
+  assert.ok(Reflect.set(prisma.workspaceMember, "findFirst", async () => membership));
+  assert.ok(Reflect.set(prisma, "$transaction", async (work: (tx: object) => unknown) => work({
+    $queryRaw: async () => [], workspaceMember: { findFirst: async () => membership },
+  })));
+  const createSession = t.mock.fn(async () => ({}));
+  assert.ok(Reflect.set(prisma.session, "create", createSession));
+  const providerFetch = t.mock.method(globalThis, "fetch", async (url: unknown, _options: RequestInit) => {
+    if (url === "https://github.com/login/oauth/access_token") return Response.json({ access_token: "fixture-token" });
+    if (url === "https://api.github.com/user") return Response.json({ id: 123, login: "fixture", email: "public@example.test" });
+    if (url === "https://api.github.com/user/emails") return Response.json([
+      { email: "verified@example.test", primary: true, verified: true },
+    ]);
+    return Response.json({}, { status: 404 });
   });
   assert.match((await callback("mismatch")).headers.get("location")!, /invalid_state$/);
-  assert.equal(exchange.mock.callCount(), 0);
-  assert.match((await callback(state!)).headers.get("location")!, /oauth_failed$/);
-  assert.equal(exchange.mock.callCount(), 1);
+  assert.equal(providerFetch.mock.callCount(), 0);
+  const signedIn = await callback(state!);
+  assert.equal(signedIn.headers.get("location"), `${origin}/dashboard`);
+  assert.deepEqual(providerFetch.mock.calls.map(({ arguments: [url] }) => url), [
+    "https://github.com/login/oauth/access_token", "https://api.github.com/user", "https://api.github.com/user/emails",
+  ]);
+  const body = JSON.parse(String(providerFetch.mock.calls[0].arguments[1].body));
+  assert.equal(createHash("sha256").update(body.code_verifier).digest("base64url"), authorization.searchParams.get("code_challenge"));
+  assert.equal(createSession.mock.callCount(), 1);
+  assert.match(signedIn.headers.getSetCookie().find((value) => value.startsWith("__Host-cloudpilot_session="))!,
+    /; HttpOnly; Secure; SameSite=Lax$/);
 });
