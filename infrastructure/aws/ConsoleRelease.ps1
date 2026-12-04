@@ -9,7 +9,6 @@ param(
     [string]$EnvelopeSha256,
     [string]$ToolkitCommit,
     [string]$RunId,
-    [string]$Distribution,
     [string]$StageDirectory,
     [string]$OfflineSigningKey,
     [string]$TrustedSigningKeySha256,
@@ -26,11 +25,6 @@ function Invoke-Checked([string]$Command, [string[]]$Arguments) {
 
 function Require-Input([string]$Value, [string]$Name, [string]$Pattern = '\S') {
     if ($Value -cnotmatch $Pattern) { throw "Supply a valid -$Name" }
-}
-
-function Convert-ToLinuxPath([string]$PathValue) {
-    $resolved = (Resolve-Path -LiteralPath $PathValue).Path
-    Invoke-Checked wsl @('-d', $Distribution, '--exec', 'wslpath', '-a', $resolved)
 }
 
 switch ($Action) {
@@ -84,49 +78,51 @@ switch ($Action) {
         Write-Output $payload
     }
     'Stage' {
-        Require-Input $Distribution 'Distribution'
-        Require-Input $StageDirectory 'StageDirectory' '^/home/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+$'
+        Require-Input $StageDirectory 'StageDirectory'
         Require-Input $EnvelopeSha256 'EnvelopeSha256' '^[a-f0-9]{64}$'
         Require-Input $ToolkitCommit 'ToolkitCommit' '^[a-f0-9]{40}$'
         Require-Input $Envelope 'Envelope'
         Require-Input $TransportKey 'TransportKey'
-        if ($StageDirectory.Split('/') -contains '..') { throw 'Use a dedicated Linux filesystem directory' }
-        $helper = Convert-ToLinuxPath (Join-Path $PSScriptRoot 'cloudpilot-release-console-bundle.py')
-        Invoke-Checked wsl @('-d', $Distribution, '--exec', 'python3', '-I', $helper, 'stage',
-            (Convert-ToLinuxPath $Envelope), (Convert-ToLinuxPath $TransportKey), $StageDirectory, $EnvelopeSha256, $ToolkitCommit)
+        $stage = [IO.Path]::GetFullPath($StageDirectory)
+        $key = (Resolve-Path -LiteralPath $TransportKey).Path
+        if ([IO.Path]::GetDirectoryName($stage) -ne [IO.Path]::GetDirectoryName($key)) {
+            throw 'Choose a new staging subdirectory alongside the transport key to inherit its private ACL'
+        }
+        $helper = Join-Path $PSScriptRoot 'cloudpilot-release-console-bundle.py'
+        Invoke-Checked python @('-I', $helper, 'stage', (Resolve-Path -LiteralPath $Envelope).Path,
+            $key, $stage, $EnvelopeSha256, $ToolkitCommit, '--openssl', $OpenSsl)
     }
     'Sign' {
-        Require-Input $Distribution 'Distribution'
-        Require-Input $StageDirectory 'StageDirectory' '^/home/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+$'
-        Require-Input $OfflineSigningKey 'OfflineSigningKey' '^/'
+        Require-Input $StageDirectory 'StageDirectory'
+        Require-Input $OfflineSigningKey 'OfflineSigningKey'
         Require-Input $TrustedSigningKeySha256 'TrustedSigningKeySha256' '^[a-f0-9]{64}$'
-        if ($StageDirectory.Split('/') -contains '..') { throw 'Use the private staged Linux directory' }
-        $sign = @'
-set -eu
-umask 077
-directory=$1 key=$2 trusted=$3
-test "$(realpath -- "$directory")" = "$directory"
-test "$(stat -c '%u:%a' -- "$directory")" = "$(id -u):700"
-test -f "$directory/manifest.json" && test ! -L "$directory/manifest.json"
-test ! -e "$directory/manifest.sig" && test ! -e "$directory/signing.pub"
-public=$(mktemp)
-trap 'rm -f -- "$public"' EXIT
-openssl pkey -in "$key" -pubout -out "$public"
-test "$(sha256sum "$public" | cut -d ' ' -f1)" = "$trusted"
-install -m 0600 "$public" "$directory/signing.pub"
-openssl dgst -sha256 -sign "$key" -out "$directory/manifest.sig" "$directory/manifest.json"
-openssl dgst -sha256 -verify "$public" -signature "$directory/manifest.sig" "$directory/manifest.json"
-printf '%s\n' "$trusted" > "$directory/signing.sha256"
-printf '%s\n' https://getcloudpilot.in > "$directory/frontend-origin"
-python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["release"])' "$directory/receipt.json" > "$directory/console-release-id"
-'@
-        $localScript = New-TemporaryFile
+        $stage = (Resolve-Path -LiteralPath $StageDirectory).Path
+        $receipt = Get-Content -LiteralPath (Join-Path $stage 'receipt.json') -Raw | ConvertFrom-Json
+        $manifest = Join-Path $stage 'manifest.json'
+        $signature = Join-Path $stage 'manifest.sig'
+        $public = Join-Path $stage 'signing.pub'
+        $releasePattern = '^33ace87af6caec657ec8dc07479690a2b7b3a527-[1-9][0-9]*-[1-9][0-9]*$'
+        if ($receipt.release -cnotmatch $releasePattern -or
+            (Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash -ine $receipt.sha256.'manifest.json' -or
+            (Test-Path -LiteralPath $signature) -or (Test-Path -LiteralPath $public)) {
+            throw 'Stage the reviewed release into a fresh directory before signing'
+        }
+        $publicProbe = New-TemporaryFile
         try {
-            [IO.File]::WriteAllText($localScript.FullName, $sign.Replace("`r", ''))
-            Invoke-Checked wsl @('-d', $Distribution, '--exec', 'bash', (Convert-ToLinuxPath $localScript.FullName),
-                $StageDirectory, $OfflineSigningKey, $TrustedSigningKeySha256)
+            $key = (Resolve-Path -LiteralPath $OfflineSigningKey).Path
+            Invoke-Checked $OpenSsl @('pkey', '-in', $key, '-pubout', '-out', $publicProbe.FullName)
+            [IO.File]::WriteAllText($publicProbe.FullName, [IO.File]::ReadAllText($publicProbe.FullName).Replace("`r`n", "`n"))
+            if ((Get-FileHash -LiteralPath $publicProbe.FullName -Algorithm SHA256).Hash -ine $TrustedSigningKeySha256) {
+                throw 'The offline signing key does not match the trusted public digest'
+            }
+            Invoke-Checked $OpenSsl @('dgst', '-sha256', '-sign', $key, '-out', $signature, $manifest)
+            Invoke-Checked $OpenSsl @('dgst', '-sha256', '-verify', $publicProbe.FullName, '-signature', $signature, $manifest)
+            Copy-Item -LiteralPath $publicProbe.FullName -Destination $public
+            [IO.File]::WriteAllText((Join-Path $stage 'signing.sha256'), $TrustedSigningKeySha256 + "`n")
+            [IO.File]::WriteAllText((Join-Path $stage 'frontend-origin'), "https://getcloudpilot.in`n")
+            [IO.File]::WriteAllText((Join-Path $stage 'console-release-id'), $receipt.release + "`n")
         } finally {
-            Remove-Item -LiteralPath $localScript.FullName
+            Remove-Item -LiteralPath $publicProbe.FullName
         }
     }
 }

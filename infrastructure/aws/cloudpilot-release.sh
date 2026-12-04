@@ -296,19 +296,19 @@ for name, value in sorted(settings.items()):
 }
 
 verify_settings() {
-  local unit=$1 current expected changed transition=legacy record
-  record="$state/$unit.settings"
+  local unit=$1 current expected changed transition=legacy fingerprint_file
+  fingerprint_file="$state/$unit.settings"
   if [[ $console == yes && $(property "$unit" WorkingDirectory) == "$new" ]]; then
     transition=target
-    record="$state/$unit.console-settings"
+    fingerprint_file="$state/$unit.console-settings"
   fi
   current=$(settings_fingerprints "$unit" "${2:-no}" "$transition") || fail
-  expected=$(<"$record")
+  expected=$(<"$fingerprint_file")
   if [[ $current != "$expected" ]]; then
     changed=$(printf '%s\n' "$current" | awk '
       NR == FNR { saved[$1]=$2; next }
       saved[$1] != $2 { print $1 }
-    ' "$record" -)
+    ' "$fingerprint_file" -)
     printf 'Configuration mismatch [%s] properties: %s\n' "$unit" "${changed//$'\n'/ }" >&3
     fail
   fi
@@ -401,7 +401,7 @@ verify_console_listener() {
   esac
   pid=$(property "$unit" MainPID) || return 1
   bind=$(bounded 5s ss -Hlnpt "sport = :$port") || return 1
-  [[ $pid =~ ^[1-9][0-9]*$ && $bind != *$'\n'* && $bind =~ [[:space:]]127\.0\.0\.1:$port[[:space:]] && $bind == *"pid=$pid,"* ]]
+  [[ $pid =~ ^[1-9][0-9]*$ && $bind != *$'\n'* && $bind =~ [[:space:]]127\.0\.0\.1:${port}[[:space:]] && $bind == *"pid=$pid,"* ]]
 }
 
 check_stage() {

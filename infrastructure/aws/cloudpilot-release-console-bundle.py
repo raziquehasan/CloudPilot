@@ -31,7 +31,8 @@ TOOLKIT = (
     "infrastructure/aws/cloudpilot-release-console-bundle.py",
     "infrastructure/aws/ConsoleRelease.ps1",
 )
-MEMBERS = {"application.tar.gz", "toolkit.tar.gz", "landing-assets.tar.gz", "receipt.json"}
+ARCHIVES = ("application.tar.gz", "toolkit.tar.gz", "landing-assets.tar.gz")
+MEMBERS = {*ARCHIVES, "receipt.json", "provenance.json", "manifest.json"}
 
 
 def run(*args, **options):
@@ -70,17 +71,25 @@ def pack(app, toolkit, certificate, destination, release):
         run("git", "-C", str(toolkit), "archive", "--format=tar.gz", "--output", str(work / "toolkit.tar.gz"),
             "HEAD", *TOOLKIT)
         run("tar", "-czf", str(work / "landing-assets.tar.gz"), "-C", str(work / "assets"), ".")
-        manifest = {"application_commit": PIN, "toolkit_commit": git(toolkit, "rev-parse", "HEAD"), "release": release,
-                    "node": run("node", "--version", text=True, stdout=subprocess.PIPE).stdout.strip(),
-                    "npm": run("npm", "--version", text=True, stdout=subprocess.PIPE).stdout.strip(),
-                    "sha256": {name: digest(work / name) for name in sorted(MEMBERS - {"receipt.json"})}}
-        (work / "receipt.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="ascii")
+        receipt = {"application_commit": PIN, "toolkit_commit": git(toolkit, "rev-parse", "HEAD"), "release": release,
+                   "node": run("node", "--version", text=True, stdout=subprocess.PIPE).stdout.strip(),
+                   "npm": run("npm", "--version", text=True, stdout=subprocess.PIPE).stdout.strip()}
+        provenance = {"platform": "linux-x64", "node": receipt["node"], "npm": receipt["npm"],
+                      "build": release, "tests": "reviewed-GitHub-Actions", "frontend_inputs": ORIGIN}
+        (work / "provenance.json").write_text(json.dumps(provenance) + "\n", encoding="ascii")
+        normalized = work / "normalized"
+        unpack(work / "application.tar.gz", normalized)
+        with (work / "manifest.json").open("x") as manifest:
+            run("python3", "-I", str(toolkit / TOOLKIT[1]), "manifest", str(normalized), str(work / "provenance.json"),
+                "--console-release-id", release, stdout=manifest)
+        receipt["sha256"] = {name: digest(work / name) for name in sorted(MEMBERS - {"receipt.json"})}
+        (work / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="ascii")
         run("tar", "-cf", str(work / "envelope.tar"), "-C", str(work), *sorted(MEMBERS))
         envelope = destination / "cloudpilot-console.cms"
         run("openssl", "cms", "-encrypt", "-binary", "-stream", "-outform", "DER", "-aes-256-gcm",
             "-in", str(work / "envelope.tar"), "-out", str(envelope), str(certificate))
         print(f"{digest(envelope)}  cloudpilot-console.cms")
-        print(f"Application {PIN} | toolkit {manifest['toolkit_commit']} | release {release}")
+        print(f"Application {PIN} | toolkit {receipt['toolkit_commit']} | release {release}")
 
 
 def unpack(source, directory, *, expected_names=None):
@@ -98,13 +107,13 @@ def unpack(source, directory, *, expected_names=None):
         archive.extractall(directory, filter=release_filter)
 
 
-def stage(envelope, key, destination, approved_digest, approved_toolkit):
+def stage(envelope, key, destination, approved_digest, approved_toolkit, openssl="openssl"):
     require(re.fullmatch(r"[a-f0-9]{64}", approved_digest) and digest(envelope) == approved_digest
             and re.fullmatch(r"[a-f0-9]{40}", approved_toolkit), "transport or toolkit pin missing")
     require(not destination.exists(), "destination already exists")
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
-        run("openssl", "cms", "-decrypt", "-binary", "-inform", "DER", "-in", str(envelope),
+        run(openssl, "cms", "-decrypt", "-binary", "-inform", "DER", "-in", str(envelope),
             "-inkey", str(key), "-out", str(work / "envelope.tar"))
         content = work / "content"
         unpack(work / "envelope.tar", content, expected_names=MEMBERS)
@@ -115,21 +124,28 @@ def stage(envelope, key, destination, approved_digest, approved_toolkit):
         for name, expected in receipt["sha256"].items():
             require(digest(content / name) == expected, "transport member checksum mismatch")
         destination.mkdir(mode=0o700)
-        for name in ("application", "toolkit", "landing-assets"):
-            unpack(content / f"{name}.tar.gz", destination / name)
-        shutil.copyfile(content / "receipt.json", destination / "receipt.json")
+        for name in sorted(MEMBERS):
+            shutil.copyfile(content / name, destination / name)
+    print("Staged private archives and the unsigned manifest")
+
+
+def materialize(source, destination):
+    receipt = json.loads((source / "receipt.json").read_text(encoding="ascii"))
+    require(receipt["application_commit"] == PIN and set(receipt["sha256"]) == MEMBERS - {"receipt.json"}, "receipt pin mismatch")
+    for name, expected in receipt["sha256"].items():
+        require(digest(source / name) == expected, "staged archive checksum mismatch")
+    destination.mkdir(mode=0o755)
+    for name in ARCHIVES:
+        unpack(source / name, destination / name.removesuffix(".tar.gz"))
     app = destination / "application"
     require(git(app, "rev-parse", "HEAD") == PIN and not git(app, "status", "--porcelain"), "staged application pin mismatch")
     verifier = destination / "toolkit" / TOOLKIT[1]
-    provenance = {"platform": "linux-x64", "node": receipt["node"], "npm": receipt["npm"],
-                  "build": receipt["release"], "tests": "reviewed-GitHub-Actions", "frontend_inputs": ORIGIN}
-    (destination / "provenance.json").write_text(json.dumps(provenance) + "\n", encoding="ascii")
     run("python3", "-I", str(destination / "toolkit" / TOOLKIT[5]), "verify", receipt["release"],
         str(destination / "landing-assets"))
-    with (destination / "manifest.json").open("x") as manifest:
-        run("python3", "-I", str(verifier), "manifest", str(app), str(destination / "provenance.json"),
-            "--console-release-id", receipt["release"], stdout=manifest)
-    print("Staged candidate and generated offline signing manifest")
+    checked = run("python3", "-I", str(verifier), "manifest", str(app), str(source / "provenance.json"),
+                  "--console-release-id", receipt["release"], stdout=subprocess.PIPE).stdout
+    require(checked == (source / "manifest.json").read_bytes(), "reconstructed application manifest mismatch")
+    print("Materialized and verified the exact unsigned Linux release tree")
 
 
 def main():
@@ -145,11 +161,17 @@ def main():
         extract.add_argument(name, type=lambda value: Path(value).resolve())
     extract.add_argument("approved_digest")
     extract.add_argument("approved_toolkit")
+    extract.add_argument("--openssl", default="openssl")
+    material = modes.add_parser("materialize")
+    for name in ("source", "destination"):
+        material.add_argument(name, type=lambda value: Path(value).resolve())
     args = parser.parse_args()
     if args.mode == "pack":
         pack(args.application, args.toolkit, args.certificate, args.destination, args.release)
+    elif args.mode == "stage":
+        stage(args.envelope, args.key, args.destination, args.approved_digest, args.approved_toolkit, args.openssl)
     else:
-        stage(args.envelope, args.key, args.destination, args.approved_digest, args.approved_toolkit)
+        materialize(args.source, args.destination)
 
 
 if __name__ == "__main__":

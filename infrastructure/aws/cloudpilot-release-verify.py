@@ -403,10 +403,10 @@ for path, required, denied in json.load(sys.stdin):
     check(result.returncode == 0, "filesystem-permission-mismatch")
 
 
-def permissions_plan(path):
+def permissions_plan(path, *, console=False):
     plan = private_plan(path)
     check(set(plan) == {"api", "worker", "web"}, "invalid-permissions-plan")
-    roots = ("/home/ubuntu/CloudPilot", "/home/ubuntu/cloudpilot-releases/0a4afa1")
+    roots = ("/home/ubuntu/CloudPilot", f"/home/ubuntu/cloudpilot-releases/{'33ace87' if console else '0a4afa1'}")
     artifacts = {"api": "apps/api/dist/server.js", "worker": "apps/worker/dist/worker.js",
                  "web": "apps/web/.next/BUILD_ID"}
     for role, entry in plan.items():
@@ -469,6 +469,7 @@ def main():
     config.add_argument("private_plan", type=Path)
     permissions = sub.add_parser("permissions-diagnostic")
     permissions.add_argument("private_plan", type=Path)
+    permissions.add_argument("--console", action="store_true")
     incident = sub.add_parser("inventory")
     incident.add_argument("destination", type=Path)
     args = parser.parse_args()
@@ -497,7 +498,7 @@ def main():
             print("DIAGNOSTIC [configuration-literals-match]")
             return 0
         elif args.action == "permissions-diagnostic":
-            permissions_plan(args.private_plan)
+            permissions_plan(args.private_plan, console=args.console)
             print("DIAGNOSTIC [listed-permissions-match]")
             return 0
         else:

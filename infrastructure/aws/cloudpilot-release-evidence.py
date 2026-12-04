@@ -809,6 +809,20 @@ def console_firewall(mode, scope):
     for _, _, _, subnet, port, ip, internal in containers:
         docker_nat_topology(nat, subnet, {port: (ip, internal)})
     require(run(["sysctl", "-n", "net.ipv4.ip_forward"]) == "1", "docker-forwarding-disabled")
+    metadata_table = ["nft", "-j", "-n", "list", "table", "inet", "cloudpilot_metadata"]
+    for role in ("web", "worker"):
+        before = nft_rule_counters(json.loads(run(metadata_table)), "output_imds")
+        metadata_probe(f"cloudpilot-{role}", "169.254.169.254")
+        increase_counter("output_imds", 2, before)
+        metadata_probe(f"cloudpilot-{role}", "fd00:ec2::254", ipv6=True)
+    for _, pid, _, _, _, _, _ in containers:
+        before = nft_rule_counters(json.loads(run(metadata_table)), "forward_imds")
+        run(["nsenter", f"--net=/proc/{pid}/ns/net", "--", "runuser", "-u", "cloudpilot-web", "--",
+             "python3", "-I", "-c", "import socket,sys\n"
+             "try: socket.create_connection(('169.254.169.254',80),timeout=1)\n"
+             "except OSError: sys.exit(0)\n"
+             "sys.exit(1)"], deadline=5)
+        increase_counter("forward_imds", 0, before)
     return containers
 
 

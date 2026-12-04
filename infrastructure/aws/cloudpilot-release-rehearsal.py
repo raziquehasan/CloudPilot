@@ -199,6 +199,10 @@ def fresh_evidence(mode, tool, scratch):
 
 
 def runner(tool, mode, expected_failure):
+    # GitHub-hosted VMs can start unrelated systemd jobs between fixture steps.
+    # Wait for the fixture baseline while keeping the runner's own gate intact.
+    eventually(lambda: command("systemctl", "list-jobs", "--no-legend", "--plain").stdout.strip()
+               in {"", "No jobs running."})
     pid, master = pty.fork()
     if pid == 0:
         os.execv("/bin/bash", ["bash", str(tool / "cloudpilot-release.sh"), *(["--console"] if CONSOLE else []), mode])

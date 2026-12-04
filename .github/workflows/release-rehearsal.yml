@@ -130,12 +130,14 @@ jobs:
             envelope="$RUNNER_TEMP/transport/cloudpilot-console.cms"
             python3 -I infrastructure/aws/cloudpilot-release-console-bundle.py stage "$envelope" \
               "$RUNNER_TEMP/fixture-transport.key" "$RUNNER_TEMP/offline" "$(sha256sum "$envelope" | cut -d ' ' -f1)" "$GITHUB_SHA"
+            python3 -I infrastructure/aws/cloudpilot-release-console-bundle.py materialize \
+              "$RUNNER_TEMP/offline" "$RUNNER_TEMP/materialized"
             openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$RUNNER_TEMP/fixture-signing.key" 2>/dev/null
             openssl dgst -sha256 -sign "$RUNNER_TEMP/fixture-signing.key" \
               -out "$RUNNER_TEMP/offline/manifest.sig" "$RUNNER_TEMP/offline/manifest.json"
             openssl pkey -in "$RUNNER_TEMP/fixture-signing.key" -pubout > "$RUNNER_TEMP/offline/signing.pub"
-            sudo chown -R root:root "$RUNNER_TEMP/offline"
-            sudo python3 -I infrastructure/aws/cloudpilot-release-verify.py verify "$RUNNER_TEMP/offline/application" \
+            sudo chown -R root:root "$RUNNER_TEMP/offline" "$RUNNER_TEMP/materialized"
+            sudo python3 -I infrastructure/aws/cloudpilot-release-verify.py verify "$RUNNER_TEMP/materialized/application" \
               "$RUNNER_TEMP/offline/manifest.json" "$RUNNER_TEMP/offline/manifest.sig" "$RUNNER_TEMP/offline/signing.pub" \
               "$(sudo sha256sum "$RUNNER_TEMP/offline/signing.pub" | cut -d ' ' -f1)" --immutable --console-release-id "$release"
           fi
