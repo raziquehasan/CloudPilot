@@ -87,8 +87,6 @@ function buildSetCookieHeader(guestId: string): string {
 }
 
 // --- Pending guest IDs (per-request, set cookie after response) --------------
-// Keys are Request objects; values are freshly generated guest IDs that still
-// need a Set-Cookie header on the outgoing response.
 const pendingGuestIds = new Map<Request, string>();
 
 function generateGuestId(): string {
@@ -124,7 +122,6 @@ function getClientIp(req: Request): string {
 
   const candidates: string[] = [];
   if (forwarded) {
-    // Only the leftmost entry; proxies append, so rotate-able headers can't bypass.
     candidates.push(forwarded.split(",")[0].trim());
   }
   if (realIp) {
