@@ -6,8 +6,6 @@ import {
   MagnifyingGlassIcon,
   ShieldCheckIcon,
 } from "@phosphor-icons/react";
-import { Spinner } from "@/components/ui/spinner";
-import { cn } from "@/lib/utils";
 import { tryParseJson } from "./utils";
 import type { PersonaToolCall } from "@personaai/react";
 

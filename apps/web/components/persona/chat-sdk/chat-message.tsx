@@ -114,6 +114,7 @@ function MessageAttachmentThumbnail({
       className="block overflow-hidden rounded-lg border border-border/60 shadow-xs hover:opacity-90 transition-opacity bg-muted/20"
       title={attachment.name || "View image"}
     >
+      {/* eslint-disable-next-line @next/next/no-img-element */}
       <img
         src={url}
         alt={attachment.name || "Attachment"}
@@ -171,7 +172,6 @@ function ChatMessage({
   todos,
   onOpenSubagent,
   onOpenWorkspaceFile,
-  onSendMessage,
 }: {
   message: PersonaMessage;
   readOnlyAssistant?: boolean;
@@ -180,7 +180,6 @@ function ChatMessage({
   todos?: PersonaTodo[];
   onOpenSubagent?: (toolCallId: string) => void;
   onOpenWorkspaceFile?: (path: string) => void;
-  onSendMessage?: (text: string) => void;
 }) {
   const sources = React.useMemo(() => {
     const calls = [...(message.toolCalls ?? [])];
@@ -253,7 +252,6 @@ function ChatMessage({
                   todos={todos}
                   onOpenSubagent={onOpenSubagent}
                   onOpenWorkspaceFile={onOpenWorkspaceFile}
-                  onSendMessage={onSendMessage}
                 />
               );
             }

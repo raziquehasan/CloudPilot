@@ -248,7 +248,8 @@ export function FileExplorerEditor<T extends ExplorerItem>({
   } | null>(null);
   const isSmUp = useIsSmUp();
   const [showExplorer, setShowExplorer] = React.useState(true);
-  const didAutoOpenRef = React.useRef(false);
+  const [didAutoOpen, setDidAutoOpen] = React.useState(false);
+  const [handledOpenRequest, setHandledOpenRequest] = React.useState<FileExplorerEditorProps<T>["openRequest"]>(null);
   const searchInputId = React.useId();
 
   const activeTab = openTabs.find((t) => t.key === activeTabKey) ?? null;
@@ -261,41 +262,6 @@ export function FileExplorerEditor<T extends ExplorerItem>({
   const isDirty = activeTab?.isDirty ?? false;
   const openItemIds = new Set(openTabs.map((t) => t.itemId));
   const showItemLabelInTabs = openItemIds.size > 1;
-
-  // Auto-open the first item's root file or first file once, the first time items load
-  React.useEffect(() => {
-    if (!didAutoOpenRef.current && items && items.length > 0) {
-      didAutoOpenRef.current = true;
-      const first = items[0];
-      setExpanded((prev) => new Set(prev).add(first.id));
-      const hasRoot = first.rootContent !== undefined;
-      const initialPath = hasRoot ? null : (first.files?.[0]?.path ?? null);
-      const initialContent = hasRoot ? (first.rootContent || "") : (first.files?.[0]?.content || "");
-      if (hasRoot || first.files?.[0]) {
-        const key = tabKey(first.id, initialPath);
-        setOpenTabs((prev) =>
-          prev.length === 0
-            ? [{ key, itemId: first.id, path: initialPath, content: initialContent, isDirty: false }]
-            : prev
-        );
-        setActiveTabKey((prev) => prev ?? key);
-      }
-    }
-  }, [items]);
-
-  // Cross-boundary open request (e.g. a consumer-owned "create item" dialog
-  // finished and wants this editor to open the new item's root file).
-  React.useEffect(() => {
-    // Deliberately keyed on `openRequest` alone: `items` gets a new
-    // reference on every unrelated update (e.g. an autosave elsewhere), and
-    // re-running this per those would keep yanking focus back to this tab
-    // instead of firing once for the request that was actually made.
-    if (!openRequest || !items) return;
-    const item = items.find((i) => i.id === openRequest.itemId);
-    if (!item) return;
-    openFileTab(item, openRequest.path);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openRequest]);
 
   const filtered = React.useMemo(() => {
     if (!items) return [];
@@ -327,6 +293,28 @@ export function FileExplorerEditor<T extends ExplorerItem>({
     });
     setActiveTabKey(key);
   };
+
+  const firstItem = items?.[0];
+  if (!didAutoOpen && firstItem) {
+    setDidAutoOpen(true);
+    setExpanded((prev) => new Set(prev).add(firstItem.id));
+    const firstFile = firstItem.files[0];
+    const hasRoot = firstItem.rootContent !== undefined;
+    if (hasRoot || firstFile) {
+      const path = hasRoot ? null : firstFile.path;
+      const content = hasRoot ? firstItem.rootContent ?? "" : firstFile.content ?? "";
+      const key = tabKey(firstItem.id, path);
+      setOpenTabs((prev) => prev.length ? prev : [{ key, itemId: firstItem.id, path, content, isDirty: false }]);
+      setActiveTabKey((prev) => prev ?? key);
+    }
+  }
+
+  // Consume each request once, including requests received while items are loading.
+  if (openRequest !== handledOpenRequest) {
+    const item = openRequest && items?.find((entry) => entry.id === openRequest.itemId);
+    if (!openRequest || item) setHandledOpenRequest(openRequest);
+    if (openRequest && item) openFileTab(item, openRequest.path);
+  }
 
   const closeTabNow = (key: string) => {
     const idx = openTabs.findIndex((t) => t.key === key);

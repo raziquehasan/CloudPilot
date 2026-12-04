@@ -1,35 +1,90 @@
-# Public release and restricted console
+# Public landing deployment procedure
 
-The existing Nginx host serves a static CloudPilot landing page at `https://getcloudpilot.in`. CloudFront `E2DDJB57IGCCYJ` serves versioned browser assets from the private static bucket through its OAC. The landing requires no connection to the dashboard, API, queue or database. The workflow stores an unsigned, checksummed candidate in the artifacts bucket, outside the namespace of the signed `releases/0a4afa1/` tunnel release. [Next.js CDN behavior](https://nextjs.org/docs/app/api-reference/config/next-config-js/assetPrefix)
+Deploys the CloudPilot public landing page to `https://getcloudpilot.in` using only existing infrastructure:
+the EC2 host running Nginx with a Let's Encrypt certificate, the S3 static bucket and CloudFront distribution
+that serve versioned assets, and GitHub Actions OIDC publishing to the artifacts bucket.
 
-## Consolidated operator procedure
+The landing is static and needs no dashboard, API, queue, database, migration, ACM certificate, Terraform
+apply, ECR image, or AWS account upgrade. The private dashboard, API and customer deployment engine are not
+touched by this procedure and remain protected.
 
-1. **Review and rehearse the commit.** Pass CI and dispatch **Public release candidate** with `publish` off. It compiles the app and verifies that the landing references its exact versioned CDN assets. For local development, run `npm ci` and `npm run dev -w web`, then open `http://localhost:3000`. Leave `NEXT_PUBLIC_EDGE` unset. No local backend is needed to view `/`.
-2. **Verify the existing buckets and CDN.** Confirm ownership, Sydney bucket region, block public access, encryption and the effective OAC policy. Confirm `/assets/<release>/_next/static/...` maps to the same S3 key with `GET`/`HEAD` and returns `Access-Control-Allow-Origin: https://getcloudpilot.in` where required for fonts and preloads. Preserve the private origin and restrict it to the static bucket. Keep cookies, authorization and private artifacts out of the CDN origin. Verify a real approved asset before relying on delivery. [CloudFront OAC documentation](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-restricting-access-to-s3.html)
-3. **Authorize publishing.** If supported by the student account, use the GitHub OIDC provider and role `CloudPilotPublicPublisher` with the [trust template](../infrastructure/aws/public-publisher-trust.json) and [permissions template](../infrastructure/aws/public-publisher-permissions.json). Replace the account placeholder. Verify the writer's effective grants are conditional `PutObject` on the candidate prefixes, and review existing bucket and KMS restrictions. Protect `main` and create the `cloudpilot-production-publish` GitHub environment restricted to `main` with an independent reviewer. Set environment variables `CLOUDPILOT_AWS_ROLE_ARN` and `CLOUDPILOT_S3_OWNER_ACCOUNT`. Set the repository variable `CLOUDPILOT_PUBLISH_PERMISSIONS_VERIFIED=true` only after the AWS policy, GitHub environment and permissions are verified. If the account or repository cannot support those controls, leave automated publishing disabled. [GitHub OIDC for AWS](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws), [S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
-4. **Publish the reviewed build.** Dispatch from protected `main` with `publish` on and approve the environment. The build job cannot request AWS credentials. The publish job checks the SHA-256 for each file before requesting temporary credentials, uses `If-None-Match: *`, and verifies the checksum returned by S3. The release ID is `<full commit>-<run ID>-<run attempt>`. The workflow writes `candidates/<release>/publication.json` last. An interrupted write can leave unreferenced objects. Rerun **all jobs** for a fresh attempt. Preserve objects referenced by live and rollback configurations. A completed publication records storage, while signing and activation require their own approvals.
-5. **Stage and validate the landing.** Retrieve `publication.json` and `landing.tar.gz` through approved short-lived operator access. Verify the marker matches the reviewed workflow run and the archive matches its SHA-256. Review the archive and independently record the approved digest. Extract the landing files into a new root-owned versioned directory such as `/srv/cloudpilot/landing/<release>`. Point the [HTTPS vhost template](../infrastructure/nginx/cloudpilot-site.conf) at that exact directory and each landing headers include at the matching generated `landing-headers.conf`. Keep the closed access include, existing TLS certificate paths, and the port 80 ACME configuration. Use `nginx -t` and an isolated staging listener to check `/`, both themes, CSP and versioned CDN resources with their content types and cache headers. Check that `/login` and `/signup` return the restricted-access page with status 503, and `/dashboard`, `/api/v1/auth/me`, `/api/persona/`, `/health`, `/metrics` and `/socket.io/` return 404. In a separately authorized change window, install the validated configuration, gracefully reload Nginx and repeat those checks. Roll back by restoring the previous vhost, matching CSP and root, then validating and reloading. Landing activation requires no application service restart or database migration.
-6. **Review any console cutover separately.** The [restricted include](../infrastructure/nginx/access-restricted.conf) is a replacement for the closed include after approval. It expects new loopback-only candidate listeners on ports `3101` and `8101`, requires a source IP allowed by `console-allowlist.conf`, and checks the session before proxying the dashboard. Verify the candidate bundle independently. It contains the reviewed source, lockfile and compiled outputs. Restore its matching trusted checkout and recreate workspace dependencies off-host with `npm ci` using the lockfile and the recorded Node and npm versions from the reviewed build. Verify and sign the complete assembled release outside CI using an independently pinned public key. The existing release tooling is pinned to specific commits and must not be reused to activate this candidate. Approve a commit-specific rollout with signed provenance, both deployment pins contained, existing durable admission and producer barriers, migration ledger and rollback gates, backups with isolated restore, readiness and runtime evidence, and preserved workload identities and metadata firewall. Keep ingress closed and workload flags trusted-only until that review is complete. [Existing release gate procedure](ec2-release-0a4afa1-operator.md), [Nginx WebSocket proxying](https://nginx.org/en/docs/http/websocket.html)
+## Prerequisites (existing infrastructure, no new resources)
 
-## Restricted console configuration
+- EC2 host running Nginx, with the Let's Encrypt certificate for `getcloudpilot.in` at
+  `/etc/letsencrypt/live/getcloudpilot.in/{fullchain.pem,privkey.pem}` and the port-80 ACME vhost preserved.
+- Nginx vhost template `infrastructure/nginx/cloudpilot-site.conf` (root `/srv/cloudpilot/landing/current`).
+- Landing headers template `infrastructure/nginx/landing-headers.conf` and access template
+  `infrastructure/nginx/access-closed.conf` (`/login` and `/signup` return 503 with `/access.html`).
+- S3 bucket `cloudpilot-prod-static-assets` (public, immutable versioned assets) and
+  `cloudpilot-prod-build-artifacts` (private candidates), region `ap-southeast-2`.
+- CloudFront distribution `d2a6s42jlrl91n.cloudfront.net` with an OAC to the static bucket.
+- GitHub OIDC provider, role `CloudPilotPublicPublisher` (trust:
+  `infrastructure/aws/public-publisher-trust.json`, permissions:
+  `infrastructure/aws/public-publisher-permissions.json`), protected `main`, and the
+  `cloudpilot-production-publish` GitHub environment restricted to `main`.
+- Repository variable `CLOUDPILOT_PUBLISH_PERMISSIONS_VERIFIED=true` (set only after the AWS policy, GitHub
+  environment and permissions are verified) and environment variables
+  `CLOUDPILOT_AWS_ROLE_ARN` and `CLOUDPILOT_S3_OWNER_ACCOUNT`.
 
-Build with `NEXT_PUBLIC_EDGE=true`, `NEXT_PUBLIC_API_URL=https://getcloudpilot.in` and `CLOUDPILOT_RELEASE_ID=<release>`. Use the matching values at `next start --hostname 127.0.0.1 --port 3101`. If authenticated Persona is separately approved, configure its server-side `API_INTERNAL_URL=http://127.0.0.1:8101` and its approved credentials. The public landing needs no Persona runtime.
+## 1. Build and verify the landing candidate (CI)
 
-Set these API values in the approved service environment outside the application tree.
+Dispatch "Public release candidate" from protected `main` with `publish` off. The build job compiles the app
+with `NEXT_PUBLIC_EDGE=true`, `NEXT_PUBLIC_API_URL=https://getcloudpilot.in` and
+`CLOUDPILOT_RELEASE_ID=<commit>-<run ID>-<run attempt>`, generating a versioned build whose
+`assetPrefix` is `https://d2a6s42jlrl91n.cloudfront.net/assets/<release>`.
 
-```dotenv
-NODE_ENV=production
-PUBLIC_EDGE_ENABLED=true
-HOST=127.0.0.1
-PORT=8101
-API_VERSION=v1
-CORS_ORIGIN=https://getcloudpilot.in
-GITHUB_CALLBACK_URL=https://getcloudpilot.in/api/v1/auth/github/callback
-GITHUB_INSTALLATION_OAUTH_CALLBACK_URL=https://getcloudpilot.in/api/v1/github/installations/authorize/callback
-```
+`public-release.py prepare` then checks out cleanly at the release commit, verifies the production API origin
+and CSRF cookie are in the browser build, copies versioned static assets to a staging directory, builds
+`landing.tar.gz` (`index.html`, `favicon.svg`, `favicon.ico`, `access.html`, `landing-headers.conf`) with the
+per-build inline-script CSP appended, and writes `publication.json` (SHA-256 per file, `asset_prefix`,
+`scope: landing-only`).
 
-Provide `AUTH_SECRET`, the database and Redis identities, and OAuth secrets through the existing protected runtime mechanism. Register the exact GitHub OAuth App callback above and use a separate registration for local development. Repository import uses a separate GitHub App with read-only Contents and Metadata permissions, its App authorization callback above and setup URL `https://getcloudpilot.in/api/v1/github/installations/callback`. Protect its private key outside the checkout and leave webhook-triggered deployments disabled. [GitHub OAuth authorization and PKCE](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps)
+CI verifies the landing references its exact versioned CDN assets and that `publication.json` matches the
+checksummed files.
 
-The API uses Secure, SameSite=Lax, host-only `__Host-` session, CSRF and OAuth state cookies. Session and state are HttpOnly. Cookie-authenticated writes require the session-bound CSRF token, and all unsafe methods require the canonical request origin. Sign-in uses expiring signed OAuth state, PKCE and GitHub's verified primary email. Nginx replaces forwarding headers, avoids logging callback query strings and does not cache console traffic. Socket.IO uses the same HTTPS origin and `/socket.io/`, with origin, session and workspace authorization. Verify OAuth success and rejection, session expiry and logout, cross-origin and missing CSRF rejection, unauthorized dashboard/API access, log streaming and replay, and rate limiting through the proxy. The tunnel profile retains its original cookie names. The public profile requires a fresh sign-in.
+## 2. Publish to S3 (CI)
 
-Email enrollment currently lacks an email verification provider. Introduce verified enrollment or restrict account creation to an approved pilot cohort before enabling customer registration. Customer workloads require the independent isolation described in the deployment architecture. [Customer deployment architecture](customer-deployment.md), [Terraform adoption](../infrastructure/terraform/aws/README.md#safe-adoption-of-existing-resources)
+Dispatch from protected `main` with `publish` on and approve the `cloudpilot-production-publish` environment.
+The publish job verifies each file's SHA-256 before requesting temporary credentials via GitHub OIDC, uses
+`If-None-Match: *`, and confirms S3 returns the checksum.
+
+- Versioned static assets → `s3://cloudpilot-prod-static-assets/assets/<release>/_next/...`
+  (`public,max-age=31536000,immutable`).
+- `landing.tar.gz` and `publication.json` → `s3://cloudpilot-prod-build-artifacts/candidates/<release>/`
+  (`no-store`).
+
+`publication.json` is written last, so an interrupted upload never publishes an incomplete marker. The release
+ID is `<commit>-<run ID>-<run attempt>`. Rerun all jobs for a fresh attempt. Preserve objects referenced by
+live and rollback configurations.
+
+## 3. Stage and validate the landing on EC2 (operator)
+
+Through approved short-lived operator access, retrieve `publication.json` and `landing.tar.gz` from the
+artifacts bucket. Verify the marker matches the reviewed workflow run and the archive matches its SHA-256.
+
+Extract the landing files into a new root-owned versioned directory
+`/srv/cloudpilot/landing/<release>`. Point the HTTPS vhost at that directory by atomically replacing the
+`/srv/cloudpilot/landing/current` symlink and include the matching generated `landing-headers.conf`. Keep the
+closed access include (`/login`, `/signup` → 503 `/access.html`) and the existing TLS certificate paths and
+port-80 ACME configuration.
+
+Run `nginx -t`, then with an isolated staging listener check:
+- `/` returns `index.html`,
+- the `Content-Security-Policy` header is present and matches the archived HTML,
+- versioned CDN resources load with correct content types and cache headers,
+- `/login` and `/signup` return the restricted-access page with status 503,
+- `/dashboard`, `/api/v1/auth/me`, `/api/persona/`, `/health`, `/metrics` and `/socket.io/` return 404.
+
+## 4. Activate and roll back
+
+In a separately authorized change window, install the validated Nginx configuration, gracefully reload Nginx
+and repeat the checks. Landing activation requires no application service restart or database migration.
+
+To roll back, restore the previous `/srv/cloudpilot/landing/current` symlink and matching CSP/root, run
+`nginx -t`, reload Nginx, and repeat the checks.
+
+## Out of scope for this release
+
+The restricted console (dashboard/API), runtime candidates, migration ledger and rollback gates, customer
+deployment engine, ACM certificates, Terraform, ECR images and AWS account upgrades are not part of the
+landing-only procedure and remain unchanged and protected.

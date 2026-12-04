@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare and publish immutable public assets and a private release candidate."""
+"""Prepare, verify and publish a static CloudPilot landing release."""
 import argparse
 import base64
 import hashlib
@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -19,6 +20,7 @@ CDN = "https://d2a6s42jlrl91n.cloudfront.net"
 STATIC_BUCKET = "cloudpilot-prod-static-assets"
 PRIVATE_BUCKET = "cloudpilot-prod-build-artifacts"
 REGION = "ap-southeast-2"
+LANDING_FILES = {"index.html", "favicon.svg", "favicon.ico", "access.html", "landing-headers.conf"}
 MIME_TYPES = {
     ".js": "text/javascript", ".css": "text/css", ".woff": "font/woff",
     ".woff2": "font/woff2", ".ico": "image/x-icon", ".svg": "image/svg+xml",
@@ -86,30 +88,15 @@ def publication(directory, release):
     for name, path in walk_static(directory / "static"):
         files.append({"path": f"static/{name}", "sha256": digest(path).hex()})
     require(files, "Missing Next.js static assets")
-    for name in ("landing.tar.gz", "candidate.tar.gz"):
-        files.append({"path": name, "sha256": digest(directory / name).hex()})
+    archive = "landing.tar.gz"
+    files.append({"path": archive, "sha256": digest(directory / archive).hex()})
     return {"format": 1, "release": release, "commit": release.split("-")[0],
             "asset_prefix": f"{CDN}/assets/{release}", "api_origin": ORIGIN,
-            "state": "unsigned-candidate", "files": files}
+            "scope": "landing-only", "files": files}
 
 
-def prepare(directory, release):
-    require(command("git", "rev-parse", "HEAD") == release.split("-")[0], "Release commit mismatch")
-    require(not command("git", "status", "--porcelain"), "Candidate requires a clean checkout")
-    for root in (Path.cwd(), Path("apps/web"), Path("apps/api"), Path("apps/worker")):
-        require(not any(p.name != ".env.example" for p in root.glob(".env*")), "Unexpected dotenv input")
-    for name in ("package-lock.json", "apps/api/dist/server.js", "apps/worker/dist/worker.js"):
-        require(Path(name).is_file() and Path(name).stat().st_size > 0, f"Missing candidate input {name}")
-
-    build = Path("apps/web/.next")
-    require((build / "BUILD_ID").read_text().strip() == release, "Build ID mismatch")
+def landing_policy(index, assets, release):
     prefix = f"{CDN}/assets/{release}/_next/static/"
-    assets = dict(walk_static(build / "static"))
-    require(any(ORIGIN.encode() in p.read_bytes() for p in assets.values() if p.suffix == ".js"),
-            "Production API origin missing from browser build")
-    require(any(b"__Host-cloudpilot_csrf" in p.read_bytes() for p in assets.values() if p.suffix == ".js"),
-            "Production CSRF cookie missing from browser build")
-    index = (build / "server/app/index.html").read_text(encoding="utf-8")
     landing = LandingDocument()
     landing.feed(index)
     referenced = {url for url in landing.resources if url.startswith(prefix)}
@@ -118,6 +105,45 @@ def prepare(directory, release):
     icons = {"/favicon.svg", "/favicon.ico"}
     require(all(url.startswith("/") and not url.startswith("//") and urlsplit(url).path in icons
                 for url in landing.resources - referenced), "Landing references unapproved resources")
+    require(landing.hashes, "Missing inline script hashes for the landing")
+    policy = (f"default-src 'none'; script-src {CDN} {' '.join(sorted(landing.hashes))}; "
+              f"style-src {CDN} 'unsafe-inline'; img-src 'self' {CDN} data:; font-src {CDN}; "
+              "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+    return f'add_header Content-Security-Policy "{policy}" always;'
+
+
+def verify(directory, release):
+    marker = directory / "publication.json"
+    content = json.loads(marker.read_text(encoding="utf-8"))
+    require(content == publication(directory, release), "Publication content failed checksum verification")
+    require(set(p.name for p in directory.iterdir()) == {"static", "landing.tar.gz", "publication.json"},
+            "Unexpected release file")
+    with tarfile.open(directory / "landing.tar.gz", "r:gz") as archive:
+        members = archive.getmembers()
+        require(len(members) == len(LANDING_FILES) and {member.name for member in members} == LANDING_FILES
+                and all(member.isfile() for member in members), "Unexpected landing archive member")
+        index = archive.extractfile("index.html").read().decode("utf-8")
+        policy = landing_policy(index, dict(walk_static(directory / "static")), release)
+        headers = archive.extractfile("landing-headers.conf").read().decode("utf-8").splitlines()
+        require([line for line in headers if "Content-Security-Policy" in line] == [policy],
+                "Landing CSP does not match the archived HTML")
+    return content
+
+
+def prepare(directory, release):
+    require(command("git", "rev-parse", "HEAD") == release.split("-")[0], "Release commit mismatch")
+    require(not command("git", "status", "--porcelain"), "Candidate requires a clean checkout")
+    for root in (Path.cwd(), Path("apps/web"), Path("apps/api"), Path("apps/worker")):
+        require(not any(p.name != ".env.example" for p in root.glob(".env*")), "Unexpected dotenv input")
+    build = Path("apps/web/.next")
+    require((build / "BUILD_ID").read_text().strip() == release, "Build ID mismatch")
+    assets = dict(walk_static(build / "static"))
+    require(any(ORIGIN.encode() in p.read_bytes() for p in assets.values() if p.suffix == ".js"),
+            "Production API origin missing from browser build")
+    require(any(b"__Host-cloudpilot_csrf" in p.read_bytes() for p in assets.values() if p.suffix == ".js"),
+            "Production CSRF cookie missing from browser build")
+    index = (build / "server/app/index.html").read_text(encoding="utf-8")
+    policy = landing_policy(index, assets, release)
 
     require(not directory.exists() and not directory.is_relative_to(Path.cwd()), "Use a new output path outside the checkout")
     directory.mkdir(parents=True)
@@ -133,25 +159,12 @@ def prepare(directory, release):
         shutil.copyfile("apps/web/public/favicon.svg", edge / "favicon.svg")
         shutil.copyfile("apps/web/app/favicon.ico", edge / "favicon.ico")
         shutil.copyfile(templates / "access.html", edge / "access.html")
-        policy = (f"default-src 'none'; script-src {CDN} {' '.join(sorted(landing.hashes))}; "
-                  f"style-src {CDN} 'unsafe-inline'; img-src 'self' {CDN} data:; font-src {CDN}; "
-                  "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
         headers = (templates / "landing-headers.conf").read_text(encoding="utf-8")
         (edge / "landing-headers.conf").write_text(
-            f'{headers}add_header Content-Security-Policy "{policy}" always;\n', encoding="utf-8")
+            f"{headers}{policy}\n", encoding="utf-8")
         subprocess.run(["tar", "-czf", str(directory / "landing.tar.gz"), "-C", temp,
-                        "index.html", "favicon.svg", "favicon.ico", "access.html", "landing-headers.conf"], check=True)
+                        *sorted(LANDING_FILES)], check=True)
 
-    # Dependencies can be restored from the lockfile on the reviewed signing host.
-    # Preserve Next's own runtime output, including any nested .next/node_modules.
-    installed_dependencies = ["./node_modules"] + [
-        f"./{workspace.as_posix()}/node_modules"
-        for group in (Path("apps"), Path("packages"))
-        for workspace in sorted(group.iterdir()) if workspace.is_dir()
-    ]
-    excludes = [".git", "./apps/web/.next/cache", "./apps/web/.next/dev", *installed_dependencies]
-    subprocess.run(["tar", *(f"--exclude={path}" for path in excludes),
-                    "-czf", str(directory / "candidate.tar.gz"), "."], check=True)
     (directory / "publication.json").write_text(json.dumps(publication(directory, release), indent=2) + "\n", encoding="utf-8")
 
 
@@ -166,6 +179,35 @@ def put(path, bucket, key, hex_digest, content_type, cache, account, credentials
     require(result.get("ChecksumSHA256") == expected, f"S3 did not confirm the checksum for {key}")
 
 
+def upload(directory, content, account, credentials):
+    release = content["release"]
+    for item in content["files"]:
+        name = item["path"]
+        path = directory / name
+        if name.startswith("static/"):
+            key = f"assets/{release}/_next/{name}"
+            put(path, STATIC_BUCKET, key, item["sha256"], MIME_TYPES[path.suffix],
+                "public,max-age=31536000,immutable", account, credentials)
+        else:
+            put(path, PRIVATE_BUCKET, f"candidates/{release}/{name}", item["sha256"],
+                "application/gzip", "no-store", account, credentials)
+    marker = directory / "publication.json"
+    put(marker, PRIVATE_BUCKET, f"candidates/{release}/publication.json", digest(marker).hex(),
+        "application/json", "no-store", account, credentials)
+
+
+def publish_operator(directory, release, profile, account):
+    require(bool(profile) and re.fullmatch(r"[0-9]{12}", account or ""), "Use an approved temporary profile and the verified bucket owner")
+    content = verify(directory, release)
+    credentials = {key: value for key, value in os.environ.items()
+                   if not key.upper().startswith("AWS_")}
+    credentials.update(AWS_PROFILE=profile, AWS_PAGER="", AWS_EC2_METADATA_DISABLED="true")
+    actual = command("aws", "sts", "get-caller-identity", "--region", REGION,
+                     "--query", "Account", "--output", "text", env=credentials)
+    require(actual == account, "Temporary profile account does not match the verified bucket owner")
+    upload(directory, content, account, credentials)
+
+
 def publish(directory, release):
     require(os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and
             os.environ.get("GITHUB_REF") == "refs/heads/main" and
@@ -178,9 +220,7 @@ def publish(directory, release):
     role = os.environ.get("PUBLISH_ROLE_ARN", "")
     require(re.fullmatch(r"[0-9]{12}", account) and role == f"arn:aws:iam::{account}:role/CloudPilotPublicPublisher",
             "Publisher role or bucket owner is missing or invalid")
-    marker = directory / "publication.json"
-    content = json.loads(marker.read_text(encoding="utf-8"))
-    require(content == publication(directory, release), "Publication content failed checksum verification")
+    content = verify(directory, release)
 
     url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
     request = Request(url + ("&" if urlsplit(url).query else "?") + "audience=sts.amazonaws.com",
@@ -205,34 +245,33 @@ def publish(directory, release):
         ))["Credentials"]
         credentials.update(AWS_ACCESS_KEY_ID=temporary["AccessKeyId"],
                            AWS_SECRET_ACCESS_KEY=temporary["SecretAccessKey"], AWS_SESSION_TOKEN=temporary["SessionToken"])
-        for item in content["files"]:
-            name = item["path"]
-            path = directory / name
-            if name.startswith("static/"):
-                key = f"assets/{release}/_next/{name}"
-                put(path, STATIC_BUCKET, key, item["sha256"], MIME_TYPES[path.suffix],
-                    "public,max-age=31536000,immutable", account, credentials)
-            else:
-                put(path, PRIVATE_BUCKET, f"candidates/{release}/{name}", item["sha256"],
-                    "application/gzip", "no-store", account, credentials)
-        put(marker, PRIVATE_BUCKET, f"candidates/{release}/publication.json", digest(marker).hex(),
-            "application/json", "no-store", account, credentials)
+        upload(directory, content, account, credentials)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("prepare", "publish"))
+    parser.add_argument("operation", choices=("prepare", "verify", "publish", "publish-operator"))
     parser.add_argument("release")
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--profile")
+    parser.add_argument("--account")
     args = parser.parse_args()
     require(re.fullmatch(r"[a-f0-9]{40}-[1-9][0-9]*-[1-9][0-9]*", args.release), "Invalid release ID")
-    operation = prepare if args.operation == "prepare" else publish
-    operation(args.directory.resolve(), args.release)
+    directory = args.directory.resolve()
+    if args.operation == "prepare":
+        prepare(directory, args.release)
+    elif args.operation == "verify":
+        content = verify(directory, args.release)
+        print(f"Verified landing archive, CSP and {len(content['files']) - 1} versioned assets under {content['asset_prefix']}")
+    elif args.operation == "publish-operator":
+        publish_operator(directory, args.release, args.profile, args.account)
+    else:
+        publish(directory, args.release)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+    except (ValueError, OSError, subprocess.CalledProcessError, tarfile.TarError) as error:
         # AWS errors can contain request details. Never print subprocess arguments or credentials.
         raise SystemExit(str(error) if type(error) is ValueError else "Public release operation failed") from None

@@ -69,8 +69,9 @@ export function MemoryWorkspaceDialog({
 }: MemoryWorkspaceDialogProps) {
   const isMobile = useIsMobile();
   const { memory, isLoading, writeFile, deleteFile } = useMemory(open);
-  const [openRequest, setOpenRequest] = React.useState<{ itemId: string; path: string | null } | null>(
-    null
+  const openRequest = React.useMemo(
+    () => open && initialOpenPath ? { itemId: "workspace", path: stripLeadingSlash(initialOpenPath) } : null,
+    [open, initialOpenPath]
   );
 
   const items = React.useMemo<MemoryWorkspaceItem[] | null>(() => {
@@ -104,14 +105,6 @@ export function MemoryWorkspaceDialog({
       { id: "workspace", name: "workspace", files: workspaceFiles },
     ];
   }, [memory, isLoading, agentId]);
-
-  // A present_file "Open" click always jumps to that workspace file, every
-  // time it changes — not just once per dialog open.
-  React.useEffect(() => {
-    if (open && initialOpenPath) {
-      setOpenRequest({ itemId: "workspace", path: stripLeadingSlash(initialOpenPath) });
-    }
-  }, [open, initialOpenPath]);
 
   const handleSaveFile = React.useCallback(
     async (item: MemoryWorkspaceItem, path: string, content: string) => {

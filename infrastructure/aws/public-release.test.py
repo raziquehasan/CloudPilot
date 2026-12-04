@@ -1,5 +1,7 @@
 import importlib.util
+import io
 import json
+import tarfile
 from pathlib import Path
 import tempfile
 import unittest
@@ -8,6 +10,37 @@ from unittest.mock import Mock, patch
 spec = importlib.util.spec_from_file_location("release", Path(__file__).with_name("public-release.py"))
 release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
+
+
+def _make_landing_tar(directory, release_id):
+    """Build a valid landing.tar.gz whose CSP matches its archived index.html."""
+    assets = dict(release.walk_static(directory / "static"))
+    asset_name = sorted(assets)[0]
+    prefix = f"{release.CDN}/assets/{release_id}/_next/static/"
+    index_html = (
+        "<!doctype html><html><head></head><body>"
+        f'<script src="{prefix}{asset_name}"></script>'
+        "<script>const cloudpilot = 1;</script>"
+        "</body></html>"
+    )
+    document = release.LandingDocument()
+    document.feed(index_html)
+    policy = release.landing_policy(index_html, assets, release_id)
+    members = {
+        "index.html": index_html.encode("utf-8"),
+        "favicon.svg": b"<svg/>",
+        "favicon.ico": b"",
+        "access.html": b"<html></html>",
+        "landing-headers.conf": (policy + "\n").encode("utf-8"),
+    }
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for name in sorted(release.LANDING_FILES):
+            data = members[name]
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    (directory / "landing.tar.gz").write_bytes(buffer.getvalue())
 
 
 class PublicationTests(unittest.TestCase):
@@ -42,10 +75,9 @@ class PublicationTests(unittest.TestCase):
              patch.object(release, "put") as put:
             directory = Path(temp)
             (directory / "static").mkdir()
-            asset = directory / "static" / "style.css"
-            asset.write_bytes(b"body {}")
-            (directory / "landing.tar.gz").write_bytes(b"landing fixture")
-            (directory / "candidate.tar.gz").write_bytes(b"candidate fixture")
+            asset = directory / "static" / "app.js"
+            asset.write_bytes(b"console.log(1);")
+            _make_landing_tar(directory, self.release_id)
             marker = directory / "publication.json"
             marker.write_text(json.dumps(release.publication(directory, self.release_id)))
             asset.write_bytes(b"altered")
@@ -54,13 +86,14 @@ class PublicationTests(unittest.TestCase):
             oidc.assert_not_called()
             put.assert_not_called()
 
-            asset.write_bytes(b"body {}")
+            asset.write_bytes(b"console.log(1);")
+            marker.write_text(json.dumps(release.publication(directory, self.release_id)))
             oidc.return_value.__enter__.return_value = Mock(read=lambda: '{"value":"fixture"}')
             cli.return_value = json.dumps({"Credentials": {
                 "AccessKeyId": "fixture", "SecretAccessKey": "fixture", "SessionToken": "fixture",
             }})
             def interrupted(*args):
-                if args[2].endswith("candidate.tar.gz"):
+                if args[2].endswith("landing.tar.gz"):
                     raise OSError("fixture upload failure")
             put.side_effect = interrupted
             with self.assertRaises(OSError):
@@ -70,9 +103,8 @@ class PublicationTests(unittest.TestCase):
             put.reset_mock(side_effect=True)
             release.publish(directory, self.release_id)
             self.assertEqual([(call.args[1], call.args[2]) for call in put.call_args_list], [
-                (release.STATIC_BUCKET, f"assets/{self.release_id}/_next/static/style.css"),
+                (release.STATIC_BUCKET, f"assets/{self.release_id}/_next/static/app.js"),
                 (release.PRIVATE_BUCKET, f"candidates/{self.release_id}/landing.tar.gz"),
-                (release.PRIVATE_BUCKET, f"candidates/{self.release_id}/candidate.tar.gz"),
                 (release.PRIVATE_BUCKET, f"candidates/{self.release_id}/publication.json"),
             ])
 
