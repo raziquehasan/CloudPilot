@@ -11,7 +11,8 @@ import subprocess
 import sys
 import time
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 OLD = Path("/home/ubuntu/CloudPilot")
 CONSOLE = os.environ.get("CLOUDPILOT_REHEARSAL_PROFILE") == "console"
@@ -68,9 +69,11 @@ def response(url, body=None, cookie=None, origin="http://localhost:3100"):
 def ready(root):
     assert all(prop(unit, "WorkingDirectory") == str(root) and prop(unit, "ActiveState") == "active"
                for unit in UNITS)
-    api, web = (8101, 3101) if CONSOLE and root == NEW else (8000, 3000)
+    canonical = CONSOLE and root == NEW
+    api, web = (8101, 3101) if canonical else (8000, 3000)
+    origin = "https://getcloudpilot.in" if canonical else "http://localhost:3100"
     for url in (f"http://127.0.0.1:{api}/api/v1/health/ready", f"http://127.0.0.1:{web}/login"):
-        eventually(lambda: response(url).status == 200)
+        eventually(lambda: response(url, origin=origin).status == 200)
     invocation = prop(UNITS[-1], "InvocationID")
     eventually(lambda: "CloudPilot worker startup completed" in
                command("journalctl", "--no-pager", "-o", "cat", f"_SYSTEMD_INVOCATION_ID={invocation}").stdout)
@@ -85,6 +88,22 @@ def smoke(root, scratch):
         assert b"Deploy smarter. Monitor better." in response(f"http://127.0.0.1:{web}/signup").read()
         assert response(f"http://127.0.0.1:{web}/assistant-preview").status == 404
     base = f"http://127.0.0.1:{api}/api/v1/auth"
+    if console_target:
+        class LocalRedirect(HTTPRedirectHandler):
+            def redirect_request(self, *_args):
+                return None
+
+        try:
+            with build_opener(LocalRedirect).open(f"{base}/github/start", timeout=4):
+                raise AssertionError("GitHub authorization redirect missing")
+        except HTTPError as result:
+            location = urlsplit(result.headers["Location"])
+            params = parse_qs(location.query)
+            assert result.code == 302 and location.netloc == "github.com" and location.scheme == "https"
+            assert params["redirect_uri"] == [f"{origin}/api/v1/auth/github/callback"]
+            assert params["code_challenge_method"] == ["S256"]
+            assert any(value.startswith("__Host-cloudpilot_oauth_state=") and "Secure" in value
+                       for value in result.headers.get_all("Set-Cookie"))
     target_account = scratch / "target-account"
     reused = root == OLD and target_account.exists()
     address = target_account.read_text() if reused else f"rehearsal-{time.time_ns()}@example.test"
