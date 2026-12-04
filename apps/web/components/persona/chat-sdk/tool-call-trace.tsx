@@ -10,14 +10,12 @@ function ToolCallTrace({
   todos,
   onOpenSubagent,
   onOpenWorkspaceFile,
-  onSendMessage,
 }: {
   toolCalls: PersonaToolCall[];
   todos?: PersonaTodo[];
   onOpenSubagent?: (toolCallId: string) => void;
   /** present_file's card calls this when the user clicks its Open button — no longer an auto-fired side effect. */
   onOpenWorkspaceFile?: (path: string) => void;
-  onSendMessage?: (text: string) => void;
 }) {
   // Custom UIs registered with useRenderTool / useFrontendTool({ render }) /
   // useHumanInTheLoop / useComponent (see frontend-tools.tsx). Called before

@@ -4,6 +4,20 @@ This Terraform root defines one on-demand `m7i-flex.large` Ubuntu 24.04 LTS AMD6
 
 Terraform uses the `default` AWS profile with temporary credentials from `aws login`. The local backend writes state beside this configuration. Keep state, plans, real variable files, and private keys out of Git and restrict access to local copies. Keep the provider lock file under version control.
 
+## Safe adoption of existing resources
+
+For the production footprint, use this section before running the fresh-host planning example below. The root can propose a new host or Elastic IP when run with empty state. The production adoption review starts with a read-only inventory of Sydney and the current state, using approved temporary credentials. Record the owning account, existing Terraform addresses, live resource identifiers and dependencies. Back up state securely and confirm no active writer or second state is managing the same resource. This branch makes no Terraform state changes.
+
+| Live resource | Adoption mapping and review |
+| --- | --- |
+| VPC and subnet | The current root reads `data.aws_vpc.selected` and `data.aws_subnet.selected`. Match the real network. The current data-source assertions expect the default VPC and `ap-southeast-2a`. If those differ, reconcile the configuration before proposing host adoption. |
+| EC2, root volume, security group and rules | Map the instance to `aws_instance.host`, matching its actual AMI, instance type, subnet, key pair, metadata and storage settings before planning. The latest Canonical SSM AMI selection can cause replacement. Pin the running AMI in the adoption proposal when it differs. Keep the root volume within the state model of the existing instance. Map the security group to `aws_security_group.host` and each owned `sgr-` rule to its SSH, egress or `web["http"]`/`web["https"]` address. Match existing flags, source CIDRs and names to live settings. Use the key pair data source for an existing external key. |
+| Elastic IP `13.238.209.10` | Confirm the `eipalloc-` allocation and `eipassoc-` association IDs. If this root will own both, map them to `aws_eip.host[0]` and `aws_eip_association.host[0]` with the flag enabled in the adoption proposal. Require an unchanged attachment in the plan. If another state owns them, reference that ownership and keep the root from proposing additional allocations. |
+| Route 53, S3, CloudFront and OAC | This root has no resource blocks for them. Preserve the existing management boundary. If they are later adopted, first define matching configuration for the hosted zone and records, both S3 buckets and their separate ownership/access/encryption/versioning/policy controls, the distribution and its OAC. Inventory exact identifiers and dependencies, including the origin path and record values. Plan individual imports only after deciding one state owner for each. |
+| IAM, Nginx and certificates | Adopt only IAM resources explicitly assigned to this state. The optional inventory profile does not grant publishing access. Retain the existing metadata firewall and service identity checks before any attachment. Nginx configuration and Let's Encrypt certificate state remain on the host. |
+
+During a future authorized adoption review, put declarative import blocks in a separate proposal, using real IDs and matching addresses. Review a saved plan with another operator. Require import-only actions and no update, creation, replacement, detachment or destruction. Reconcile unexpected differences in configuration and review again before any state write. After authorized adoption, require a no-change plan. Keep state, inventory and plan files private. [Terraform import workflow](https://developer.hashicorp.com/terraform/language/import/single-resource)
+
 ## Prepare and review a plan
 
 Run these PowerShell commands from the repository root once you have the actual administrator IPv4 address and the key selection. The editor opens the ignored local variable file. Supply exactly one of `existing_key_pair_name` (an EC2 key pair in Sydney) or `ssh_public_key` (the contents of a public `.pub` file). Keep the private key outside Terraform.

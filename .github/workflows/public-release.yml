@@ -1,0 +1,82 @@
+name: Public release candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish immutable public assets and a private candidate to S3
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CLOUDPILOT_RELEASE_ID: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+      NEXT_PUBLIC_EDGE: 'true'
+      NEXT_PUBLIC_API_URL: https://getcloudpilot.in
+      NEXT_TELEMETRY_DISABLED: '1'
+      DATABASE_URL: postgresql://fixture:fixture@127.0.0.1:1/cloudpilot_build
+      AWS_EC2_METADATA_DISABLED: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Build the exact checkout without AWS credentials
+        run: |
+          npm ci
+          npm run build
+          npm run typecheck -w web
+          npm run test:assistant -w web
+          python3 -B infrastructure/aws/public-release.py prepare "$CLOUDPILOT_RELEASE_ID" "$RUNNER_TEMP/public-release"
+      - name: Hand off checksummed candidate to the protected publication job
+        if: >-
+          inputs.publish && vars.CLOUDPILOT_PUBLISH_PERMISSIONS_VERIFIED == 'true' &&
+          github.repository == 'raziquehasan/CloudPilot' && github.ref == 'refs/heads/main' && github.ref_protected
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: public-release-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/public-release/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    if: >-
+      inputs.publish && vars.CLOUDPILOT_PUBLISH_PERMISSIONS_VERIFIED == 'true' &&
+      github.repository == 'raziquehasan/CloudPilot' && github.ref == 'refs/heads/main' && github.ref_protected
+    needs: build
+    environment: cloudpilot-production-publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: cloudpilot-production-publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CLOUDPILOT_RELEASE_ID: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+      PUBLISH_PERMISSIONS_VERIFIED: ${{ vars.CLOUDPILOT_PUBLISH_PERMISSIONS_VERIFIED }}
+      PUBLISH_ROLE_ARN: ${{ vars.CLOUDPILOT_AWS_ROLE_ARN }}
+      S3_OWNER_ACCOUNT: ${{ vars.CLOUDPILOT_S3_OWNER_ACCOUNT }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: infrastructure/aws/public-release.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: public-release-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/public-release
+      - name: Publish conditionally to the existing buckets
+        run: python3 -B infrastructure/aws/public-release.py publish "$CLOUDPILOT_RELEASE_ID" "$RUNNER_TEMP/public-release"

@@ -328,7 +328,7 @@ export function PersonaChatView({
           reasoningPhases={reasoningPhases}
           onOpenSubagent={setOpenSubagentFor}
           onOpenWorkspaceFile={openWorkspaceFile}
-          onSendMessage={handleSend}
+
         />
       ) : (
         <ChatMessage
@@ -338,7 +338,7 @@ export function PersonaChatView({
           todos={todos}
           onOpenSubagent={setOpenSubagentFor}
           onOpenWorkspaceFile={openWorkspaceFile}
-          onSendMessage={handleSend}
+
         />
       );
     return renderMessage ? renderMessage(message, reasoningPhases, defaultRender) : defaultRender();

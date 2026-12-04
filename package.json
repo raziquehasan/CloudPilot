@@ -7,6 +7,14 @@
     "apps/*",
     "packages/*"
   ],
+  "overrides": {
+    "@prisma/config@7.10.1": {
+      "effect": "3.22.1"
+    },
+    "engine.io-client@6.6.8": {
+      "ws": "8.23.0"
+    }
+  },
   "scripts": {
     "build": "npm run db:generate && npm run db:build && npm run queue:build && npm run build:runtime-packages && npm run worker:build && npm run build -w @cloudpilot/api && npm run build -w web",
     "build:runtime-packages": "npm run build -w @cloudpilot/alerting && npm run metrics:build && npm run check:runtime-build",

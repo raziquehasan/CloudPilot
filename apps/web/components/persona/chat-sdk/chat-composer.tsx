@@ -156,11 +156,14 @@ function ChatComposer({
                 {/* Thumbnail / Icon */}
                 <div className="relative size-7 shrink-0 rounded overflow-hidden border border-border/40 bg-muted flex items-center justify-center">
                   {att.previewUrl ? (
-                    <img
-                      src={att.previewUrl}
-                      alt={att.name}
-                      className="size-full object-cover"
-                    />
+                    <>
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={att.previewUrl}
+                        alt={att.name}
+                        className="size-full object-cover"
+                      />
+                    </>
                   ) : (
                     <FileIcon className="size-3.5 text-muted-foreground" />
                   )}

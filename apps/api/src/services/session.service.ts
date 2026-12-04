@@ -3,8 +3,8 @@ import type { Request, Response } from "express";
 import { prisma } from "@cloudpilot/database";
 import { env } from "../config/env.js";
 
-export const SESSION_COOKIE = "cloudpilot_session";
-export const CSRF_COOKIE = "cloudpilot_csrf";
+export const SESSION_COOKIE = env.PUBLIC_EDGE_ENABLED ? "__Host-cloudpilot_session" : "cloudpilot_session";
+export const CSRF_COOKIE = env.PUBLIC_EDGE_ENABLED ? "__Host-cloudpilot_csrf" : "cloudpilot_csrf";
 const SESSION_AGE = 7 * 24 * 60 * 60 * 1000;
 export const hashSecret = (value: string) => createHash("sha256").update(value).digest("hex");
 
