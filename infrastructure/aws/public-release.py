@@ -98,6 +98,8 @@ def prepare(directory, release):
     require(not command("git", "status", "--porcelain"), "Candidate requires a clean checkout")
     for root in (Path.cwd(), Path("apps/web"), Path("apps/api"), Path("apps/worker")):
         require(not any(p.name != ".env.example" for p in root.glob(".env*")), "Unexpected dotenv input")
+    for name in ("package-lock.json", "apps/api/dist/server.js", "apps/worker/dist/worker.js"):
+        require(Path(name).is_file() and Path(name).stat().st_size > 0, f"Missing candidate input {name}")
 
     build = Path("apps/web/.next")
     require((build / "BUILD_ID").read_text().strip() == release, "Build ID mismatch")
@@ -140,8 +142,15 @@ def prepare(directory, release):
         subprocess.run(["tar", "-czf", str(directory / "landing.tar.gz"), "-C", temp,
                         "index.html", "favicon.svg", "favicon.ico", "access.html", "landing-headers.conf"], check=True)
 
-    subprocess.run(["tar", "--exclude=.git", "--exclude=.next/cache", "--exclude=.next/dev",
-                    "--exclude=./apps/web/.next/cache", "--exclude=./apps/web/.next/dev",
+    # Dependencies can be restored from the lockfile on the reviewed signing host.
+    # Preserve Next's own runtime output, including any nested .next/node_modules.
+    installed_dependencies = ["./node_modules"] + [
+        f"./{workspace.as_posix()}/node_modules"
+        for group in (Path("apps"), Path("packages"))
+        for workspace in sorted(group.iterdir()) if workspace.is_dir()
+    ]
+    excludes = [".git", "./apps/web/.next/cache", "./apps/web/.next/dev", *installed_dependencies]
+    subprocess.run(["tar", *(f"--exclude={path}" for path in excludes),
                     "-czf", str(directory / "candidate.tar.gz"), "."], check=True)
     (directory / "publication.json").write_text(json.dumps(publication(directory, release), indent=2) + "\n", encoding="utf-8")
 
