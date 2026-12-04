@@ -19,7 +19,6 @@ import {
 import type { Metadata } from "next";
 import { GitHubIcon } from "@/components/shared/github-icon";
 import { LandingTheme } from "./landing-theme";
-import { PublicChatPanel } from "@/components/persona/chat-sdk/public-chat-panel";
 import styles from "./landing.module.css";
 
 export const metadata: Metadata = {
@@ -272,8 +271,6 @@ export default function Home() {
             </div>
           </section>
         </div>
-
-        <PublicChatPanel />
       </main>
 
       <footer className={styles.footer}>

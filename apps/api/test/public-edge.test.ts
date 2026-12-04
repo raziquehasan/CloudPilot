@@ -11,6 +11,7 @@ test("public API requires the canonical write origin and host-prefixed session a
     NODE_ENV: "production",
     PUBLIC_EDGE_ENABLED: "true",
     HOST: "127.0.0.1",
+    PORT: "8101",
     API_VERSION: "v1",
     CORS_ORIGIN: origin,
     AUTH_SECRET: "isolated-fixture-only-secret-for-public-edge",

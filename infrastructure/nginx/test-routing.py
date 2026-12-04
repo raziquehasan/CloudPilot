@@ -1,0 +1,130 @@
+"""Rehearse both Nginx configurations with a fixture certificate and loopback upstreams."""
+from contextlib import ExitStack, closing
+from http.client import HTTPSConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import socket
+import ssl
+import subprocess
+import sys
+import tarfile
+import tempfile
+from threading import Thread
+import time
+
+
+class Candidate(BaseHTTPRequestHandler):
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        assert self.headers["Host"] == "getcloudpilot.in"
+        assert self.headers["X-Forwarded-Proto"] == "https"
+        assert self.headers["X-Forwarded-For"] == "127.0.0.1"
+        if self.server.server_port == 3101:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"candidate web")
+        elif path == "/api/v1/auth/me":
+            self.send_response(200 if self.headers.get("Cookie") == "__Host-cloudpilot_session=fixture" else 401)
+            self.end_headers()
+        elif path == "/socket.io/":
+            assert self.headers["Upgrade"] == "websocket"
+            assert self.headers["Connection"].lower() == "upgrade"
+            self.send_response(101)
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "upgrade")
+            self.end_headers()
+        else:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(self.path.encode("ascii"))
+
+    def log_message(self, *_args):
+        pass
+
+
+def main(archive_path):
+    templates = Path(__file__).resolve().parent
+    with tempfile.TemporaryDirectory() as temp, ExitStack() as cleanup:
+        root = Path(temp)
+        site = root / "landing"
+        with tarfile.open(archive_path, "r:gz") as archive:
+            archive.extractall(site, filter="data")
+        for port in (3101, 8101):
+            candidate = cleanup.enter_context(ThreadingHTTPServer(("127.0.0.1", port), Candidate))
+            Thread(target=candidate.serve_forever, daemon=True).start()
+            cleanup.callback(candidate.shutdown)
+        with closing(socket.socket()) as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                        "-subj", "/CN=getcloudpilot.in", "-addext", "subjectAltName=IP:127.0.0.1",
+                        "-keyout", str(root / "key.pem"),
+                        "-out", str(root / "cert.pem")], check=True, capture_output=True)
+        tls = ssl.create_default_context(cafile=str(root / "cert.pem"))
+
+        def read_template(name):
+            return (templates / name).read_text().replace("/etc/nginx/cloudpilot/landing-headers.conf", str(site / "landing-headers.conf")) \
+                .replace("/etc/nginx/cloudpilot/", f"{root}/")
+
+        for name in ("access-closed.conf", "access-restricted.conf", "console-proxy.conf", "console-allowlist.conf"):
+            (root / name).write_text(read_template(name))
+        vhost = (read_template("cloudpilot-site.conf").replace("listen 443 ssl", f"listen 127.0.0.1:{port} ssl")
+                 .replace("/srv/cloudpilot/landing/current", str(site))
+                 .replace("/etc/letsencrypt/live/getcloudpilot.in/fullchain.pem", str(root / "cert.pem"))
+                 .replace("/etc/letsencrypt/live/getcloudpilot.in/privkey.pem", str(root / "key.pem")))
+
+        def request(path, status, **headers):
+            with closing(HTTPSConnection("127.0.0.1", port, context=tls, timeout=5)) as conn:
+                conn.request("GET", path, headers={"Host": "getcloudpilot.in", **headers})
+                response = conn.getresponse()
+                assert response.status == status, (path, response.status, status)
+                return response.headers, response.read()
+
+        blocked = ("/api/persona/public", "/api/persona/public/chat", "/health", "/metrics", "/api/v1/health/ready")
+        for mode in ("closed", "restricted", "denied"):
+            include = "closed" if mode == "closed" else "restricted"
+            if mode == "denied":
+                (root / "console-allowlist.conf").write_text("deny all;\n")
+            config = root / "nginx.conf"
+            temp_paths = " ".join(f"{name}_temp_path {root}/{name};" for name in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
+            config.write_text(f"pid {root}/nginx.pid; error_log stderr; events {{}} http {{ access_log off; {temp_paths} "
+                              f"{vhost.replace('access-closed.conf', f'access-{include}.conf')} }}")
+            command = ["nginx", "-p", f"{root}/", "-c", str(config), "-e", "stderr"]
+            subprocess.run([*command, "-t"], check=True)
+            with subprocess.Popen([*command, "-g", "daemon off;"]) as nginx:
+                try:
+                    for _ in range(50):
+                        try:
+                            with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                                break
+                        except OSError:
+                            assert nginx.poll() is None
+                            time.sleep(0.1)
+                    assert "'sha256-" in request("/", 200)[0]["Content-Security-Policy"]
+                    for path in blocked:
+                        request(path, 404)
+                    if mode == "closed":
+                        for path in ("/login", "/signup"):
+                            request(path, 503)
+                        for path in ("/dashboard", "/api/v1/auth/github/start", "/socket.io/"):
+                            request(path, 404)
+                    elif mode == "restricted":
+                        assert request("/dashboard", 302)[0]["Location"].endswith("/login")
+                        assert request("/dashboard/projects", 200, Cookie="__Host-cloudpilot_session=fixture")[1] == b"candidate web"
+                        assert request("/login", 200)[1] == b"candidate web"
+                        for path in ("/api/v1/auth/github/start", "/api/v1/auth/github/callback?code=fixture&state=fixture",
+                                     "/api/v1/github/installations/authorize/callback?code=fixture"):
+                            assert request(path, 200)[1] == path.encode("ascii")
+                        request("/socket.io/", 101, Upgrade="websocket", Connection="Upgrade")
+                    else:
+                        for path in ("/login", "/dashboard", "/api/v1/auth/github/start", "/socket.io/"):
+                            request(path, 403)
+                finally:
+                    nginx.terminate()
+                    nginx.wait(timeout=5)
+            print(f"PASS Nginx {mode} routing")
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]))

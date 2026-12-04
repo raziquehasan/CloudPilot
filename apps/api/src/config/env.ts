@@ -696,8 +696,8 @@ const envSchema = z.object({
   if (values.PUBLIC_EDGE_ENABLED) {
     const origin = "https://getcloudpilot.in";
     const origins = parseCorsOrigins(values.CORS_ORIGIN);
-    if (values.NODE_ENV !== "production" || values.HOST !== "127.0.0.1" || values.API_VERSION !== "v1") {
-      context.addIssue({ code: "custom", path: ["PUBLIC_EDGE_ENABLED"], message: "The edge profile requires production, IPv4 loopback and API v1." });
+    if (values.NODE_ENV !== "production" || values.HOST !== "127.0.0.1" || values.PORT !== 8101 || values.API_VERSION !== "v1") {
+      context.addIssue({ code: "custom", path: ["PUBLIC_EDGE_ENABLED"], message: "The edge profile requires production and API v1 on 127.0.0.1:8101." });
     }
     if (origins?.length !== 1 || origins[0] !== origin) {
       context.addIssue({ code: "custom", path: ["CORS_ORIGIN"], message: "The edge profile requires the canonical HTTPS site as its only origin." });
