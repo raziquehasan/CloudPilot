@@ -20,7 +20,7 @@ test("public Persona routes stay closed with credentials configured", async (t) 
   const denyNetwork = t.mock.method(globalThis, "fetch", async () => {
     throw new Error("A disabled public route must not call an upstream service");
   });
-  const handlers: Record<string, (req: Request) => Response> =
+  const handlers: Record<string, unknown> =
     await import("../app/api/persona/public/[[...persona]]/route");
 
   const paths = ["", "/chat", "/threads/other-guest/messages", "/workspace/foreign/threads",
@@ -35,7 +35,7 @@ test("public Persona routes stay closed with credentials configured", async (t) 
           "X-Forwarded-For": "203.0.113.20",
         },
       });
-      const response = await handlers[method](request);
+      const response = await (handlers[method] as (req: Request) => Response | Promise<Response>)(request);
       assert.equal(response.status, 404, `${method} ${path}`);
       assert.equal(response.headers.get("Cache-Control"), "no-store");
       assert.equal(response.headers.get("Set-Cookie"), null);
@@ -49,7 +49,8 @@ test("public Persona routes stay closed with credentials configured", async (t) 
   const request = new Request("https://cloudpilot.example.test/api/persona/public/chat", {
     method: "POST", body, duplex: "half",
   } as RequestInit & { duplex: "half" });
-  assert.equal((await handlers.POST(request)).status, 404);
+  assert.equal((await (handlers.POST as (req: Request) => Response | Promise<Response>)(request)).status, 404);
   assert.equal(readBody.mock.callCount(), 0);
   assert.equal(denyNetwork.mock.callCount(), 0);
 });
+
