@@ -1,5 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
+  registerPublicThread,
+  ownsPublicThread,
+} from "@/lib/persona/public-thread-store";
+import {
   createPersonaHandler,
   type NextRouteContext,
 } from "@personaai/adapters/nextjs/server";
@@ -109,17 +113,35 @@ async function gateway(
   const operation = path[0];
 
   if (
-    !(req.method === "POST" && operation === "chat") &&
+    !(req.method === "POST" && ["chat", "threads"].includes(operation)) &&
     !(req.method === "GET" && operation === "agents")
   ) {
     return fail(404);
   }
 
   const origin = req.headers.get("origin");
+  const requestUrl = new URL(req.url);
+
+  let expectedOrigin = requestUrl.origin;
+
+  if (
+    process.env.NODE_ENV === "development" &&
+    requestUrl.hostname === "localhost" &&
+    req.headers.get("host") === `127.0.0.1:${requestUrl.port}`
+  ) {
+    expectedOrigin = `http://127.0.0.1:${requestUrl.port}`;
+  }
+
+  console.info("[Persona Public Origin]", {
+    origin,
+    requestOrigin: new URL(req.url).origin,
+    host: req.headers.get("host"),
+    fetchSite: req.headers.get("sec-fetch-site"),
+  });
 
   if (
     req.headers.get("sec-fetch-site") === "cross-site" ||
-    (req.method === "POST" && origin !== new URL(req.url).origin)
+    (req.method === "POST" && origin !== expectedOrigin)
   ) {
     return fail(403);
   }
@@ -184,6 +206,18 @@ async function gateway(
       AbortSignal.any([signal, AbortSignal.timeout(5000)])
     );
 
+    let payload: Record<string, unknown>;
+
+    if (operation === "threads") {
+      if (
+        input.agentId !== undefined &&
+        input.agentId !== agentId
+      ) {
+        return fail(400);
+      }
+
+      payload = { agentId };
+    } else {
     if (
       !Array.isArray(input.messages) ||
       !input.messages.length ||
@@ -217,6 +251,24 @@ async function gateway(
       return fail(400);
     }
 
+      if (
+        typeof input.threadId !== "string" ||
+        !/^[a-zA-Z0-9_-]{1,128}$/.test(input.threadId)
+      ) {
+        return fail(400);
+      }
+
+      if (!(await ownsPublicThread(identity, input.threadId))) {
+        return fail(404);
+      }
+
+      payload = {
+        agentId,
+        messages,
+        threadId: input.threadId,
+      };
+    }
+
     handler ??= createPersonaHandler({
       baseUrl,
       credential,
@@ -244,7 +296,7 @@ async function gateway(
     const outbound = new Request(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ agentId, messages }),
+      body: JSON.stringify(payload),
       signal,
     });
 
@@ -253,13 +305,38 @@ async function gateway(
     const response = await scope.run(
       requestScope,
       () => handler!.POST(outbound, {
-        params: { persona: ["chat"] },
+        params: { persona: [operation] },
       })
     );
 
     if (!response.ok) {
+      console.warn("[Persona Upstream Status]", response.status);
+      console.warn("[Persona Upstream Status]", response.status);
       await response.body?.cancel().catch(() => {});
       return fail(response.status);
+    }
+
+    if (operation === "threads") {
+      const result = await response.json();
+      const created = result?.data ?? result;
+      const threadId = created?._id ?? created?.id;
+
+      if (
+        typeof threadId !== "string" ||
+        !/^[a-zA-Z0-9_-]{1,128}$/.test(threadId)
+      ) {
+        return fail(502);
+      }
+
+      await registerPublicThread(identity, threadId);
+
+      return Response.json(
+        { data: { _id: threadId, id: threadId } },
+        {
+          status: response.status,
+          headers: responseHeaders,
+        }
+      );
     }
 
     const contentType = response.headers.get("content-type");
@@ -333,4 +410,3 @@ export {
   unavailable as DELETE,
   unavailable as OPTIONS,
 };
-
