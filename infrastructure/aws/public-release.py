@@ -222,13 +222,17 @@ def publish(directory, release):
             "Publisher role or bucket owner is missing or invalid")
     content = verify(directory, release)
 
-    url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
-    request = Request(url + ("&" if urlsplit(url).query else "?") + "audience=sts.amazonaws.com",
-                      headers={"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
-    with tempfile.TemporaryDirectory() as temp:
-        # Keep AWS configuration and credentials isolated from the runner's default provider chain.
+    try:
+        url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+        request = Request(url + ("&" if urlsplit(url).query else "?") + "audience=sts.amazonaws.com",
+                          headers={"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
         with urlopen(request, timeout=10) as response:
             token = json.load(response)["value"]
+    except (KeyError, OSError, ValueError):
+        raise SystemExit("OIDC token request failed") from None
+
+    with tempfile.TemporaryDirectory() as temp:
+        # Keep AWS configuration and credentials isolated from the runner's default provider chain.
         token_file = Path(temp) / "oidc-token"
         token_file.write_text(token, encoding="ascii")
         credentials = {
@@ -236,16 +240,23 @@ def publish(directory, release):
             "AWS_SHARED_CREDENTIALS_FILE": f"{temp}/credentials", "AWS_EC2_METADATA_DISABLED": "true",
             "AWS_PAGER": "", "AWS_MAX_ATTEMPTS": "3",
         }
-        # Exchange the short-lived assertion once, before starting uploads.
-        temporary = json.loads(command(
-            "aws", "sts", "assume-role-with-web-identity", "--region", REGION, "--role-arn", role,
-            "--role-session-name", f"cloudpilot-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}",
-            "--duration-seconds", "3600", "--web-identity-token", f"file://{token_file}",
-            "--no-sign-request", "--output", "json", env=credentials, stderr=subprocess.DEVNULL,
-        ))["Credentials"]
+        try:
+            # Exchange the short-lived assertion once, before starting uploads.
+            temporary = json.loads(command(
+                "aws", "sts", "assume-role-with-web-identity", "--region", REGION, "--role-arn", role,
+                "--role-session-name", f"cloudpilot-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}",
+                "--duration-seconds", "3600", "--web-identity-token", f"file://{token_file}",
+                "--no-sign-request", "--output", "json", env=credentials, stderr=subprocess.DEVNULL,
+            ))["Credentials"]
+        except (subprocess.CalledProcessError, OSError, KeyError, ValueError):
+            raise SystemExit("STS role assumption failed") from None
+
         credentials.update(AWS_ACCESS_KEY_ID=temporary["AccessKeyId"],
                            AWS_SECRET_ACCESS_KEY=temporary["SecretAccessKey"], AWS_SESSION_TOKEN=temporary["SessionToken"])
-        upload(directory, content, account, credentials)
+        try:
+            upload(directory, content, account, credentials)
+        except (subprocess.CalledProcessError, OSError, ValueError):
+            raise SystemExit("S3 upload failed") from None
 
 
 def main():

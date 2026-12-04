@@ -1,6 +1,7 @@
 import importlib.util
 import io
 import json
+import subprocess
 import tarfile
 from pathlib import Path
 import tempfile
@@ -96,8 +97,9 @@ class PublicationTests(unittest.TestCase):
                 if args[2].endswith("landing.tar.gz"):
                     raise OSError("fixture upload failure")
             put.side_effect = interrupted
-            with self.assertRaises(OSError):
+            with self.assertRaises(SystemExit) as cm:
                 release.publish(directory, self.release_id)
+            self.assertEqual(str(cm.exception), "S3 upload failed")
             self.assertFalse(any(call.args[2].endswith("publication.json") for call in put.call_args_list))
 
             put.reset_mock(side_effect=True)
@@ -107,6 +109,74 @@ class PublicationTests(unittest.TestCase):
                 (release.PRIVATE_BUCKET, f"candidates/{self.release_id}/landing.tar.gz"),
                 (release.PRIVATE_BUCKET, f"candidates/{self.release_id}/publication.json"),
             ])
+
+    def test_oidc_token_request_failure_is_sanitized(self):
+        account = "123456789012"
+        env = {
+            "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_REPOSITORY": "raziquehasan/CloudPilot", "PUBLISH_PERMISSIONS_VERIFIED": "true",
+            "GITHUB_SHA": "a" * 40, "GITHUB_RUN_ID": "2", "GITHUB_RUN_ATTEMPT": "1",
+            "S3_OWNER_ACCOUNT": account, "PUBLISH_ROLE_ARN": f"arn:aws:iam::{account}:role/CloudPilotPublicPublisher",
+            "ACTIONS_ID_TOKEN_REQUEST_URL": "https://token.example.test", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "fixture",
+        }
+        with tempfile.TemporaryDirectory() as temp, patch.dict(release.os.environ, env), \
+             patch.object(release, "urlopen") as oidc:
+            directory = Path(temp)
+            (directory / "static").mkdir()
+            asset = directory / "static" / "app.js"
+            asset.write_bytes(b"console.log(1);")
+            _make_landing_tar(directory, self.release_id)
+            marker = directory / "publication.json"
+            marker.write_text(json.dumps(release.publication(directory, self.release_id)))
+            oidc.side_effect = OSError("network unreachable")
+            with self.assertRaises(SystemExit) as cm:
+                release.publish(directory, self.release_id)
+            self.assertEqual(str(cm.exception), "OIDC token request failed")
+            oidc.assert_called_once()
+
+    def test_sts_role_assumption_failure_is_sanitized(self):
+        account = "123456789012"
+        env = {
+            "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_REPOSITORY": "raziquehasan/CloudPilot", "PUBLISH_PERMISSIONS_VERIFIED": "true",
+            "GITHUB_SHA": "a" * 40, "GITHUB_RUN_ID": "2", "GITHUB_RUN_ATTEMPT": "1",
+            "S3_OWNER_ACCOUNT": account, "PUBLISH_ROLE_ARN": f"arn:aws:iam::{account}:role/CloudPilotPublicPublisher",
+            "ACTIONS_ID_TOKEN_REQUEST_URL": "https://token.example.test", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "fixture",
+        }
+        with tempfile.TemporaryDirectory() as temp, patch.dict(release.os.environ, env), \
+             patch.object(release, "urlopen") as oidc, patch.object(release, "command") as cli:
+            directory = Path(temp)
+            (directory / "static").mkdir()
+            asset = directory / "static" / "app.js"
+            asset.write_bytes(b"console.log(1);")
+            _make_landing_tar(directory, self.release_id)
+            marker = directory / "publication.json"
+            marker.write_text(json.dumps(release.publication(directory, self.release_id)))
+            oidc.return_value.__enter__.return_value = Mock(read=lambda: '{"value":"fixture"}')
+            cli.side_effect = subprocess.CalledProcessError(1, ["aws", "sts", "assume-role-with-web-identity"])
+            with self.assertRaises(SystemExit) as cm:
+                release.publish(directory, self.release_id)
+            self.assertEqual(str(cm.exception), "STS role assumption failed")
+
+    def test_missing_oidc_env_var_is_sanitized(self):
+        account = "123456789012"
+        env = {
+            "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_REPOSITORY": "raziquehasan/CloudPilot", "PUBLISH_PERMISSIONS_VERIFIED": "true",
+            "GITHUB_SHA": "a" * 40, "GITHUB_RUN_ID": "2", "GITHUB_RUN_ATTEMPT": "1",
+            "S3_OWNER_ACCOUNT": account, "PUBLISH_ROLE_ARN": f"arn:aws:iam::{account}:role/CloudPilotPublicPublisher",
+        }
+        with tempfile.TemporaryDirectory() as temp, patch.dict(release.os.environ, env, clear=True):
+            directory = Path(temp)
+            (directory / "static").mkdir()
+            asset = directory / "static" / "app.js"
+            asset.write_bytes(b"console.log(1);")
+            _make_landing_tar(directory, self.release_id)
+            marker = directory / "publication.json"
+            marker.write_text(json.dumps(release.publication(directory, self.release_id)))
+            with self.assertRaises(SystemExit) as cm:
+                release.publish(directory, self.release_id)
+            self.assertEqual(str(cm.exception), "OIDC token request failed")
 
 
 if __name__ == "__main__":
