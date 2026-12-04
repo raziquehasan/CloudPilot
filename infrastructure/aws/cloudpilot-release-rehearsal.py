@@ -53,8 +53,10 @@ def prop(unit, key):
     return command("systemctl", "show", "--value", "-p", key, unit).stdout.strip()
 
 
-def response(url, body=None, cookie=None, origin="http://localhost:3100"):
-    headers = {"Origin": origin}
+def response(url, body=None, cookie=None, origin=None):
+    headers = {}
+    if origin is not None:
+        headers["Origin"] = origin
     if body is not None:
         headers["Content-Type"] = "application/json"
     if cookie:
@@ -67,13 +69,15 @@ def response(url, body=None, cookie=None, origin="http://localhost:3100"):
 
 
 def ready(root):
+    def healthy(url):
+        with response(url) as result:
+            return result.status == 200
+
     assert all(prop(unit, "WorkingDirectory") == str(root) and prop(unit, "ActiveState") == "active"
                for unit in UNITS)
-    canonical = CONSOLE and root == NEW
-    api, web = (8101, 3101) if canonical else (8000, 3000)
-    origin = "https://getcloudpilot.in" if canonical else "http://localhost:3100"
+    api, web = (8101, 3101) if CONSOLE and root == NEW else (8000, 3000)
     for url in (f"http://127.0.0.1:{api}/api/v1/health/ready", f"http://127.0.0.1:{web}/login"):
-        eventually(lambda: response(url, origin=origin).status == 200)
+        eventually(lambda: healthy(url))
     invocation = prop(UNITS[-1], "InvocationID")
     eventually(lambda: "CloudPilot worker startup completed" in
                command("journalctl", "--no-pager", "-o", "cat", f"_SYSTEMD_INVOCATION_ID={invocation}").stdout)
@@ -89,6 +93,10 @@ def smoke(root, scratch):
         assert response(f"http://127.0.0.1:{web}/assistant-preview").status == 404
     base = f"http://127.0.0.1:{api}/api/v1/auth"
     if console_target:
+        health = f"http://127.0.0.1:{api}/api/v1/health/ready"
+        with response(health, origin="http://localhost:3100") as forbidden:
+            assert forbidden.status == 403 and json.load(forbidden)["error"]["code"] == "CORS_ORIGIN_FORBIDDEN"
+
         class LocalRedirect(HTTPRedirectHandler):
             def redirect_request(self, *_args):
                 return None
@@ -112,6 +120,7 @@ def smoke(root, scratch):
         assert response(f"{base}/register", dict(credentials, name="Release fixture"), origin=origin).status == 201
     with response(f"{base}/login", credentials, origin=origin) as login:
         assert login.status == 200
+        assert login.headers["Access-Control-Allow-Origin"] == origin
         assert login.headers["Access-Control-Allow-Credentials"] == "true"
         cookie_name = "__Host-cloudpilot_session=" if console_target else "cloudpilot_session="
         session = next(value for value in login.headers.get_all("Set-Cookie") if value.startswith(cookie_name))
