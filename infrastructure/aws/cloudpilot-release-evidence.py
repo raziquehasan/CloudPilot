@@ -27,7 +27,7 @@ PG_PASS = Path("/etc/cloudpilot/release-0a4afa1-observer.pgpass")
 CONSOLE = False
 CONSOLE_INPUTS = Path("/etc/cloudpilot/release-7403edc")
 REHEARSAL_MARKER = Path("/run")
-MODES = ("preflight", "deploy", "rollback")
+MODES = ("preflight", "deploy", "resume", "rollback")
 DRAIN = ("queue-drain", "database-outbox-drain", "recovery-drain")
 GATES = (
     "release-provenance", "effective-flags", "identity-permissions",
@@ -800,7 +800,7 @@ def console_firewall(mode, scope):
     if rehearsal_run_id() is not None:
         firewall_check(mode)
         return ()
-    identities = verify_service_network_and_identities(allow_stopped=mode == "rollback")
+    identities = verify_service_network_and_identities(allow_stopped=mode in ("rollback", "resume"))
     nft_policy(json.loads(run(["nft", "-j", "-n", "list", "table", "inet", "cloudpilot_metadata"])), identities["api"])
     nft_hook_reachability(json.loads(run(["nft", "-j", "-n", "list", "ruleset"])))
     docker_forwarding(run(["iptables-save", "-c"]))
@@ -842,7 +842,11 @@ def console_effective_flags(mode, scope):
         invocation = unit_property(unit, "InvocationID")
         require(unit_property(unit, "NeedDaemonReload") == "no"
                 and root in ("/home/ubuntu/CloudPilot", "/home/ubuntu/cloudpilot-releases/7403edc")
-                and (mode == "rollback" or root == "/home/ubuntu/CloudPilot"), "unapproved-unit-configuration")
+                and (
+                    mode == "rollback"
+                    or (mode == "resume" and root == "/home/ubuntu/cloudpilot-releases/7403edc")
+                    or (mode in ("preflight", "deploy") and root == "/home/ubuntu/CloudPilot")
+                ), "unapproved-unit-configuration")
         if state == "active":
             require(re.fullmatch(UID, pid), "unverified-service-process")
             values = dict(entry.decode().split("=", 1) for entry in
@@ -851,7 +855,7 @@ def console_effective_flags(mode, scope):
                 expected = {"api": api, "web": web, "worker": {}}[role]
                 require(all(values.get(key) == value for key, value in expected.items()), "console-process-configuration-mismatch")
         else:
-            require(mode == "rollback" and state in {"failed", "inactive"} and pid == "0",
+            require(mode in ("rollback", "resume") and state in {"failed", "inactive"} and pid == "0",
                     "unverified-service-process")
             # No stopped process can submit. The runner independently compares
             # the recorded full unit fingerprints before starting rollback units.
@@ -881,6 +885,7 @@ def console_effective_flags(mode, scope):
 
 
 def collect(mode, gate, write):
+    require(mode != "resume" or CONSOLE, "resume-requires-console")
     require(os.geteuid() == 0, "root-required")
     if CONSOLE and gate in ("dependency-health", "metadata-firewall", "effective-flags"):
         identity = scope_identity()

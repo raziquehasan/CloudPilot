@@ -393,15 +393,65 @@ if console == "yes":
 }
 
 verify_console_listener() {
-  local unit=$1 pid port bind
+  local unit=$1 port group invocation bind
   case $unit in
     cloudpilot-api.service) port=8101 ;;
     cloudpilot-web.service) port=3101 ;;
     *) return 0 ;;
   esac
-  pid=$(property "$unit" MainPID) || return 1
+
+  [[ $(property "$unit" ActiveState) == active ]] || return 1
+
+  group=$(property "$unit" ControlGroup) || return 1
+  invocation=$(property "$unit" InvocationID) || return 1
+
+  [[ $group == "/system.slice/$unit" ]] || return 1
+  [[ $invocation =~ ^[0-9a-f]{32}$ ]] || return 1
+
   bind=$(bounded 5s ss -Hlnpt "sport = :$port") || return 1
-  [[ $pid =~ ^[1-9][0-9]*$ && $bind != *$'\n'* && $bind =~ [[:space:]]127\.0\.0\.1:${port}[[:space:]] && $bind == *"pid=$pid,"* ]]
+
+  bounded 8s python3 -I -c '
+import re
+import sys
+from pathlib import Path
+
+group, port, output = sys.argv[1:]
+lines = output.splitlines()
+
+if len(lines) != 1:
+    sys.exit(1)
+
+fields = lines[0].split(None, 5)
+
+if len(fields) != 6 or fields[0] != "LISTEN":
+    sys.exit(1)
+
+if fields[3] != f"127.0.0.1:{port}":
+    sys.exit(1)
+
+owners = fields[5]
+if not re.fullmatch(
+    r"users:\(\(\"[^\"\r\n]+\",pid=[1-9][0-9]*,fd=[0-9]+\)"
+    r"(?:,\(\"[^\"\r\n]+\",pid=[1-9][0-9]*,fd=[0-9]+\))*\)",
+    owners
+):
+    sys.exit(1)
+
+pids = re.findall(r",pid=([1-9][0-9]*),fd=", owners)
+if not pids:
+    sys.exit(1)
+
+for pid in set(pids):
+    path = Path("/proc") / pid / "cgroup"
+    if f"0::{group}" not in path.read_text().splitlines():
+        sys.exit(1)
+' "$group" "$port" "$bind" || return 1
+
+  [[ $(property "$unit" ActiveState) == active &&
+     $(property "$unit" ControlGroup) == "$group" &&
+     $(property "$unit" InvocationID) == "$invocation" ]] || return 1
+
+  [[ $(bounded 5s ss -Hlnpt "sport = :$port") == "$bind" ]]
 }
 
 check_stage() {
@@ -525,8 +575,21 @@ start_units() {
       verify_console_listener "$unit" || fail
     fi
   done
-  no_jobs || fail
-  for unit in "${units[@]}"; do live_unit "$unit" "$root" || fail; done
+  step=start-postconditions-systemd-jobs
+  local attempt
+  for ((attempt=1; attempt<=15; attempt++)); do
+    if no_jobs; then break; fi
+    sleep 1
+  done
+  if ! no_jobs; then
+    ctl list-jobs --no-legend --plain >&2 || true
+    fail
+  fi
+
+  for unit in "${units[@]}"; do
+    step="start-postconditions-live $unit"
+    live_unit "$unit" "$root" || fail
+  done
 }
 
 verify_config() {
@@ -591,8 +654,8 @@ if [[ ${1:-} == --console ]]; then
 fi
 
 case ${1:-} in
-  --help) printf 'Usage: cloudpilot-release.sh [--console] {preflight|deploy|rollback}\n'; exit 0 ;;
-  preflight|deploy|rollback) mode=$1 ;;
+  --help) printf 'Usage: cloudpilot-release.sh [--console] {preflight|deploy|resume|rollback}\n'; exit 0 ;;
+  preflight|deploy|resume|rollback) mode=$1 ;;
   *) fail ;;
 esac
 [[ $# == 1 && $EUID == 0 ]] || fail
@@ -610,7 +673,7 @@ docker_invocation=$(property docker.service InvocationID)
 firewall_invocation=$(property cloudpilot-metadata-early.service InvocationID)
 [[ $docker_invocation =~ ^[0-9a-f]{32}$ && $firewall_invocation =~ ^[0-9a-f]{32}$ ]] || fail
 
-if [[ $mode != rollback ]]; then
+if [[ $mode != rollback && $mode != resume ]]; then
   step=release-preconditions
   [[ ! -e $state && ! -L $state ]] || fail
   check_evidence release
@@ -690,6 +753,105 @@ if [[ $mode != rollback ]]; then
   no_jobs || fail
   dependencies_unchanged || fail
   printf 'Staged release verified. Keep the transaction directory for rollback. Reopen submissions only as approved.\n'
+elif [[ $mode == resume ]]; then
+  transaction=yes
+  step=resume-preconditions
+  [[ $console == yes ]] || fail
+  [[ ! -e $state/rollback-verified && ! -L $state/rollback-verified ]] || fail
+  check_state
+
+  for marker in interruption-started migration-started migration-verified; do
+    private_input "$state/$marker" || fail
+  done
+
+  step=resume-dependency-continuity
+  [[ $(<"$state/docker-invocation") == "$docker_invocation" &&
+     $(<"$state/firewall-invocation") == "$firewall_invocation" ]] || fail
+
+  dependencies_unchanged || fail
+  no_jobs || fail
+
+  step=resume-override-integrity
+  for unit in "${units[@]}"; do
+    path=$(override "$unit")
+    [[ -f $path && ! -L $path &&
+       $path -ef $(dropin_record "$unit") ]] || fail
+  done
+
+  verify_config "$new"
+
+  step=resume-artifacts
+  verify_artifacts
+
+  step=resume-migration
+  migration closed || fail
+
+  step=resume-existing-services
+  for unit in "${start_order[@]}"; do
+    case $(property "$unit" ActiveState) in
+      active)
+        live_unit "$unit" "$new" || fail
+        verify_disabled_features "$unit" || fail
+        verify_console_listener "$unit" || fail
+        ;;
+      inactive|failed)
+        [[ $(property "$unit" MainPID) == 0 ]] || fail
+        empty_cgroup "$(property "$unit" ControlGroup)" || fail
+        ;;
+      *) fail ;;
+    esac
+  done
+
+  ask "RESUME-$release_tag-VERIFIED" 'Confirm reviewed recovery evidence and continued submission isolation.'
+
+  check_state
+  check_evidence release
+  check_evidence drain
+  dependencies_unchanged || fail
+  no_jobs || fail
+
+  for unit in "${start_order[@]}"; do
+    step="resume-start $unit"
+    dependencies_unchanged || fail
+    case $(property "$unit" ActiveState) in
+      active) ;;
+      inactive|failed)
+        bounded 150s systemctl --job-mode=fail start "$unit" >/dev/null
+        ;;
+      *) fail ;;
+    esac
+
+    live_unit "$unit" "$new" || fail
+    verify_disabled_features "$unit" || fail
+
+    step="resume-readiness $unit"
+    case $unit in
+      cloudpilot-api.service)
+        wait_health "http://127.0.0.1:8101/api/v1/health/ready" || fail ;;
+      cloudpilot-web.service)
+        wait_health "http://127.0.0.1:3101/" || fail ;;
+    esac
+
+    step="resume-listener $unit"
+    verify_console_listener "$unit" || fail
+  done
+
+  step=resume-postconditions
+  migration closed || fail
+  no_jobs || fail
+  dependencies_unchanged || fail
+
+  ask "HEALTH-$release_tag-VERIFIED" 'Confirm private post-start worker, dependency, flag, firewall and workload evidence.'
+
+  for unit in "${units[@]}"; do
+    live_unit "$unit" "$new" || fail
+    verify_disabled_features "$unit" || fail
+    verify_console_listener "$unit" || fail
+  done
+
+  no_jobs || fail
+  dependencies_unchanged || fail
+  printf 'Resumed release verified. Keep submissions blocked until approved.\n'
 else
   step=rollback-preconditions
   [[ ! -e $state/rollback-verified && ! -L $state/rollback-verified ]] || fail
