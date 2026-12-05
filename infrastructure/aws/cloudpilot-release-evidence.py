@@ -739,7 +739,7 @@ def verify_docker_egress_nat(container_pid):
 def firewall_check(mode="preflight"):
     require(mode in MODES, "invalid-evidence-mode")
     require(rehearsal_run_id() is not None, "firewall-topology-review-required")
-    identities = verify_service_network_and_identities(allow_stopped=mode == "rollback")
+    identities = verify_service_network_and_identities(allow_stopped=mode in ("rollback", "resume"))
     nft_policy(json.loads(run(["nft", "-j", "-n", "list", "table", "inet", "cloudpilot_metadata"])),
                identities["api"])
     nft_hook_reachability(json.loads(run(["nft", "-j", "-n", "list", "ruleset"])))
