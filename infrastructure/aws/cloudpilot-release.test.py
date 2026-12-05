@@ -18,6 +18,9 @@ API, WEB, WORKER = ("cloudpilot-" + role + ".service" for role in ("api", "web",
 FIXTURE = r"""
 ask() {
   [[ $fault != authorization-denied || $1 != RECOVER-MIGRATION-* ]] || fail
+  if [[ $1 == RESUME-* && $fault == database-changed-after-authorization ]]; then
+    touch "$sandbox/database-changed"
+  fi
 }
 check_stage() { :; }
 verify_artifacts() { [[ $fault != invalid-app-signature ]] || fail; }
@@ -38,6 +41,7 @@ verify_hosting_gateway() {
 input_fingerprints() { printf 'approved-inputs\n'; }
 migration() {
   printf 'migration %s\n' "$1" >>"$sandbox/log"
+  if [[ $1 == closed && -e $sandbox/database-changed ]]; then return 1; fi
   [[ $fault != "migration:$1" ]]
 }
 git_read() { printf '%s\n' "$old_sha"; }
@@ -70,6 +74,7 @@ ctl() {
   [[ $1 == daemon-reload ]] || return 1
   printf 'reload\n' >>"$sandbox/log"
   [[ $fault != reload ]] || return 1
+  if [[ $fault == database-changed-after-overrides ]]; then touch "$sandbox/database-changed"; fi
   local unit
   for unit in "${units[@]}"; do
     if [[ -e $(override "$unit") ]]; then
@@ -82,6 +87,9 @@ ctl() {
 bounded() {
   shift
   case $1 in
+    python3)
+      [[ ${!#} == recovery-scope ]] || return 1
+      cat "$sandbox/approved-scope" ;;
     busctl)
       python3 -I "$sandbox/bus.py" "$2" "${@:3}" ;;
     systemctl)
@@ -233,6 +241,7 @@ class ReleaseTests(unittest.TestCase):
 
     def enable_phase6(self):
         self.phase6 = True
+        (self.root / "approved-scope").write_text(f"fixture-1 {'a' * 64}\n")
         for role in ("api", "web", "worker"):
             (self.root / f"{role}.env").write_text("# fixture overlay\n")
         script = self.script.read_text()
@@ -244,6 +253,9 @@ class ReleaseTests(unittest.TestCase):
                      "metadata-firewall", "submission-barrier", "queue-drain", "database-outbox-drain",
                      "recovery-drain"):
             record = self.evidence / f"{gate}.json"
+            binding = {"dependency_binding": "a" * 64} if self.phase6 and mode in {
+                "recover-migration", "resume", "rollback"
+            } else {}
             record.write_text(json.dumps(dict(
                 gate=gate, mode=mode, verdict="pass", reference="fixture-1",
                 source="operator-attestation" if gate == attestation_gate else "observer",
@@ -252,6 +264,7 @@ class ReleaseTests(unittest.TestCase):
                 new_sha=re.search(r"new_sha=(\w+)", SCRIPT)[1],
                 boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                 docker_invocation=f"{1:032}", firewall_invocation=f"{1:032}",
+                **binding,
             )))
             record.chmod(0o600)
 
@@ -359,6 +372,52 @@ class ReleaseTests(unittest.TestCase):
         (self.state / "inputs.sha256").write_text("modified inputs\n")
         self.release("recover-migration", failure="verify-transaction")
         self.assertFalse((self.state / "migration-verified").exists())
+
+    def test_phase6_recovery_requires_the_approved_reference_and_current_binding(self):
+        self.enable_phase6()
+        self.release("deploy", "migration:deploy", "migration-apply")
+        gate = self.evidence / "queue-drain.json"
+        for key, value in (("reference", "other-review"), ("reference", None),
+                           ("dependency_binding", "b" * 64), ("dependency_binding", None)):
+            with self.subTest(key=key, value=value):
+                self.evidence_for("recover-migration")
+                record = json.loads(gate.read_text())
+                if value is None:
+                    del record[key]
+                else:
+                    record[key] = value
+                gate.write_text(json.dumps(record))
+                self.release("recover-migration", failure="evidence-queue-drain", prepare_evidence=False)
+                self.assertFalse((self.state / "migration-verified").exists())
+        (self.root / "approved-scope").write_text("\n")
+        self.release("recover-migration", failure="evidence-recovery-scope")
+
+    def test_phase6_resume_refuses_database_change_after_authorization_with_existing_overrides(self):
+        self.enable_phase6()
+        self.release("deploy", "start:" + API, f"start {API}")
+        self.assertTrue(all(self.override(unit).is_file() for unit in (API, WEB, WORKER)))
+        (self.root / "log").write_text("")
+        self.release("resume", "database-changed-after-authorization", "resume-authorized-migration")
+        self.assertNotIn("start cloudpilot-", (self.root / "log").read_text())
+
+    def test_phase6_resume_rechecks_database_after_installing_recovered_overrides(self):
+        self.enable_phase6()
+        self.release("deploy", "migration:deploy", "migration-apply")
+        self.release("recover-migration")
+        (self.root / "log").write_text("")
+        self.release("resume", "database-changed-after-overrides", "resume-prestart-migration")
+        self.assertIn("reload", (self.root / "log").read_text())
+        self.assertNotIn("start cloudpilot-", (self.root / "log").read_text())
+
+    def test_phase6_rollback_refuses_changed_inputs_and_invalid_candidate_before_migration(self):
+        self.enable_phase6()
+        self.release("deploy")
+        (self.root / "log").write_text("")
+        self.release("rollback", "invalid-app-signature", "rollback-artifacts")
+        self.assertEqual((self.root / "log").read_text(), "")
+        (self.state / "inputs.sha256").write_text("changed-inputs\n")
+        self.release("rollback", failure="verify-transaction")
+        self.assertTrue(all(self.override(unit).is_file() for unit in (API, WEB, WORKER)))
 
     def assert_restored(self):
         self.assertTrue((self.state / "rollback-verified").is_file())

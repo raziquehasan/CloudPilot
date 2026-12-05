@@ -3,6 +3,7 @@
 import argparse
 import configparser
 from contextlib import contextmanager
+import hashlib
 import ipaddress
 import json
 import os
@@ -16,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 OLD = "b41e226c7605e6431f2116c01ad250b690537789"
 NEW = "0a4afa180bb5a4481548b619606fac031800b4b0"
@@ -39,6 +40,7 @@ GATES = (
 )
 REFER = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
 UID = r"[1-9][0-9]*"
+DEPENDENCY_ENV = {"DATABASE_URL", "REDIS_URL", "QUEUE_PREFIX"}
 QUEUES = ("deployment", "build", "runtime", "rollback", "diagnostic")
 STATES = {
     "active": ("LLEN", "active"), "waiting": ("LLEN", "wait"),
@@ -186,18 +188,22 @@ def scope_identity():
     return identity
 
 
-def evidence(gate, mode, identity, reference, observed_at):
-    return dict(gate=gate, mode=mode, old_sha=OLD, new_sha=NEW, **identity,
-                observed_at=observed_at, verdict="pass", source="observer", reference=reference)
+def evidence(gate, mode, identity, reference, observed_at, binding=None):
+    record = dict(gate=gate, mode=mode, old_sha=OLD, new_sha=NEW, **identity,
+                  observed_at=observed_at, verdict="pass", source="observer", reference=reference)
+    if PHASE6 and mode in STOPPED_MODES:
+        require(isinstance(binding, str) and re.fullmatch(r"[a-f0-9]{64}", binding), "invalid-dependency-binding")
+        record["dependency_binding"] = binding
+    return record
 
 
-def validate_record(record, gate, mode, identity, now):
+def validate_record(record, gate, mode, identity, now, binding=None):
     reference = record.get("reference")
     require(isinstance(reference, str) and re.fullmatch(REFER, reference), "invalid-reference")
     timestamp = record.get("observed_at")
     require(type(timestamp) is int and 0 <= now - timestamp <= (120 if gate in DRAIN else 900),
             "stale-evidence")
-    expected = evidence(gate, mode, identity, reference, timestamp)
+    expected = evidence(gate, mode, identity, reference, timestamp, binding)
     if gate in ("release-provenance", "identity-permissions", "submission-barrier"):
         if record.get("source") == "operator-attestation":
             expected["source"] = "operator-attestation"
@@ -221,10 +227,10 @@ def locked_directory(path):
         os.close(fd)
 
 
-def publish(path, record, identity):
+def publish(path, record, identity, binding=None):
     gate, mode = record["gate"], record["mode"]
     now = time.time()
-    validate_record(record, gate, mode, identity, now)
+    validate_record(record, gate, mode, identity, now, binding)
     with locked_directory(path) as fd:
         target = f"{gate}.json"
         pinned_path = Path(f"/proc/self/fd/{fd}")
@@ -236,7 +242,7 @@ def publish(path, record, identity):
             # Refuse conflicting scope even after it expires. Operators retain
             # the previous session's evidence before explicitly switching scope.
             validate_record(previous, gate, mode, identity, previous.get("observed_at")
-                            if type(previous.get("observed_at")) is int else now)
+                            if type(previous.get("observed_at")) is int else now, binding)
             require(previous["reference"] == record["reference"]
                     and previous["observed_at"] <= record["observed_at"], "conflicting-evidence")
         name = None
@@ -267,7 +273,7 @@ def load_scope(identity, mode, gate):
     require(isinstance(reference, str) and re.fullmatch(REFER, reference), "invalid-reference")
     interval = scope.get("interval_seconds")
     require(type(interval) is int and 1 <= interval <= 90, "unverified-observation-interval")
-    if gate in ("queue-drain", "dependency-health"):
+    if gate in ("queue-drain", "dependency-health") or (PHASE6 and mode in STOPPED_MODES):
         require(type(scope.get("redis_port")) is int and 1 <= scope["redis_port"] <= 65535
                 and type(scope.get("redis_db")) is int and 0 <= scope["redis_db"] <= 2147483647
                 and isinstance(scope.get("redis_prefix"), str)
@@ -350,15 +356,38 @@ def postgres_environment(target):
             "PGUSER": target["user"], "PGPASSFILE": str(pg_pass_path()), "PGCONNECT_TIMEOUT": "3"}
 
 
+def migration_target(observer):
+    target = secure_json(CONSOLE_INPUTS / "migration.json")
+    require(observer["host"] == "127.0.0.1"
+            and type(target.get("port")) is int
+            and (int(observer["port"]), observer["dbname"]) == (target["port"], target.get("database")),
+            "observer-migration-target-mismatch")
+    require(all(type(target.get(key)) is int and target[key] > 0 for key in ("system_identifier", "database_oid")),
+            "invalid-observer-database-pin")
+    require(all(isinstance(target.get(key), str) and re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_-]{0,62}", target[key])
+                for key in ("api_db_role", "worker_db_role")), "invalid-observer-application-role")
+    return target
+
+
 def postgres(sql):
     target = postgres_target()
     prologue = """BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL statement_timeout = '3000ms';
 SET LOCAL lock_timeout = '1000ms';
 SET LOCAL row_security = off;
+SET LOCAL search_path = pg_catalog;
 SELECT 'primary', CASE WHEN pg_is_in_recovery() THEN 0 ELSE 1 END;
 """
     prologue += f"""SELECT 'observer', CASE WHEN current_user = '{target["user"]}' THEN 1 ELSE 0 END;
+"""
+    if PHASE6:
+        pinned = migration_target(target)
+        prologue += f"""
+SELECT 'pinned_database', CASE WHEN current_database() = '{pinned["database"]}'
+  AND session_user = current_user
+  AND (SELECT oid FROM pg_database WHERE datname = current_database()) = {pinned["database_oid"]}
+  AND (SELECT system_identifier FROM pg_control_system()) = {pinned["system_identifier"]}
+  THEN 1 ELSE 0 END;
 """
     output = run(["psql", "-X", "-w", "-q", "-A", "-t", "-F", "|", "-v", "ON_ERROR_STOP=1"],
                  prologue + sql + "\nCOMMIT;\n",
@@ -371,6 +400,8 @@ SELECT 'primary', CASE WHEN pg_is_in_recovery() THEN 0 ELSE 1 END;
         rows[key] = int(count)
     require(rows.pop("primary", 0) == 1, "database-replica-or-unknown")
     require(rows.pop("observer", 0) == 1, "database-observer-identity-mismatch")
+    if PHASE6:
+        require(rows.pop("pinned_database", 0) == 1, "observer-database-identity-mismatch")
     return rows
 
 
@@ -868,6 +899,106 @@ def console_firewall(mode, scope):
     return containers
 
 
+def unit_dependency_environment(unit):
+    service = "org.freedesktop.systemd1"
+    name = unit.replace("-", "_2d").replace(".", "_2e")
+    reply = json.loads(run(["busctl", "--system", "--json=short", "call", service, f"/org/freedesktop/systemd1/unit/{name}",
+                            "org.freedesktop.DBus.Properties", "GetAll", "s", f"{service}.Service"]))
+    require(reply["type"] == "a{sv}" and len(reply["data"]) == 1, "invalid-service-environment")
+    properties = reply["data"][0]
+
+    def value(key, signature):
+        require(properties[key]["type"] == signature, "invalid-service-environment")
+        return properties[key]["data"]
+
+    require(value("PAMName", "s") == ""
+            and not DEPENDENCY_ENV.intersection(value("PassEnvironment", "as"))
+            and not DEPENDENCY_ENV.intersection(entry.split("=", 1)[0] for entry in value("UnsetEnvironment", "as")),
+            "ambiguous-service-dependency-environment")
+    values = {}
+    for entry in value("Environment", "as"):
+        key, _, configured = entry.partition("=")
+        if key in DEPENDENCY_ENV:
+            require(key not in values, "ambiguous-service-dependency-environment")
+            values[key] = configured
+    for path, optional in value("EnvironmentFiles", "a(sb)"):
+        require(re.fullmatch(r"/[A-Za-z0-9_./-]+", path) and ".." not in Path(path).parts,
+                "invalid-service-environment-file")
+        try:
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+                info = os.fstat(file.fileno())
+                require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+                        "unsafe-service-environment-file")
+                raw = file.read(1_048_577)
+        except FileNotFoundError:
+            require(optional, "missing-service-environment-file")
+            continue
+        require(len(raw) <= 1_048_576, "oversized-service-environment-file")
+        assigned = set()
+        # Use the same restricted assignment syntax as the runner's unit fingerprints.
+        for line in raw.decode("utf-8").split("\n"):
+            line = line.removesuffix("\r")
+            if not line or line.startswith("#"):
+                continue
+            entry = re.fullmatch(r"([A-Za-z_][A-Za-z_0-9]*)=([A-Za-z0-9_.,:/@%+?&=~-]*)", line)
+            require(entry is not None, "ambiguous-service-environment-file")
+            key, configured = entry.groups()
+            if key in DEPENDENCY_ENV:
+                require(key not in assigned, "ambiguous-service-dependency-environment")
+                assigned.add(key)
+                values[key] = configured
+    return values
+
+
+def check_application_dependencies(values, role, target, scope):
+    require(DEPENDENCY_ENV <= values.keys(), "missing-service-dependency-configuration")
+    database = urlsplit(values["DATABASE_URL"])
+    redis = urlsplit(values["REDIS_URL"])
+    query = parse_qsl(database.query, keep_blank_values=True, strict_parsing=True)
+    names = [key.lower() for key, _ in query]
+    require(database.scheme in {"postgres", "postgresql"} and database.hostname == "127.0.0.1"
+            and (database.port if database.port is not None else 5432) == target["port"]
+            and unquote(database.path) == "/" + target["database"] and not database.fragment
+            and unquote(database.username or "") == target[f"{role}_db_role"]
+            and len(names) == len(set(names))
+            and not set(names) & {"host", "hostaddr", "port", "database", "dbname", "user", "service", "options"}
+            and all(value == "public" for key, value in query if key.lower() == "schema"),
+            "application-database-target-mismatch")
+    require(redis.scheme == "redis" and redis.hostname == "127.0.0.1"
+            and (redis.port if redis.port is not None else 6379) == scope["redis_port"]
+            and redis.path == f'/{scope["redis_db"]}' and not redis.query and not redis.fragment
+            and values["QUEUE_PREFIX"] == scope["redis_prefix"], "application-redis-target-mismatch")
+
+
+def recovery_binding(mode, scope):
+    if not PHASE6 or mode not in STOPPED_MODES:
+        return None
+    observer = postgres_target()
+    target = migration_target(observer)
+    for role in ("api", "worker"):
+        unit = f"cloudpilot-{role}.service"
+        state = unit_property(unit, "ActiveState")
+        pid = unit_property(unit, "MainPID")
+        invocation = unit_property(unit, "InvocationID")
+        require(unit_property(unit, "NeedDaemonReload") == "no", "unapproved-unit-configuration")
+        if state == "active":
+            require(re.fullmatch(UID, pid), "unverified-service-process")
+            values = dict(entry.decode().split("=", 1) for entry in
+                          Path(f"/proc/{pid}/environ").read_bytes().split(b"\0") if entry)
+            check_application_dependencies(values, role, target, scope)
+        else:
+            require(state in {"inactive", "failed"} and pid == "0", "unverified-service-process")
+        check_application_dependencies(unit_dependency_environment(unit), role, target, scope)
+        require(unit_property(unit, "MainPID") == pid and unit_property(unit, "ActiveState") == state
+                and unit_property(unit, "InvocationID") == invocation,
+                "service-process-changed")
+    # Only target identifiers enter the digest. Credentials stay in their original inputs.
+    addresses = ("127.0.0.1", target["port"], target["database"], target["database_oid"], target["system_identifier"],
+                 observer["user"], target["api_db_role"], target["worker_db_role"],
+                 "127.0.0.1", scope["redis_port"], scope["redis_db"], scope["redis_prefix"], scope["redis_username"])
+    return hashlib.sha256(json.dumps(addresses, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
 def console_effective_flags(mode, scope):
     config = runpy.run_path(str(Path(__file__).with_name("cloudpilot-release-console-config.py")))
     api, web = config["validate"](CONSOLE_INPUTS, NEW if PHASE6 else None)
@@ -938,14 +1069,17 @@ def collect(mode, gate, write):
     if CONSOLE and gate in ("dependency-health", "metadata-firewall", "effective-flags"):
         identity = scope_identity()
         scope = load_scope(identity, mode, "dependency-health")
+        binding = recovery_binding(mode, scope)
         observer = {"dependency-health": lambda: console_dependency_health(scope),
                     "metadata-firewall": lambda: console_firewall(mode, scope),
                     "effective-flags": lambda: console_effective_flags(mode, scope)}[gate]
         first = observer()
-        require(first == observer() and scope_identity() == identity and secure_json(scope_path()) == scope,
+        require(first == observer() and scope_identity() == identity and secure_json(scope_path()) == scope
+                and recovery_binding(mode, scope) == binding,
                 "observation-scope-changed")
         if write:
-            publish(evidence_directory(), evidence(gate, mode, identity, scope["reference"], int(time.time())), identity)
+            publish(evidence_directory(), evidence(gate, mode, identity, scope["reference"], int(time.time()), binding),
+                    identity, binding)
         return {"gate": gate, "verdict": "pass", "published": write}
     diagnostic = {"metadata-firewall": firewall_check, "identity-permissions": identity_check,
                   "dependency-health": dependency_check}.get(gate)
@@ -955,6 +1089,7 @@ def collect(mode, gate, write):
     require(mode != "preflight", "drain-requires-deploy-or-rollback")
     identity = scope_identity()
     scope = load_scope(identity, mode, gate)
+    binding = recovery_binding(mode, scope)
     observer = {"queue-drain": queue_counts, "database-outbox-drain": database_counts,
                 "recovery-drain": recovery_counts}[gate]
     if gate == "database-outbox-drain":
@@ -966,10 +1101,12 @@ def collect(mode, gate, write):
     observed_at = int(time.time())
     second = observer(scope)
     require(first == second, "unstable-drain-observation")
-    require(scope_identity() == identity and load_scope(identity, mode, gate) == scope,
+    require(scope_identity() == identity and load_scope(identity, mode, gate) == scope
+            and recovery_binding(mode, scope) == binding,
             "observation-scope-changed")
     if write:
-        publish(evidence_directory(), evidence(gate, mode, identity, scope["reference"], observed_at), identity)
+        publish(evidence_directory(), evidence(gate, mode, identity, scope["reference"], observed_at, binding),
+                identity, binding)
     return {"gate": gate, "verdict": "pass", "counts": second, "published": write}
 
 
@@ -980,20 +1117,33 @@ def attest(mode, gate):
             and (gate != "submission-barrier" or mode != "preflight"), "operator-attestation-not-allowed")
     identity = scope_identity()
     scope = load_scope(identity, mode, gate)
+    binding = recovery_binding(mode, scope)
     token = f"approve {gate} {scope['reference']}"
     print("Confirm the independently reviewed evidence for this pinned gate. Type " + token, file=sys.stderr)
-    require(input() == token and scope_identity() == identity and load_scope(identity, mode, gate) == scope,
+    require(input() == token and scope_identity() == identity and load_scope(identity, mode, gate) == scope
+            and recovery_binding(mode, scope) == binding,
             "operator-attestation-not-confirmed")
-    record = evidence(gate, mode, identity, scope["reference"], int(time.time()))
+    record = evidence(gate, mode, identity, scope["reference"], int(time.time()), binding)
     record["source"] = "operator-attestation"
-    publish(evidence_directory(), record, identity)
+    publish(evidence_directory(), record, identity, binding)
     return {"gate": gate, "verdict": "pass", "published": True, "source": "operator-attestation"}
+
+
+def recovery_scope(mode):
+    require(PHASE6 and mode in STOPPED_MODES and os.geteuid() == 0, "invalid-recovery-scope-query")
+    identity = scope_identity()
+    scope = load_scope(identity, mode, "dependency-health")
+    binding = recovery_binding(mode, scope)
+    postgres("")  # Validate the configured observer's actual primary and database, even for stored evidence.
+    require(scope_identity() == identity and load_scope(identity, mode, "dependency-health") == scope
+            and recovery_binding(mode, scope) == binding, "observation-scope-changed")
+    return scope["reference"], binding
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=MODES)
-    parser.add_argument("gate", choices=GATES)
+    parser.add_argument("gate", choices=(*GATES, "recovery-scope"))
     write = parser.add_mutually_exclusive_group()
     write.add_argument("--publish", action="store_true")
     write.add_argument("--attest", action="store_true")
@@ -1006,6 +1156,10 @@ def main():
             select_phase6(args.phase6)
         elif args.console:
             select_console()
+        if args.gate == "recovery-scope":
+            require(not args.publish and not args.attest, "invalid-recovery-scope-query")
+            print(*recovery_scope(args.mode))
+            return 0
         result = attest(args.mode, args.gate) if args.attest else collect(args.mode, args.gate, args.publish)
     except Refusal as error:
         print(json.dumps({"gate": args.gate, "verdict": "no-go", "reason": str(error)}))

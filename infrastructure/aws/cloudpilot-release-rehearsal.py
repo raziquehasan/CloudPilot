@@ -192,9 +192,10 @@ def fresh_evidence(mode, tool, scratch):
     scope_path = obs.scope_path()
     scope_path.write_text(json.dumps(scope))
     scope_path.chmod(0o600)
+    binding = obs.recovery_binding(mode, scope)
 
     def publish(gate):
-        obs.publish(directory, obs.evidence(gate, mode, identity, ref, int(time.time())), identity)
+        obs.publish(directory, obs.evidence(gate, mode, identity, ref, int(time.time()), binding), identity, binding)
 
     profile = ["--console-release-id", (INPUTS / "console-release-id").read_text().strip()] if CONSOLE else []
     command("python3", "-I", str(tool / "cloudpilot-release-verify.py"), "verify", str(NEW),

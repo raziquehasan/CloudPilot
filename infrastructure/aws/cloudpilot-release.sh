@@ -21,6 +21,7 @@ stop_order=(cloudpilot-web.service cloudpilot-api.service cloudpilot-worker.serv
 start_order=(cloudpilot-api.service cloudpilot-web.service cloudpilot-worker.service)
 step=initialization
 transaction=no
+approved_recovery_scope=
 
 fail() {
   printf 'NO-GO [%s%s]\n' "${mode:+$mode/}" "$step"  >&3
@@ -80,7 +81,7 @@ ask() {
 }
 
 check_evidence() {
-  local phase=$1 directory gate max_age
+  local phase=$1 directory gate max_age reference='' binding='' scope
   local -a gates
   directory=$(evidence_directory) || fail
   case $phase in
@@ -96,6 +97,14 @@ check_evidence() {
   esac
   step="evidence-directory"
   [[ -d $directory && ! -L $directory && $(stat -c "%u:%a" "$directory") == 0:700 ]] || fail
+  if [[ $phase6 == yes && $mode =~ ^(recover-migration|resume|rollback)$ ]]; then
+    step='evidence-recovery-scope'
+    scope=$(bounded 45s python3 -I "$toolkit/cloudpilot-release-evidence.py" --phase6 "$new_sha" "$mode" recovery-scope) || fail
+    [[ $scope =~ ^([A-Za-z0-9][A-Za-z0-9._-]{0,127})\ ([a-f0-9]{64})$ ]] || fail
+    reference=${BASH_REMATCH[1]} binding=${BASH_REMATCH[2]}
+    [[ -z $approved_recovery_scope || $scope == "$approved_recovery_scope" ]] || fail
+    approved_recovery_scope=$scope
+  fi
   for gate in "${gates[@]}"; do
     step="evidence-$gate"
     python3 -I -c '
@@ -106,7 +115,7 @@ import stat
 import sys
 import time
 
-path, gate, old_sha, new_sha, mode, max_age, docker_id, firewall_id = sys.argv[1:]
+path, gate, old_sha, new_sha, mode, max_age, docker_id, firewall_id, approved_reference, binding = sys.argv[1:]
 def unique_dict(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -126,6 +135,8 @@ with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as boot:
 expected = dict(gate=gate, old_sha=old_sha, new_sha=new_sha, mode=mode,
                 boot_id=boot_id, docker_invocation=docker_id, firewall_invocation=firewall_id,
                 verdict="pass")
+if approved_reference:
+    expected.update(reference=approved_reference, dependency_binding=binding)
 if set(record) != set(expected) | {"source", "observed_at", "reference"} or any(
         record.get(key) != value for key, value in expected.items()):
     sys.exit(1)
@@ -140,7 +151,7 @@ if type(timestamp) is not int or not 0 <= time.time() - timestamp <= int(max_age
 if not isinstance(reference, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", reference):
     sys.exit(1)
 ' "$directory/$gate.json" "$gate" "$old_sha" "$new_sha" "$mode" "$max_age" \
-      "$docker_invocation" "$firewall_invocation" || fail
+      "$docker_invocation" "$firewall_invocation" "$reference" "$binding" || fail
   done
 }
 
@@ -1002,6 +1013,8 @@ elif [[ $mode == resume ]]; then
   done
 
   ask "RESUME-$release_tag-VERIFIED" 'Confirm reviewed recovery evidence and continued submission isolation.'
+  step='resume-authorized-migration'
+  migration closed || fail
 
   check_state
   check_evidence release
@@ -1009,11 +1022,11 @@ elif [[ $mode == resume ]]; then
   dependencies_unchanged || fail
   no_jobs || fail
   if [[ $recovery_install == yes ]]; then
-    step='resume-reconciled-migration'
-    migration closed || fail
     install_recovered_overrides
   fi
 
+  step='resume-prestart-migration'
+  migration closed || fail
   for unit in "${start_order[@]}"; do
     step="resume-start $unit"
     dependencies_unchanged || fail
@@ -1086,6 +1099,10 @@ else
   check_evidence drain
   step=rollback-dependencies
   dependencies_unchanged || fail
+  if [[ $phase6 == yes ]]; then
+    step='rollback-artifacts'
+    verify_artifacts
+  fi
   stop_units
   step=rollback-migration-state
   if [[ -e $state/migration-started || -L $state/migration-started ]]; then
