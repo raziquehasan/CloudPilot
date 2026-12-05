@@ -81,7 +81,7 @@ ask() {
 }
 
 check_evidence() {
-  local phase=$1 directory gate max_age reference= binding= scope
+  local phase=$1 directory gate max_age reference='' binding='' scope
   local -a gates
   directory=$(evidence_directory) || fail
   case $phase in
