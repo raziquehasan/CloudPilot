@@ -22,6 +22,9 @@ start_order=(cloudpilot-api.service cloudpilot-web.service cloudpilot-worker.ser
 step=initialization
 transaction=no
 approved_recovery_scope=
+release_trust=
+rotation_digest=
+rotated_toolkit_digest=
 
 fail() {
   printf 'NO-GO [%s%s]\n' "${mode:+$mode/}" "$step"  >&3
@@ -367,6 +370,7 @@ input_fingerprints() {
 verify_artifacts() {
   local digest origin
   local -a profile=() config_profile=()
+  if [[ $phase6 == yes && $mode != authorize-trust-rotation ]]; then check_release_trust; fi
   input_fingerprints >/dev/null || fail
   digest=$(<"$inputs/signing.sha256")
   origin=$(<"$inputs/frontend-origin")
@@ -709,11 +713,28 @@ check_state() {
 }
 
 verified_recovery_toolkit() {
+  check_release_trust
+  if [[ -n $rotation_digest ]]; then
+    printf '%s\n' "$rotated_toolkit_digest"
+    return
+  fi
   local digest
   digest=$(<"$inputs/signing.sha256")
   [[ $digest =~ ^[a-f0-9]{64}$ ]] || return 1
   bounded 30s python3 -I "$toolkit/cloudpilot-release-verify.py" verify-recovery-toolkit \
     "$toolkit" "$new_sha" "$inputs/signing.pub" "$digest"
+}
+
+check_release_trust() {
+  local step='verify-release-trust' current
+  current=$(bounded 45s python3 -I "$toolkit/cloudpilot-release-verify.py" rotation-current \
+    "$state" "$inputs" "$new_sha" "$toolkit") || fail
+  [[ -z $release_trust || $release_trust == "$current" ]] || fail
+  if [[ $current != legacy ]]; then
+    [[ $current =~ ^([a-f0-9]{64})\ ([a-f0-9]{64})$ ]] || fail
+    rotation_digest=${BASH_REMATCH[1]} rotated_toolkit_digest=${BASH_REMATCH[2]}
+  fi
+  release_trust=$current
 }
 
 require_stopped_units() {
@@ -753,12 +774,23 @@ validate_verified_migration() {
   local receipt toolkit_digest
   private_input "$state/migration-verified" || fail
   reconciled=no
-  if [[ ! -s $state/migration-verified ]]; then return; fi
+  if [[ ! -s $state/migration-verified ]]; then
+    [[ -z $rotation_digest ]] || fail
+    return
+  fi
   [[ $phase6 == yes ]] || fail
   receipt=$(<"$state/migration-verified")
   toolkit_digest=$(verified_recovery_toolkit) || fail
-  [[ $toolkit_digest =~ ^[a-f0-9]{64}$ && $receipt == "phase6-reconciled-v1 $new_sha $toolkit_digest" ]] || fail
+  [[ $toolkit_digest =~ ^[a-f0-9]{64}$ && $receipt == "$(recovery_receipt "$toolkit_digest")" ]] || fail
   reconciled=yes
+}
+
+recovery_receipt() {
+  if [[ -n $rotation_digest ]]; then
+    printf 'phase6-rotated-v1 %s %s %s\n' "$new_sha" "$1" "$rotation_digest"
+  else
+    printf 'phase6-reconciled-v1 %s %s\n' "$new_sha" "$1"
+  fi
 }
 
 missing_recovery_overrides() {
@@ -802,7 +834,7 @@ if [[ ${1:-} == --console ]]; then
   inputs=/etc/cloudpilot/release-7403edc
 elif [[ ${1:-} == --phase6 ]]; then
   step='phase6-profile'
-  [[ $# == 3 && $EUID == 0 && $2 =~ ^[a-f0-9]{40}$ ]] || fail
+  [[ $# -ge 3 && $EUID == 0 && $2 =~ ^[a-f0-9]{40}$ ]] || fail
   new_sha=$2
   profile_output=$(bounded 8s python3 -I "$toolkit/cloudpilot-release-phase6.py" "$new_sha") || fail
   mapfile -t phase6_profile <<<"$profile_output"
@@ -821,9 +853,16 @@ elif [[ ${1:-} == --phase6 ]]; then
 fi
 
 case ${1:-} in
-  --help) printf 'Usage: cloudpilot-release.sh [--console | --phase6 COMMIT] {preflight|deploy|recover-migration|resume|rollback}\n'; exit 0 ;;
+  --help)
+    printf '%s\n' 'Usage: cloudpilot-release.sh [--console | --phase6 COMMIT] {preflight|deploy|recover-migration|resume|rollback}' \
+      '       cloudpilot-release.sh --phase6 COMMIT authorize-trust-rotation PACKAGE APPROVED_SHA256'
+    exit 0 ;;
   preflight|deploy|resume|rollback) mode=$1 ;;
   recover-migration) [[ $phase6 == yes ]] || fail; mode=$1 ;;
+  authorize-trust-rotation)
+    [[ $phase6 == yes && $# == 3 && $2 == /* && $3 =~ ^[a-f0-9]{64}$ ]] || fail
+    mode=$1 rotation_package=$2 approved_rotation=$3
+    shift 2 ;;
   *) fail ;;
 esac
 [[ $# == 1 && $EUID == 0 ]] || fail
@@ -841,7 +880,27 @@ docker_invocation=$(property docker.service InvocationID)
 firewall_invocation=$(property cloudpilot-metadata-early.service InvocationID)
 [[ $docker_invocation =~ ^[0-9a-f]{32}$ && $firewall_invocation =~ ^[0-9a-f]{32}$ ]] || fail
 
-if [[ $mode == recover-migration ]]; then
+if [[ $phase6 == yes && $mode != authorize-trust-rotation ]]; then check_release_trust; fi
+
+if [[ $mode == authorize-trust-rotation ]]; then
+  transaction=yes
+  verify_migration_recovery_state
+  step='verify-rotation-package'
+  rotation_preview=$(bounded 45s python3 -I "$toolkit/cloudpilot-release-verify.py" rotation-check \
+    "$state" "$inputs" "$new_sha" "$toolkit" "$rotation_package" "$approved_rotation") || fail
+  [[ $rotation_preview =~ ^$approved_rotation\ [a-f0-9]{64}$ ]] || fail
+  step='authorize-trust-rotation'
+  ask "ROTATE-$release_tag-$approved_rotation" 'Confirm the independent approval, signer custody and pinned release artifacts.'
+  verify_migration_recovery_state
+  step='verify-rotation-application'
+  verify_artifacts
+  migration closed || fail
+  verify_migration_recovery_state
+  step='record-trust-rotation'
+  [[ $(bounded 45s python3 -I "$toolkit/cloudpilot-release-verify.py" rotation-activate \
+    "$state" "$inputs" "$new_sha" "$toolkit" "$rotation_package" "$approved_rotation") == "$rotation_preview" ]] || fail
+  printf 'Release trust rotation recorded. Collect fresh evidence before a separately authorized recovery.\n'
+elif [[ $mode == recover-migration ]]; then
   transaction=yes
   verify_migration_recovery_state
   step='verify-recovery-toolkit'
@@ -863,7 +922,7 @@ if [[ $mode == recover-migration ]]; then
   check_evidence drain
   step='record-migration-recovery'
   receipt=$(mktemp "$state/.migration-verified.XXXXXXXX")
-  printf 'phase6-reconciled-v1 %s %s\n' "$new_sha" "$toolkit_digest" >"$receipt"
+  recovery_receipt "$toolkit_digest" >"$receipt"
   sync -f "$receipt"
   mv -T -- "$receipt" "$state/migration-verified"
   sync -f "$state"
@@ -1021,6 +1080,7 @@ elif [[ $mode == resume ]]; then
   check_evidence drain
   dependencies_unchanged || fail
   no_jobs || fail
+  if [[ $phase6 == yes ]]; then check_release_trust; fi
   if [[ $recovery_install == yes ]]; then
     install_recovered_overrides
   fi
@@ -1111,6 +1171,7 @@ else
       validate_verified_migration
     else
       private_input "$state/migration-verified" || fail
+      [[ -z $rotation_digest ]] || fail
     fi
     migration settled || fail
   else

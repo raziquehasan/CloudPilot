@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -211,6 +212,158 @@ class VerificationTests(unittest.TestCase):
         with patch.object(evidence, "scope_identity", return_value={"fixture": True}):
             with self.assertRaisesRegex(evidence.Refusal, "authoritative-container-health-unavailable"):
                 evidence.dependency_check()
+
+
+@unittest.skipUnless(getattr(os, "geteuid", lambda: -1)() == 0, "requires disposable Linux root")
+class TrustRotationTests(unittest.TestCase):
+    application = verify.ROTATION_APPLICATION
+    toolkit_commit = "a" * 40
+
+    @classmethod
+    def setUpClass(cls):
+        base = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(base.cleanup)
+        cls.keys = Path(base.name)
+        for name, bits in (("old", 2048), ("new", 3072), ("other", 3072)):
+            key = cls.keys / f"{name}.key"
+            verify.command(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", f"rsa_keygen_bits:{bits}",
+                            "-out", str(key)])
+            verify.command(["openssl", "pkey", "-in", str(key), "-pubout", "-out", str(cls.keys / f"{name}.pub")])
+
+    @staticmethod
+    def write(path, data):
+        path.write_bytes(data)
+        path.chmod(0o600)
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.state, self.inputs, self.toolkit, self.package = (root / name for name in ("state", "inputs", "tool", "plan"))
+        for directory in (self.state, self.inputs, self.toolkit, self.package):
+            directory.mkdir(mode=0o700)
+        for name in verify.TRANSACTION_FILES:
+            self.write(self.state / name, f"original {name}\n".encode())
+        self.write(self.state / "prepared", f"phase6-{self.application}-fingerprint-v2\n".encode())
+        self.write(self.state / "fingerprint-key", b"1" * 64 + b"\n")
+        for name in ("interruption-started", "migration-started"):
+            self.write(self.state / name, b"")
+        self.app_manifest = self.inputs / "manifest.json"
+        self.write(self.app_manifest, b"independently verified fixture manifest")
+        digest = hashlib.sha256(self.app_manifest.read_bytes()).hexdigest()
+        guard = patch.object(verify, "ROTATION_MANIFEST_SHA256", digest)
+        guard.start()
+        self.addCleanup(guard.stop)
+        old = (self.keys / "old.pub").read_bytes()
+        self.write(self.inputs / "signing.pub", old)
+        self.write(self.inputs / "signing.sha256", hashlib.sha256(old).hexdigest().encode() + b"\n")
+        self.sign("old", self.app_manifest, self.inputs / "manifest.sig")
+        for name in verify.RECOVERY_FILES:
+            self.write(self.toolkit / name, f"fixture {name}".encode())
+        self.toolkit_manifest = self.toolkit / verify.RECOVERY_MANIFEST
+        self.write(self.toolkit_manifest,
+                   json.dumps(verify.recovery_manifest(self.toolkit, self.application, self.toolkit_commit)).encode())
+        self.context, _ = verify.rotation_context(self.state, self.inputs, self.application)
+        self.record = dict(self.context, format="phase6-trust-rotation-v1", review_base_commit=verify.ROTATION_REVIEW_BASE,
+                           toolkit_commit=self.toolkit_commit, reference="fixture-independent-approval",
+                           toolkit_manifest_sha256=hashlib.sha256(self.toolkit_manifest.read_bytes()).hexdigest())
+        self.prepare("new")
+
+    def sign(self, signer, manifest, output):
+        verify.command(["openssl", "dgst", "-sha256", "-sign", str(self.keys / f"{signer}.key"),
+                        "-out", str(output), str(manifest)])
+        output.chmod(0o600)
+
+    def write_authorization(self):
+        authorization = json.dumps(self.record, sort_keys=True).encode()
+        self.write(self.package / "authorization.json", authorization)
+        return hashlib.sha256(authorization).hexdigest()
+
+    def prepare(self, signer):
+        public = (self.keys / f"{signer}.pub").read_bytes()
+        self.write(self.package / "signing.pub", public)
+        self.record["new_signer_sha256"] = hashlib.sha256(public).hexdigest()
+        self.approval = self.write_authorization()
+        self.sign(signer, self.app_manifest, self.package / "application.sig")
+        self.sign(signer, self.toolkit_manifest, self.toolkit / verify.RECOVERY_SIGNATURE)
+
+    def verify(self, approval=None):
+        return verify.verify_rotation(self.state, self.inputs, self.toolkit, self.application,
+                                      self.package, approval if approval is not None else self.approval)
+
+    def test_exact_artifacts_and_independent_approval_are_required(self):
+        self.assertEqual(self.verify()[:2], (self.approval, self.record["toolkit_manifest_sha256"]))
+        independently_retained = self.approval
+        self.prepare("other")  # Even a consistent replacement with both signatures needs new approval.
+        with self.assertRaisesRegex(verify.Refusal, "rotation-approval-digest-mismatch"):
+            self.verify(independently_retained)
+        self.prepare("old")
+        with self.assertRaisesRegex(verify.Refusal, "rotation-requires-rsa-3072"):
+            self.verify()
+        self.prepare("new")
+        self.sign("other", self.app_manifest, self.package / "application.sig")
+        with self.assertRaisesRegex(verify.Refusal, "invalid-manifest-signature"):
+            self.verify()
+        self.prepare("new")
+        self.sign("other", self.toolkit_manifest, self.toolkit / verify.RECOVERY_SIGNATURE)
+        with self.assertRaisesRegex(verify.Refusal, "invalid-manifest-signature"):
+            self.verify()
+        self.prepare("new")
+        self.record["toolkit_commit"] = "b" * 40
+        with self.assertRaisesRegex(verify.Refusal, "rotation-reviewed-toolkit-mismatch"):
+            self.verify(self.write_authorization())
+
+    def test_approval_replay_and_wrong_production_manifest_are_rejected(self):
+        original = self.state / "fingerprint-key"
+        self.write(original, b"2" * 64 + b"\n")
+        with self.assertRaisesRegex(verify.Refusal, "rotation-authorization-context-mismatch"):
+            self.verify()
+        self.write(original, b"1" * 64 + b"\n")
+        self.write(self.app_manifest, b"unapproved manifest")
+        self.sign("new", self.app_manifest, self.package / "application.sig")
+        with self.assertRaisesRegex(verify.Refusal, "rotation-application-manifest-pin-mismatch"):
+            self.verify()
+
+    def test_original_key_cannot_be_reauthorized_and_staging_must_be_private(self):
+        public = (self.keys / "new.pub").read_bytes()
+        self.write(self.inputs / "signing.pub", public)
+        self.write(self.inputs / "signing.sha256", hashlib.sha256(public).hexdigest().encode() + b"\n")
+        self.record["original_signer_sha256"] = self.record["new_signer_sha256"]
+        self.approval = self.write_authorization()
+        with self.assertRaisesRegex(verify.Refusal, "rotation-signer-must-change"):
+            self.verify()
+        self.package.chmod(0o755)
+        with self.assertRaisesRegex(verify.Refusal, "unsafe-rotation-directory"):
+            self.verify()
+        self.package.chmod(0o700)
+        (self.package / "application.sig").chmod(0o644)
+        with self.assertRaisesRegex(verify.Refusal, "unsafe-rotation-file"):
+            self.verify()
+
+    def test_activation_is_atomic_auditable_and_preserves_original_inputs(self):
+        state_before = {path: path.read_bytes() for path in self.state.iterdir()}
+        inputs_before = {path: path.read_bytes() for path in self.inputs.iterdir()}
+        active = self.state / verify.ROTATION_DIRECTORY
+        approval, toolkit, payload = self.verify()
+        args = SimpleNamespace(action="rotation-current", state=self.state, inputs=self.inputs,
+                               application=self.application, toolkit=self.toolkit)
+        with self.assertRaisesRegex(verify.Refusal, "rotation-required"):
+            verify.rotation_command(args)
+        with patch.object(verify.os, "rename", side_effect=OSError):
+            with self.assertRaises(OSError):
+                verify.activate_rotation(self.state, approval, payload)
+        self.assertEqual(set(self.state.iterdir()), set(state_before))
+        self.assertFalse(active.exists())
+        verify.activate_rotation(self.state, approval, payload)
+        self.assertEqual(verify.verify_rotation(self.state, self.inputs, self.toolkit, self.application, active)[:2],
+                         (approval, toolkit))
+        self.assertEqual({path: path.read_bytes() for path in state_before}, state_before)
+        self.assertEqual({path: path.read_bytes() for path in inputs_before}, inputs_before)
+        with self.assertRaisesRegex(verify.Refusal, "rotation-already-activated"):
+            verify.activate_rotation(self.state, approval, payload)
+        (active / verify.ROTATION_AUDIT).unlink()
+        with self.assertRaisesRegex(verify.Refusal, "unexpected-rotation-files"):
+            verify.rotation_command(args)
 
 
 @unittest.skipUnless(os.environ.get("CLOUDPILOT_DISPOSABLE_FIXTURE") == "yes", "disposable Postgres required")

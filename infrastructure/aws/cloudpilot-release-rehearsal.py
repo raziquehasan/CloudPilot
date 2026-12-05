@@ -29,6 +29,7 @@ APPROVALS = {
     f"RELEASE-{TAG}-REVIEWED", f"DRAIN-{TAG}-VERIFIED", f"DEPLOY-{TAG}",
     f"HEALTH-{TAG}-VERIFIED", f"ROLLBACK-DRAIN-{TAG}-VERIFIED",
     f"ROLLBACK-{TAG}-TO-{PREVIOUS}", f"RESUME-{TAG}-VERIFIED", "OLD-HEALTH-VERIFIED",
+    f"RECOVER-MIGRATION-{TAG}",
 }
 
 
@@ -243,7 +244,7 @@ def fresh_evidence(mode, tool, scratch):
     print(f"Scoped {mode} evidence verified and published on the disposable VM", flush=True)
 
 
-def runner(tool, mode, expected_failure):
+def runner(tool, mode, expected_failure, arguments=()):
     # GitHub-hosted VMs can start unrelated systemd jobs between fixture steps.
     # Wait for the fixture baseline while keeping the runner's own gate intact.
     eventually(lambda: command("systemctl", "list-jobs", "--no-legend", "--plain").stdout.strip()
@@ -251,7 +252,7 @@ def runner(tool, mode, expected_failure):
     pid, master = pty.fork()
     if pid == 0:
         options = ["--phase6", COMMIT] if PHASE6 else ["--console"] if CONSOLE else []
-        os.execv("/bin/bash", ["bash", str(tool / "cloudpilot-release.sh"), *options, mode])
+        os.execv("/bin/bash", ["bash", str(tool / "cloudpilot-release.sh"), *options, mode, *arguments])
     end = time.monotonic() + 600
     output = b""
     sent = set()
@@ -314,9 +315,16 @@ if __name__ == "__main__":
         fresh_evidence(action.removeprefix("evidence-"), tool, scratch)
     elif action.startswith("smoke-"):
         smoke(NEW if action == "smoke-target" else OLD, scratch)
+    elif action == "authorize-trust-rotation":
+        approval = (scratch / "rotation.approval").read_text().strip()
+        APPROVALS.add(f"ROTATE-{TAG}-{approval}")
+        runner(tool, action, None, (str(scratch / "rotation-package"), approval))
+    elif action == "recover-migration":
+        runner(tool, action, None)
     else:
         mode = action.split("-", 1)[0]
         failure = {"deploy-migration-failure": "deploy/migration-apply",
+                   "deploy-trust-rotation": "deploy/migration-apply",
                    "deploy-startup-failure": "deploy/start cloudpilot-api.service",
                    "deploy-interrupted-cutover": "deploy/confirm-new-runtime",
                    "deploy-gateway-failure": "deploy/workload-gateway",
