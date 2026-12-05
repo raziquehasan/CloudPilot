@@ -329,7 +329,7 @@ python3 -I "$tool/cloudpilot-release-verify.py" verify "$new" \
   "$inputs/manifest.json" "$inputs/manifest.sig" "$inputs/signing.pub" "$(cat "$inputs/signing.sha256")" \
   --immutable --frontend-origin "$origin" "${profile_args[@]}"
 
-release() { python3 -I "$here/cloudpilot-release-rehearsal.py" "$@" "$tool" "$scratch"; }
+release() { python3 -B -I "$here/cloudpilot-release-rehearsal.py" "$@" "$tool" "$scratch"; }
 release smoke-original
 # Use a real accepted BullMQ job and verify the original worker completes it after
 # the external producer credentials are disabled.
@@ -426,6 +426,7 @@ print(json.dumps(record, sort_keys=True))
 ' "$tool" "$package" >"$package/authorization.json"
   sha256sum "$package/authorization.json" | cut -d ' ' -f1 >"$scratch/rotation.approval"
   echo "=== Disposable rotation package verification ==="
+  find "$tool" -mindepth 1 -printf "%P\n" | sort
   python3 -I "$tool/cloudpilot-release-verify.py" rotation-check \
     "$state" "$inputs" "$candidate" "$tool" "$package" \
     "$(cat "$scratch/rotation.approval")"
