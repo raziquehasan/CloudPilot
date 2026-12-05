@@ -173,7 +173,7 @@ CREATE ROLE fixture_producer LOGIN PASSWORD 'fixture-producer';
 CREATE DATABASE fixture OWNER fixture_migrator;
 SQL
 admin fixture <<'SQL'
-GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO fixture_migrator;
+GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO fixture_migrator, fixture_observer;
 ALTER DEFAULT PRIVILEGES FOR ROLE fixture_migrator GRANT SELECT ON TABLES TO fixture_observer;
 ALTER DEFAULT PRIVILEGES FOR ROLE fixture_migrator GRANT SELECT,INSERT,UPDATE,DELETE ON TABLES TO fixture_app;
 ALTER DEFAULT PRIVILEGES FOR ROLE fixture_migrator GRANT USAGE,SELECT ON SEQUENCES TO fixture_app;

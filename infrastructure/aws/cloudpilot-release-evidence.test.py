@@ -57,6 +57,70 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaises(collector.Refusal):
             collector.unique_dict([("verdict", "fail"), ("verdict", "pass")])
 
+    def test_stopped_phase6_units_still_require_matching_application_dependency_targets(self):
+        migration = dict(port=5432, database="fixture", database_oid=123, system_identifier=456,
+                         api_db_role="api", worker_db_role="worker")
+        observer = dict(host="127.0.0.1", port="5432", dbname="fixture", user="reader")
+        scope = dict(redis_port=6379, redis_db=0, redis_prefix="fixture", redis_username="reader")
+        configured = dict(DATABASE_URL="postgresql://api:secret@127.0.0.1/fixture?schema=public",
+                          REDIS_URL="redis://reader:secret@127.0.0.1/0", QUEUE_PREFIX="fixture")
+        properties = {"ActiveState": "inactive", "MainPID": "0", "NeedDaemonReload": "no", "InvocationID": "c" * 32}
+
+        def unit_values(unit):
+            if unit == "cloudpilot-worker.service":
+                return {**configured, "DATABASE_URL": configured["DATABASE_URL"].replace("//api:", "//worker:")}
+            return configured
+
+        with (patch.object(collector, "PHASE6", True),
+              patch.object(collector, "secure_json", return_value=migration),
+              patch.object(collector, "postgres_target", return_value=observer),
+              patch.object(collector, "unit_property", side_effect=lambda _, name: properties[name]),
+              patch.object(collector, "unit_dependency_environment", side_effect=unit_values) as get_environment):
+            binding = collector.recovery_binding("recover-migration", scope)
+            self.assertRegex(binding, r"^[a-f0-9]{64}$")
+            self.assertEqual([call.args[0] for call in get_environment.call_args_list],
+                             ["cloudpilot-api.service", "cloudpilot-worker.service"])
+            for field, other in (("host", "127.0.0.2"), ("port", "5433"), ("dbname", "other")):
+                with self.subTest(field=field), patch.dict(observer, {field: other}):
+                    with self.assertRaisesRegex(collector.Refusal, "^observer-migration-target-mismatch$"):
+                        collector.recovery_binding("recover-migration", scope)
+            for key, other, reason in (
+                ("DATABASE_URL", "postgresql://api:secret@127.0.0.2/fixture", "database"),
+                ("DATABASE_URL", "postgresql://api:secret@127.0.0.1:5433/fixture", "database"),
+                ("DATABASE_URL", "postgresql://api:secret@127.0.0.1/other", "database"),
+                ("DATABASE_URL", "postgresql://wrong:secret@127.0.0.1/fixture", "database"),
+                ("DATABASE_URL", "postgresql://api:secret@127.0.0.1/fixture?host=%2Ftmp", "database"),
+                ("REDIS_URL", "redis://127.0.0.2/0", "redis"),
+                ("REDIS_URL", "redis://127.0.0.1:6380/0", "redis"),
+                ("REDIS_URL", "redis://127.0.0.1/1", "redis"),
+                ("QUEUE_PREFIX", "other", "redis"),
+            ):
+                with self.subTest(key=key, reason=reason), patch.dict(configured, {key: other}):
+                    with self.assertRaisesRegex(collector.Refusal, f"^application-{reason}-target-mismatch$"):
+                        collector.recovery_binding("recover-migration", scope)
+            changed_secret = configured["REDIS_URL"].replace("secret", "another")
+            with patch.dict(configured, {"REDIS_URL": changed_secret}):
+                self.assertEqual(collector.recovery_binding("resume", scope), binding)
+
+    def test_stopped_unit_dependency_environment_refuses_ambiguous_overrides(self):
+        properties = {
+            "Environment": {"type": "as", "data": ["QUEUE_PREFIX=fixture"]},
+            "EnvironmentFiles": {"type": "a(sb)", "data": []},
+            "PassEnvironment": {"type": "as", "data": []},
+            "UnsetEnvironment": {"type": "as", "data": []},
+            "PAMName": {"type": "s", "data": ""},
+        }
+        with patch.object(collector, "run", side_effect=lambda *_: json.dumps({"type": "a{sv}", "data": [properties]})):
+            self.assertEqual(collector.unit_dependency_environment("cloudpilot-api.service"), {"QUEUE_PREFIX": "fixture"})
+            for key, value in (("PassEnvironment", ["DATABASE_URL"]), ("UnsetEnvironment", ["QUEUE_PREFIX=fixture"]),
+                               ("Environment", ["QUEUE_PREFIX=fixture", "QUEUE_PREFIX=other"]), ("PAMName", "test")):
+                with self.subTest(key=key), patch.dict(properties[key], data=value):
+                    with self.assertRaisesRegex(collector.Refusal, "^ambiguous-service-dependency-environment$"):
+                        collector.unit_dependency_environment("cloudpilot-api.service")
+            with patch.dict(properties["EnvironmentFiles"], data=[["/some/path/*.env", True]]):
+                with self.assertRaisesRegex(collector.Refusal, "^invalid-service-environment-file$"):
+                    collector.unit_dependency_environment("cloudpilot-api.service")
+
     @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "Linux root required")
     def test_atomic_write_conflicts_and_unsafe_targets(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(collector.time, "time", return_value=NOW):
@@ -278,8 +342,8 @@ class DisposableServiceTests(unittest.TestCase):
         args = ["psql", "-X", "-w", "-h", "127.0.0.1", "-p", port, "-U", "postgres", "-d", "fixture",
                 "-v", "ON_ERROR_STOP=1"]
         def execute(sql):
-            subprocess.run(args, env=environment, input=sql, text=True,
-                           capture_output=True, check=True, timeout=5)
+            return subprocess.run([*args, "-qAt", "-F", "|"], env=environment, input=sql, text=True,
+                                  capture_output=True, check=True, timeout=5).stdout.strip()
         tables = {**collector.DB_TABLES,
                   collector.RECOVERY_TABLE: ("", "leaseOwnerId", "leaseToken", "leaseExpiresAt"),
                   "deployment_health_states": ("", "leaseOwnerId", "leaseToken", "leaseExpiresAt")}
@@ -302,6 +366,21 @@ class DisposableServiceTests(unittest.TestCase):
                 scope = {"expected_workloads": dict.fromkeys(list(collector.DB_TABLES)[:4], 0)}
                 self.assertEqual(set(collector.database_counts(scope).values()), {0})
                 self.assertEqual(set(collector.recovery_counts({}).values()), {0})
+                database_oid, system_identifier = map(int, execute(
+                    "SELECT oid, (SELECT system_identifier FROM pg_control_system()) "
+                    "FROM pg_database WHERE datname=current_database();").split("|"))
+                migration = dict(port=int(port), database="fixture", database_oid=database_oid,
+                                 system_identifier=system_identifier, api_db_role="api", worker_db_role="worker")
+                with patch.object(collector, "PHASE6", True), patch.object(collector, "secure_json", return_value=migration):
+                    execute("REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system() FROM PUBLIC;")
+                    with self.assertRaisesRegex(collector.Refusal, "^observer-command-failed$"):
+                        collector.postgres("SELECT 'connected', 1;")
+                    execute("GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO cloudpilot_reader;")
+                    self.assertEqual(collector.postgres("SELECT 'connected', 1;"), {"connected": 1})
+                    for key in ("database_oid", "system_identifier"):
+                        with self.subTest(key=key), patch.dict(migration, {key: migration[key] + 1}):
+                            with self.assertRaisesRegex(collector.Refusal, "^observer-database-identity-mismatch$"):
+                                collector.postgres("SELECT 'connected', 1;")
                 execute("INSERT INTO deployment_recovery_attempts (status) VALUES ('RUNNING');"
                         "INSERT INTO deployment_outbox_events (status) VALUES ('PENDING');")
                 with self.assertRaisesRegex(collector.Refusal, "active-or-unknown-recovery"):

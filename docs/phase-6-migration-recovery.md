@@ -6,6 +6,8 @@ This procedure targets the existing Phase 6 transaction for application commit `
 
 On the private staging and signing systems, independently review the corrected toolkit commit and retain the review reference. Use a clean checkout at that commit. The signing key must match the public-key digest pinned by the interrupted application release. Keep the private key outside the toolkit and the application tree.
 
+Confirm the original signer's custody independently before accepting any signature. Stop if a reported private-key exposure is unresolved or matches the signer. Escalate to the release owner for an approved trust rotation and independent reverification of the pinned application. A valid signature proves which key signed the toolkit. It does not establish the key's custody. Leave the original release trust and transaction files intact pending that review.
+
 ```bash
 application=8694812f79c3396628778107e74990850860a3a4
 read -r -p 'Full reviewed recovery toolkit commit: ' toolkit_commit
@@ -82,7 +84,11 @@ If the result is `hosting-grants-mismatch`, the original runner may have stopped
 
 ## Record the independently verified recovery
 
-Retain previous evidence and update the approved observer scope for the existing commit pair, dependency invocation IDs and fresh review reference. Set the mode in `/etc/cloudpilot/release-$tag-observers.json` to `recover-migration`. Leave the signed inputs directory and previous transaction untouched. Follow the Phase 6 containment and cohort rules for every observation. [Phase 6 observer, backup and containment setup](phase-6-workload-release.md)
+Retain previous evidence and update the root-owned mode-0600 observer scope for the existing commit pair, boot ID and dependency invocation IDs. Set the mode in `/etc/cloudpilot/release-$tag-observers.json` to `recover-migration` and enter one fresh, independently approved `reference` for the whole operation. Recollect all release and drain records with the corrected toolkit. Each must carry that reference and the same dependency binding. The runner rejects missing, mixed, or stale evidence and refuses a scope change during the operation. Leave the signed inputs directory and previous transaction untouched. [Phase 6 observer, backup and containment setup](phase-6-workload-release.md)
+
+Verify that the PostgreSQL observer uses the loopback endpoint and database in `migration.json`. The observer checks the actual primary, system identifier, database OID and read-only observer identity on its own connection. Its restricted role needs `EXECUTE` on `pg_catalog.pg_control_system()` in addition to the existing read privileges. If the role lacks that permission, stop for separately authorized database-owner action. Confirm that the loaded API and worker dependency settings resolve to the pinned database and approved service roles, and that both resolve to the observer's loopback Redis port, database number and queue prefix. These checks use loaded `Environment` and `EnvironmentFile` values for stopped units and also check live process values when a unit is running. Resolve ambiguous environment configuration through reviewed incident handling. Evidence contains a digest of target identifiers and omits credentials.
+
+If a recovery receipt already exists, verify that it belongs to this signed toolkit. The receipt binds the original application to the exact toolkit manifest digest used to record recovery. A different toolkit cannot consume it. Escalate an existing receipt for a different toolkit through the separately approved incident procedure and preserve the receipt.
 
 ```bash
 sudo mv -T -- "$evidence" "$evidence.before-recovery-$(date -u +%Y%m%dT%H%M%SZ)"
@@ -110,7 +116,7 @@ The runner requires the exact token `RECOVER-MIGRATION-phase6-8694812f79c3396628
 
 ## Resume or roll back under separate approval
 
-For a separately authorized resume, retain the recovery evidence, recreate the mode-0700 evidence directory, switch the approved observer scope to `resume`, and collect fresh evidence. Use the same signed toolkit and existing application SHA.
+For a separately authorized resume, retain the recovery evidence, recreate the mode-0700 evidence directory, switch the approved observer scope to `resume` with a new independently approved reference, and collect fresh evidence. Use the same signed toolkit and existing application SHA.
 
 ```bash
 sudo mv -T -- "$evidence" "$evidence.before-resume-$(date -u +%Y%m%dT%H%M%SZ)"
@@ -119,4 +125,6 @@ collect_phase resume &&
   sudo "$tool/cloudpilot-release.sh" --phase6 "$application" resume
 ```
 
-Resume verifies the receipt, signed artifacts, fingerprints and database again, then installs the recorded overrides if needed and follows the normal startup and health gates. Admission stays closed until an independently approved reopening. If the owner instead approves rollback after verification, collect fresh `rollback` evidence using the same mechanism and run `sudo "$tool/cloudpilot-release.sh" --phase6 "$application" rollback`. Rollback retains the additive schema and migration history. An unverified or uncertain migration keeps the application services stopped pending database-owner investigation.
+Resume verifies the receipt, signed artifacts and original transaction fingerprints. Keep admission, the maintenance epoch and producer containment fixed throughout authorization and startup. Resume rechecks the pinned primary and exact closed epoch immediately after authorization and again before starting any unit, including retries with all overrides already installed. It installs recorded overrides only when needed and follows the normal startup and health gates. Admission stays closed until an independently approved reopening.
+
+If the owner instead approves rollback after verification, collect fresh `rollback` evidence using a new approved reference and run `sudo "$tool/cloudpilot-release.sh" --phase6 "$application" rollback`. After approval, rollback verifies the original input fingerprints and signed candidate again before using its migration files. Rollback retains the additive schema and migration history. An unverified or uncertain migration keeps the application services stopped pending database-owner investigation.
