@@ -575,8 +575,21 @@ start_units() {
       verify_console_listener "$unit" || fail
     fi
   done
-  no_jobs || fail
-  for unit in "${units[@]}"; do live_unit "$unit" "$root" || fail; done
+  step=start-postconditions-systemd-jobs
+  local attempt
+  for ((attempt=1; attempt<=15; attempt++)); do
+    if no_jobs; then break; fi
+    sleep 1
+  done
+  if ! no_jobs; then
+    ctl list-jobs --no-legend --plain >&2 || true
+    fail
+  fi
+
+  for unit in "${units[@]}"; do
+    step="start-postconditions-live $unit"
+    live_unit "$unit" "$root" || fail
+  done
 }
 
 verify_config() {
