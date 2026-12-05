@@ -7,11 +7,13 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 SPEC = importlib.util.spec_from_file_location("migrate", Path(__file__).with_name("cloudpilot-release-migrate.py"))
 migrate = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(migrate)
 ROOT = Path(__file__).resolve().parents[2]
+CATALOG = Path(__file__).with_name("cloudpilot-release-hosting-schema.json").read_text()
 
 
 class MigrationGateTests(unittest.TestCase):
@@ -69,15 +71,17 @@ class MigrationGateTests(unittest.TestCase):
         expected = migrate.expected_ledger(ROOT, phase6=True)
         self.assertEqual(expected[:-1], self.ledger)
         self.target.update(admission_epoch=2, api_db_role="api", worker_db_role="worker")
-        baseline = self.ledger + ["closed|2", "0", "0", "0", "0", "0", "0"]
-        after = expected + ["closed|2", "0", "0", "0", "7", "2", "2", "2"]
+        baseline = self.ledger + ["closed|2", "0", "0", "0", "t", "t", "t"]
+        after = expected + ["closed|2", "0", "0", "0", CATALOG, "2"]
         self.assertEqual(self.run_phase("deploy", baseline, True), 1)
         self.assertEqual(self.run_phase("closed", after, True), 0)
         for action, rows, reason in (
             ("deploy", ["wrong-checksum", *baseline[1:]], "baseline-ledger-mismatch"),
             ("deploy", self.ledger + ["closed|1", *baseline[23:]], "baseline-state-mismatch"),
-            ("deploy", baseline[:-1] + ["1"], "baseline-state-mismatch"),
-            ("closed", after[:-2] + ["1", "2"], "hosting-schema-mismatch"),
+            ("deploy", baseline[:-3] + ["f", "t", "t"], "baseline-state-mismatch"),
+            ("deploy", baseline[:-2] + ["f", "t"], "does-not-own-github-installations"),
+            ("deploy", baseline[:-1] + ["f"], "missing-ddl-privileges"),
+            ("closed", after[:-2] + ["{}", "2"], "hosting-schema-mismatch"),
             ("closed", after[:-1] + ["1"], "hosting-grants-mismatch"),
             ("closed", expected + ["closed|3", *after[24:]], "admission-not-closed"),
             ("settled", expected + ["closed|1", *after[24:]], "admission-not-closed"),
@@ -85,6 +89,22 @@ class MigrationGateTests(unittest.TestCase):
             with self.subTest(reason=reason), self.assertRaisesRegex(migrate.Refusal, reason):
                 self.run_phase(action, rows, True)
         self.assertEqual(self.run_phase("settled", expected + ["closed|3", *after[24:]], True), 0)
+
+    def test_accepts_only_complete_matching_prisma_reconciliation(self):
+        self.target.update(admission_epoch=2, api_db_role="api", worker_db_role="worker")
+        expected = migrate.expected_ledger(ROOT, phase6=True)
+        reconciled = expected[-1].replace("|finished", "|rolled-back")
+        status = ["closed|2", "0", "0", "0", CATALOG, "2"]
+        self.assertEqual(self.run_phase("closed", expected[:-1] + [reconciled, expected[-1]] + status, True), 0)
+        for bad in (
+            expected + [expected[-1]],
+            expected + [reconciled.replace("|rolled-back", "|invalid")],
+            expected + [reconciled.replace(migrate.HOSTING_MIGRATION, "unexpected_migration")],
+            expected + [reconciled.split("|")[0] + "|" + "0" * 64 + "|rolled-back"],
+            expected[:-1] + [reconciled],
+        ):
+            with self.subTest(ledger=bad[-2:]), self.assertRaisesRegex(migrate.Refusal, "target-ledger-mismatch"):
+                self.run_phase("closed", bad + status, True)
 
 
 @unittest.skipUnless(os.getenv("CLOUDPILOT_DISPOSABLE_FIXTURE") == "yes"
@@ -107,7 +127,9 @@ class LiveProbeTests(unittest.TestCase):
         sql(f"CREATE DATABASE {database};")
         self.addCleanup(sql, f"DROP DATABASE {database};")
         sql(f"""
-CREATE TABLE public._prisma_migrations (migration_name text, checksum text, finished_at timestamptz, rolled_back_at timestamptz);
+CREATE TABLE public._prisma_migrations (
+ migration_name text, checksum text, started_at timestamptz NOT NULL DEFAULT now(),
+ finished_at timestamptz, rolled_back_at timestamptz);
 CREATE TABLE public.maintenance_admission (singleton boolean, open boolean, epoch bigint);
 CREATE TABLE public.runtime_lifecycle_intents (state text);
 CREATE TABLE public.runtime_dispatch_outbox ("nextAttemptAt" timestamptz);
@@ -118,6 +140,9 @@ CREATE TABLE public.deployment_runtime_instances (
 CREATE TABLE public.github_installations (id uuid);
 INSERT INTO public.maintenance_admission VALUES (true, false, 7);
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO {role};
+GRANT USAGE, CREATE ON SCHEMA public TO {role};
+GRANT INSERT, UPDATE ON public._prisma_migrations TO {role};
+GRANT REFERENCES ON public.deployment_runtime_instances TO {role};
 GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {role};
 """, database)
         oid, system_id = sql(
@@ -128,7 +153,8 @@ GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {role};
         def insert(rows):
             for row in rows:
                 name, checksum, _ = row.split("|")
-                sql(f"INSERT INTO public._prisma_migrations VALUES ('{name}', '{checksum}', now(), NULL);", database)
+                sql(f"INSERT INTO public._prisma_migrations (migration_name, checksum, finished_at) VALUES ('{name}', '{checksum}', now());",
+                    database)
 
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "migration.json"
@@ -137,6 +163,9 @@ GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {role};
                                               admission_epoch=7, api_db_role=role, worker_db_role=role)))
             config.chmod(0o600)
             insert(expected[:-1])
+            with self.assertRaisesRegex(migrate.Refusal, "does-not-own-github-installations"):
+                migrate.run("baseline", ROOT, config, True)
+            sql(f"ALTER TABLE public.github_installations OWNER TO {role};", database)
             migrate.run("baseline", ROOT, config, True)
             with self.assertRaisesRegex(migrate.Refusal, "target-ledger-mismatch"):
                 migrate.run("closed", ROOT, config, True)
@@ -149,9 +178,100 @@ GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {role};
             grant_target = dict(json.loads(config.read_text()), user="postgres", password="fixture-admin")
             migrate.grant_hosting_access(grant_target)
             migrate.run("closed", ROOT, config, True)
+            sql('ALTER TABLE public.github_installations ALTER COLUMN "githubAppId" TYPE text;', database)
+            with self.assertRaisesRegex(migrate.Refusal, "hosting-schema-mismatch"):
+                migrate.run("closed", ROOT, config, True)
+            sql('ALTER TABLE public.github_installations ALTER COLUMN "githubAppId" TYPE bigint USING NULL;', database)
             sql('INSERT INTO public.runtime_dispatch_outbox VALUES (now());', database)
             with self.assertRaisesRegex(migrate.Refusal, "unsettled-dispatch"):
                 migrate.run("settled", ROOT, config, True)
+
+
+@unittest.skipUnless(os.getenv("CLOUDPILOT_DISPOSABLE_FIXTURE") == "yes" and os.getenv("FIXTURE_POSTGRES_PORT")
+                     and os.getenv("FIXTURE_PRISMA_NODE"), "requires disposable PostgreSQL and the pinned Prisma CLI")
+class LivePrismaRecoveryTests(unittest.TestCase):
+    def test_real_prisma_42501_manual_repair_and_resolve_preserve_both_ledger_rows(self):
+        port = int(os.environ["FIXTURE_POSTGRES_PORT"])
+        node = os.environ["FIXTURE_PRISMA_NODE"]
+        suffix = uuid4().hex[:10]
+        database = "recovery_" + suffix
+        executor, owner, api, worker = (kind + "_" + suffix for kind in ("executor", "owner", "api", "worker"))
+        env = dict(migrate.ENV, PGHOST="127.0.0.1", PGPORT=str(port))
+
+        def sql(statement, db="fixture", role="postgres", password="fixture-admin"):
+            return subprocess.run(["/usr/bin/psql", "-XwqAt", "-F", "|", "-v", "ON_ERROR_STOP=1"],
+                                  env=dict(env, PGDATABASE=db, PGUSER=role, PGPASSWORD=password),
+                                  input=statement, text=True, capture_output=True, timeout=10, check=True).stdout.strip()
+
+        for role in (executor, owner, api, worker):
+            sql(f"CREATE ROLE {role} LOGIN PASSWORD 'fixture-recovery';")
+            self.addCleanup(sql, f"DROP ROLE {role};")
+        sql(f"CREATE DATABASE {database} OWNER {executor};")
+        self.addCleanup(sql, f"DROP DATABASE {database};")
+        sql(f"GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {executor};", database)
+        with tempfile.TemporaryDirectory() as directory:
+            release = Path(directory)
+            (release / "node_modules").symlink_to(ROOT / "node_modules", target_is_directory=True)
+            package = release / "packages/database"
+            schema = package / "prisma"
+            migrations = schema / "migrations"
+            source = ROOT / "packages/database/prisma"
+            shutil.copytree(source / "migrations", migrations, ignore=shutil.ignore_patterns(migrate.HOSTING_MIGRATION))
+            shutil.copyfile(source / "schema.prisma", schema / "schema.prisma")
+            (package / "prisma.config.ts").write_text("""
+import { defineConfig, env } from "prisma/config";
+export default defineConfig({ schema: "prisma/schema.prisma", migrations: { path: "prisma/migrations" },
+  datasource: { url: env("DATABASE_URL") } });
+""")
+
+            def prisma(*args):
+                return subprocess.run([node, str(release / "node_modules/prisma/build/index.js"), "migrate", *args],
+                                      cwd=package, env=dict(os.environ, DATABASE_URL=
+                                          f"postgresql://{executor}:fixture-recovery@127.0.0.1:{port}/{database}"),
+                                      text=True, capture_output=True, timeout=180)
+
+            baseline = prisma("deploy")
+            self.assertEqual(baseline.returncode, 0, baseline.stderr)
+            shutil.copytree(source / "migrations" / migrate.HOSTING_MIGRATION, migrations / migrate.HOSTING_MIGRATION)
+            sql(f"GRANT USAGE, CREATE ON SCHEMA public TO {owner};"
+                f"ALTER TABLE public.github_installations OWNER TO {owner};", database)
+            oid, system_id = sql(
+                "SELECT oid, (SELECT system_identifier FROM pg_control_system()) FROM pg_database WHERE datname=current_database();",
+                database).split("|")
+            target = dict(port=port, database=database, user=executor, password="fixture-recovery",
+                          database_oid=int(oid), system_identifier=int(system_id), os_user="nobody",
+                          admission_epoch=0, api_db_role=api, worker_db_role=worker)
+            config = release / "migration.json"
+            config.write_text(json.dumps(target))
+            config.chmod(0o600)
+            with self.assertRaisesRegex(migrate.Refusal, "does-not-own-github-installations"):
+                migrate.run("baseline", release, config, True)
+            failed = prisma("deploy")
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("42501", failed.stdout + failed.stderr)
+            self.assertEqual(sql("SELECT to_regclass('public.application_routes') IS NOT NULL", database), "t")
+            with self.assertRaisesRegex(migrate.Refusal, "target-ledger-mismatch"):
+                migrate.run("closed", release, config, True)
+
+            where = "WHERE migration_name = '" + migrate.HOSTING_MIGRATION + "'"
+            failed_id = sql("SELECT id FROM public._prisma_migrations " + where, database)
+            sql('ALTER TABLE public.github_installations ADD COLUMN "githubAppId" bigint,'
+                ' ADD COLUMN "lastVerifiedAt" timestamp(3);', database, owner, "fixture-recovery")
+            resolved = prisma("resolve", "--applied", migrate.HOSTING_MIGRATION)
+            self.assertEqual(resolved.returncode, 0, resolved.stderr)
+            before = sql("SELECT id, finished_at IS NOT NULL, rolled_back_at IS NOT NULL "
+                         "FROM public._prisma_migrations " + where + " ORDER BY started_at, id", database).splitlines()
+            self.assertEqual(len(before), 2)
+            self.assertIn(f"{failed_id}|f|t", before)
+            self.assertTrue(any(row.endswith("|t|f") for row in before))
+            with self.assertRaisesRegex(migrate.Refusal, "hosting-grants-mismatch"):
+                migrate.run("closed", release, config, True)
+            migrate.grant_hosting_access(target)
+            migrate.run("closed", release, config, True)
+            migrate.run("settled", release, config, True)
+            after = sql("SELECT id, finished_at IS NOT NULL, rolled_back_at IS NOT NULL "
+                        "FROM public._prisma_migrations " + where + " ORDER BY started_at, id", database).splitlines()
+            self.assertEqual(after, before)
 
 
 if __name__ == "__main__":

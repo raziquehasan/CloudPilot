@@ -22,6 +22,13 @@ REQUIRED = (
     "package-lock.json", "apps/api/dist/server.js", "apps/worker/dist/worker.js",
     "apps/web/.next/BUILD_ID", "apps/web/.next/server", "apps/web/.next/static", "node_modules",
 )
+RECOVERY_FILES = (
+    "cloudpilot-release.sh", "cloudpilot-release-migrate.py", "cloudpilot-release-hosting-schema.json",
+    "cloudpilot-release-verify.py", "cloudpilot-release-console-config.py",
+    "cloudpilot-release-evidence.py", "cloudpilot-release-phase6.py",
+)
+RECOVERY_MANIFEST = "recovery-toolkit.json"
+RECOVERY_SIGNATURE = "recovery-toolkit.sig"
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0",
        "GIT_CONFIG_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_NO_LAZY_FETCH": "1"}
 
@@ -245,9 +252,7 @@ def create_manifest(root, provenance, commit=STAGED, *, immutable=False):
             "entries": inspect(root, commit, immutable=immutable)}
 
 
-def verify_manifest(root, manifest_path, signature, public_key, key_digest, commit=STAGED, *, immutable=False):
-    raw = manifest_path.read_bytes()
-    check(len(raw) <= 128 * 1024 * 1024, "manifest-too-large")
+def verify_signature(raw, signature, public_key, key_digest):
     key = public_key.read_bytes()
     check(hashlib.sha256(key).hexdigest() == key_digest, "untrusted-signing-key")
     with tempfile.TemporaryDirectory() as temp:
@@ -259,10 +264,43 @@ def verify_manifest(root, manifest_path, signature, public_key, key_digest, comm
                      "-signature", str(pinned / "sig")], stdin=raw)
         except subprocess.CalledProcessError:
             raise Refusal("invalid-manifest-signature") from None
+
+
+def verify_manifest(root, manifest_path, signature, public_key, key_digest, commit=STAGED, *, immutable=False):
+    raw = manifest_path.read_bytes()
+    check(len(raw) <= 128 * 1024 * 1024, "manifest-too-large")
+    verify_signature(raw, signature, public_key, key_digest)
     decoded = json.loads(raw, object_pairs_hook=json_object)
     check(isinstance(decoded, dict) and decoded.get("commit") == commit, "unexpected-manifest-commit")
     check(decoded == create_manifest(root, decoded["provenance"], commit, immutable=immutable), "manifest-tree-mismatch")
     return decoded["provenance"]
+
+
+def recovery_manifest(root, application_commit, toolkit_commit):
+    check(all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{40}", value)
+              for value in (application_commit, toolkit_commit)), "invalid-recovery-pin")
+    return {"format": "phase6-recovery-v1", "application_commit": application_commit, "toolkit_commit": toolkit_commit,
+            "files": {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in RECOVERY_FILES}}
+
+
+def verify_recovery_toolkit(root, application_commit, public_key, key_digest):
+    check(os.geteuid() == 0, "root-required")
+    parent = open_root(root.parent, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        status = os.fstat(parent)
+        check(status.st_uid == 0 and not status.st_mode & 0o022, "writable-recovery-toolkit-parent")
+    finally:
+        os.close(parent)
+    entries = scan(root, immutable=True)
+    check(set(entries) == set(RECOVERY_FILES) | {RECOVERY_MANIFEST, RECOVERY_SIGNATURE}
+          and all(entry["type"] == "file" for entry in entries.values()), "unexpected-recovery-toolkit-files")
+    raw = (root / RECOVERY_MANIFEST).read_bytes()
+    check(len(raw) <= 8192, "manifest-too-large")
+    verify_signature(raw, root / RECOVERY_SIGNATURE, public_key, key_digest)
+    manifest = json.loads(raw, object_pairs_hook=json_object)
+    check(isinstance(manifest, dict) and manifest == recovery_manifest(root, application_commit, manifest.get("toolkit_commit")),
+          "recovery-toolkit-checksum-or-pin-mismatch")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def inventory(destination):
@@ -465,6 +503,15 @@ def main():
     verify.add_argument("--immutable", action="store_true")
     verify.add_argument("--frontend-origin")
     verify.add_argument("--console-release-id")
+    recovery_create = sub.add_parser("recovery-manifest")
+    recovery_create.add_argument("root", type=Path)
+    recovery_create.add_argument("application_commit")
+    recovery_create.add_argument("toolkit_commit")
+    recovery_verify = sub.add_parser("verify-recovery-toolkit")
+    recovery_verify.add_argument("root", type=Path)
+    recovery_verify.add_argument("application_commit")
+    recovery_verify.add_argument("public_key", type=Path)
+    recovery_verify.add_argument("key_digest")
     config = sub.add_parser("configuration-diagnostic")
     config.add_argument("private_plan", type=Path)
     permissions = sub.add_parser("permissions-diagnostic")
@@ -474,6 +521,12 @@ def main():
     incident.add_argument("destination", type=Path)
     args = parser.parse_args()
     try:
+        if args.action == "recovery-manifest":
+            print(json.dumps(recovery_manifest(args.root, args.application_commit, args.toolkit_commit), sort_keys=True))
+            return 0
+        if args.action == "verify-recovery-toolkit":
+            print(verify_recovery_toolkit(args.root, args.application_commit, args.public_key, args.key_digest))
+            return 0
         if args.action == "manifest":
             # Caller redirects to an approved private path outside the build.
             provenance = json.loads(args.provenance.read_bytes(), object_pairs_hook=json_object)

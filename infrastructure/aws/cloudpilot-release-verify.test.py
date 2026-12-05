@@ -106,6 +106,41 @@ class VerificationTests(unittest.TestCase):
             with self.assertRaisesRegex(verify.Refusal, "unsafe-symlink"):
                 verify.scan(root)
 
+    @unittest.skipUnless(getattr(os, "geteuid", lambda: -1)() == 0, "requires disposable Linux root")
+    def test_signed_recovery_toolkit_is_bound_to_the_existing_application_and_exact_files(self):
+        application = "a" * 40
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp)
+            root = parent / "recovery"
+            root.mkdir(mode=0o700)
+            for name in verify.RECOVERY_FILES:
+                (root / name).write_text(f"fixture {name}")
+            manifest = root / verify.RECOVERY_MANIFEST
+            signature = root / verify.RECOVERY_SIGNATURE
+            manifest.write_text(json.dumps(verify.recovery_manifest(root, application, "b" * 40)))
+            private_key, public_key = parent / "offline.key", parent / "trusted.pub"
+            verify.command(["openssl", "genpkey", "-algorithm", "RSA", "-out", str(private_key)])
+            verify.command(["openssl", "pkey", "-in", str(private_key), "-pubout", "-out", str(public_key)])
+            verify.command(["openssl", "dgst", "-sha256", "-sign", str(private_key), "-out", str(signature), str(manifest)])
+            digest = hashlib.sha256(public_key.read_bytes()).hexdigest()
+            self.assertEqual(verify.verify_recovery_toolkit(root, application, public_key, digest),
+                             hashlib.sha256(manifest.read_bytes()).hexdigest())
+            with self.assertRaisesRegex(verify.Refusal, "untrusted-signing-key"):
+                verify.verify_recovery_toolkit(root, application, public_key, "0" * 64)
+            with self.assertRaisesRegex(verify.Refusal, "recovery-toolkit-checksum-or-pin-mismatch"):
+                verify.verify_recovery_toolkit(root, "c" * 40, public_key, digest)
+            original = manifest.read_bytes()
+            manifest.write_bytes(original + b" ")
+            with self.assertRaisesRegex(verify.Refusal, "invalid-manifest-signature"):
+                verify.verify_recovery_toolkit(root, application, public_key, digest)
+            manifest.write_bytes(original)
+            (root / "cloudpilot-release-migrate.py").write_text("changed fixture")
+            with self.assertRaisesRegex(verify.Refusal, "recovery-toolkit-checksum-or-pin-mismatch"):
+                verify.verify_recovery_toolkit(root, application, public_key, digest)
+            (root / "unsigned.py").write_text("unexpected fixture")
+            with self.assertRaisesRegex(verify.Refusal, "unexpected-recovery-toolkit-files"):
+                verify.verify_recovery_toolkit(root, application, public_key, digest)
+
     def test_configuration_precedence_defaults_and_unsupported_syntax(self):
         result = verify.resolve("FLAG=true", ["FLAG=false", "FLAG=0"], ["FLAG=1", "OTHER=yes"])
         self.assertFalse(verify.boolean(result, "FLAG", True))

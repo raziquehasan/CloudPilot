@@ -1,0 +1,61 @@
+{
+  "columns": [
+    ["id", "uuid", true, "gen_random_uuid()", "", ""],
+    ["workspaceId", "uuid", true, null, "", ""],
+    ["projectId", "uuid", true, null, "", ""],
+    ["deploymentId", "uuid", true, null, "", ""],
+    ["runtimeInstanceId", "uuid", true, null, "", ""],
+    ["runtimeGeneration", "integer", true, null, "", ""],
+    ["kind", "public.\"ApplicationRouteKind\"", true, null, "", ""],
+    ["hostname", "character varying(253)", true, null, "", ""],
+    ["status", "public.\"ApplicationRouteStatus\"", true, "'PENDING'::public.\"ApplicationRouteStatus\"", "", ""],
+    ["upstreamAddress", "character varying(45)", false, null, "", ""],
+    ["upstreamPort", "integer", false, null, "", ""],
+    ["upstreamEndpointId", "character varying(64)", false, null, "", ""],
+    ["dockerStartedAt", "character varying(64)", false, null, "", ""],
+    ["runtimeReadyAt", "timestamp(3) without time zone", false, null, "", ""],
+    ["revision", "integer", true, "0", "", ""],
+    ["attempts", "integer", true, "0", "", ""],
+    ["nextAttemptAt", "timestamp(3) without time zone", false, "CURRENT_TIMESTAMP", "", ""],
+    ["leaseExpiresAt", "timestamp(3) without time zone", false, null, "", ""],
+    ["probeToken", "uuid", false, null, "", ""],
+    ["promote", "boolean", true, "false", "", ""],
+    ["autoPromote", "boolean", true, "true", "", ""],
+    ["promotionEpoch", "integer", true, "0", "", ""],
+    ["verifiedAt", "timestamp(3) without time zone", false, null, "", ""],
+    ["verificationKey", "character varying(64)", false, null, "", ""],
+    ["failureCode", "character varying(64)", false, null, "", ""],
+    ["createdAt", "timestamp(3) without time zone", true, "CURRENT_TIMESTAMP", "", ""],
+    ["updatedAt", "timestamp(3) without time zone", true, null, "", ""]
+  ],
+  "constraints": [
+    ["app_route_active_target", "CHECK (((status <> 'ACTIVE'::public.\"ApplicationRouteStatus\") OR ((\"verifiedAt\" IS NOT NULL) AND (\"upstreamAddress\" IS NOT NULL) AND (\"upstreamPort\" IS NOT NULL) AND (\"dockerStartedAt\" IS NOT NULL) AND (\"runtimeReadyAt\" IS NOT NULL) AND (\"upstreamEndpointId\" IS NOT NULL) AND (\"verificationKey\" IS NOT NULL))))", true],
+    ["app_route_runtime_fkey", "FOREIGN KEY (\"workspaceId\", \"projectId\", \"deploymentId\", \"runtimeInstanceId\") REFERENCES public.deployment_runtime_instances(\"workspaceId\", \"projectId\", \"deploymentId\", id) ON UPDATE CASCADE ON DELETE CASCADE", true],
+    ["application_routes_attempts_check", "CHECK ((attempts >= 0))", true],
+    ["application_routes_hostname_key", "UNIQUE (hostname)", true],
+    ["application_routes_pkey", "PRIMARY KEY (id)", true],
+    ["application_routes_probeToken_key", "UNIQUE (\"probeToken\")", true],
+    ["application_routes_promotionEpoch_check", "CHECK ((\"promotionEpoch\" >= 0))", true],
+    ["application_routes_revision_check", "CHECK ((revision >= 0))", true],
+    ["application_routes_runtimeGeneration_check", "CHECK ((\"runtimeGeneration\" > 0))", true],
+    ["application_routes_upstreamPort_check", "CHECK (((\"upstreamPort\" >= 1) AND (\"upstreamPort\" <= 65535)))", true]
+  ],
+  "customTriggers": 0,
+  "enums": {"ApplicationRouteKind": ["STABLE", "PREVIEW"], "ApplicationRouteStatus": ["PENDING", "PROVISIONING", "VERIFYING", "ACTIVE", "FAILED", "DISABLED"]},
+  "github": [
+    ["githubAppId", "bigint", false, null, "", ""],
+    ["lastVerifiedAt", "timestamp(3) without time zone", false, null, "", ""]
+  ],
+  "indexes": [
+    ["app_route_one_preview", "CREATE UNIQUE INDEX app_route_one_preview ON public.application_routes USING btree (\"workspaceId\", \"projectId\", \"deploymentId\") WHERE (kind = 'PREVIEW'::public.\"ApplicationRouteKind\")", true, true],
+    ["app_route_one_stable", "CREATE UNIQUE INDEX app_route_one_stable ON public.application_routes USING btree (\"workspaceId\", \"projectId\") WHERE (kind = 'STABLE'::public.\"ApplicationRouteKind\")", true, true],
+    ["app_route_runtime_idx", "CREATE INDEX app_route_runtime_idx ON public.application_routes USING btree (\"workspaceId\", \"projectId\", \"deploymentId\", \"runtimeInstanceId\")", true, true],
+    ["application_routes_hostname_key", "CREATE UNIQUE INDEX application_routes_hostname_key ON public.application_routes USING btree (hostname)", true, true],
+    ["application_routes_pkey", "CREATE UNIQUE INDEX application_routes_pkey ON public.application_routes USING btree (id)", true, true],
+    ["application_routes_probeToken_key", "CREATE UNIQUE INDEX \"application_routes_probeToken_key\" ON public.application_routes USING btree (\"probeToken\")", true, true],
+    ["application_routes_status_nextAttemptAt_idx", "CREATE INDEX \"application_routes_status_nextAttemptAt_idx\" ON public.application_routes USING btree (status, \"nextAttemptAt\")", true, true],
+    ["application_routes_workspaceId_projectId_kind_idx", "CREATE INDEX \"application_routes_workspaceId_projectId_kind_idx\" ON public.application_routes USING btree (\"workspaceId\", \"projectId\", kind)", true, true]
+  ],
+  "rules": 0,
+  "table": ["r", "p", false, false, false]
+}

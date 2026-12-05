@@ -33,9 +33,11 @@ TOOLKIT = (
 )
 PHASE6_TOOLKIT = (
     "infrastructure/aws/cloudpilot-release-phase6.py",
+    "infrastructure/aws/cloudpilot-release-hosting-schema.json",
     "infrastructure/aws/workload-hosting",
     "infrastructure/nginx/workload-site.conf.template",
     "docs/phase-6-workload-release.md",
+    "docs/phase-6-migration-recovery.md",
 )
 ARCHIVES = ("application.tar.gz", "toolkit.tar.gz", "landing-assets.tar.gz")
 MEMBERS = {*ARCHIVES, "receipt.json", "provenance.json", "manifest.json"}

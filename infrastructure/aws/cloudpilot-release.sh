@@ -374,7 +374,13 @@ verify_artifacts() {
 migration() {
   local -a profile=()
   if [[ $phase6 == yes ]]; then profile=(--phase6); fi
-  bounded 230s python3 -I "$toolkit/cloudpilot-release-migrate.py" "$1" "$new" "$inputs/migration.json" "${profile[@]}" >/dev/null
+  local outcome
+  # The verifier emits only a fixed stage label. Keep database and subprocess output private.
+  outcome=$(timeout --kill-after=3s 230s python3 -I "$toolkit/cloudpilot-release-migrate.py" \
+    "$1" "$new" "$inputs/migration.json" "${profile[@]}" 2>&1) || {
+    if [[ $outcome =~ ^NO-GO\ \[[a-z0-9-]+\]$ ]]; then printf '%s\n' "$outcome" >&3; fi
+    return 1
+  }
 }
 
 verify_disabled_features() {
@@ -691,6 +697,90 @@ check_state() {
   done
 }
 
+verified_recovery_toolkit() {
+  local digest
+  digest=$(<"$inputs/signing.sha256")
+  [[ $digest =~ ^[a-f0-9]{64}$ ]] || return 1
+  bounded 30s python3 -I "$toolkit/cloudpilot-release-verify.py" verify-recovery-toolkit \
+    "$toolkit" "$new_sha" "$inputs/signing.pub" "$digest"
+}
+
+require_stopped_units() {
+  local unit state_name pid group
+  for unit in "${units[@]}"; do
+    state_name=$(property "$unit" ActiveState) || fail
+    pid=$(property "$unit" MainPID) || fail
+    group=$(property "$unit" ControlGroup) || fail
+    [[ $state_name =~ ^(inactive|failed)$ && $pid == 0 ]] || fail
+    empty_cgroup "$group" || fail
+  done
+}
+
+verify_migration_recovery_state() {
+  local marker unit path
+  check_state
+  step='verify-migration-recovery-state'
+  for marker in interruption-started migration-started; do private_input "$state/$marker" || fail; done
+  for marker in migration-verified rollback-verified; do
+    [[ ! -e $state/$marker && ! -L $state/$marker ]] || fail
+  done
+  [[ $(<"$state/docker-invocation") == "$docker_invocation" &&
+     $(<"$state/firewall-invocation") == "$firewall_invocation" ]] || fail
+  dependencies_unchanged || fail
+  wait_for_idle_systemd || fail
+  require_stopped_units
+  for unit in "${units[@]}"; do
+    path=$(override "$unit")
+    [[ ! -e $path && ! -L $path ]] || fail
+  done
+  [[ $(git_read "$old" rev-parse --verify HEAD) == "$old_sha" ]] || fail
+  verify_config "$old"
+}
+
+validate_verified_migration() {
+  step='verify-migration-receipt'
+  local receipt toolkit_digest
+  private_input "$state/migration-verified" || fail
+  reconciled=no
+  if [[ ! -s $state/migration-verified ]]; then return; fi
+  [[ $phase6 == yes ]] || fail
+  receipt=$(<"$state/migration-verified")
+  toolkit_digest=$(verified_recovery_toolkit) || fail
+  [[ $toolkit_digest =~ ^[a-f0-9]{64}$ && $receipt == "phase6-reconciled-v1 $new_sha $toolkit_digest" ]] || fail
+  reconciled=yes
+}
+
+missing_recovery_overrides() {
+  local unit path
+  for unit in "${units[@]}"; do
+    path=$(override "$unit")
+    if [[ ! -f $path || $(property "$unit" WorkingDirectory) != "$new" ||
+          $(property "$unit" NeedDaemonReload) != no ]]; then return 0; fi
+  done
+  return 1
+}
+
+install_recovered_overrides() {
+  local unit root path
+  step='resume-recovered-overrides'
+  require_stopped_units
+  # An interrupted resume may have linked only some recorded overrides. Check
+  # the loaded settings against the original or candidate fingerprints before reloading.
+  for unit in "${units[@]}"; do
+    root=$(property "$unit" WorkingDirectory)
+    [[ $(property "$unit" LoadState) == loaded && ( $root == "$old" || $root == "$new" ) ]] || fail
+    verify_settings "$unit" yes
+  done
+  for unit in "${units[@]}"; do
+    path=$(override "$unit")
+    if [[ ! -e $path && ! -L $path ]]; then ln -T -- "$(dropin_record "$unit")" "$path"; fi
+  done
+  check_state
+  step='resume-recovered-reload'
+  ctl daemon-reload >/dev/null
+  verify_config "$new"
+}
+
 if [[ ${1:-} == --console ]]; then
   shift
   console=yes
@@ -720,8 +810,9 @@ elif [[ ${1:-} == --phase6 ]]; then
 fi
 
 case ${1:-} in
-  --help) printf 'Usage: cloudpilot-release.sh [--console | --phase6 COMMIT] {preflight|deploy|resume|rollback}\n'; exit 0 ;;
+  --help) printf 'Usage: cloudpilot-release.sh [--console | --phase6 COMMIT] {preflight|deploy|recover-migration|resume|rollback}\n'; exit 0 ;;
   preflight|deploy|resume|rollback) mode=$1 ;;
+  recover-migration) [[ $phase6 == yes ]] || fail; mode=$1 ;;
   *) fail ;;
 esac
 [[ $# == 1 && $EUID == 0 ]] || fail
@@ -739,7 +830,34 @@ docker_invocation=$(property docker.service InvocationID)
 firewall_invocation=$(property cloudpilot-metadata-early.service InvocationID)
 [[ $docker_invocation =~ ^[0-9a-f]{32}$ && $firewall_invocation =~ ^[0-9a-f]{32}$ ]] || fail
 
-if [[ $mode != rollback && $mode != resume ]]; then
+if [[ $mode == recover-migration ]]; then
+  transaction=yes
+  verify_migration_recovery_state
+  step='verify-recovery-toolkit'
+  toolkit_digest=$(verified_recovery_toolkit) || fail
+  [[ $toolkit_digest =~ ^[a-f0-9]{64}$ ]] || fail
+  step='verify-recovery-application'
+  verify_artifacts
+  check_evidence release
+  check_evidence drain
+  step='authorize-migration-recovery'
+  ask "RECOVER-MIGRATION-$release_tag" 'Confirm the database owner reconciliation, reviewed backup and continued workload containment.'
+  verify_migration_recovery_state
+  step='verify-reconciled-migration'
+  [[ $(verified_recovery_toolkit) == "$toolkit_digest" ]] || fail
+  verify_artifacts
+  migration closed || fail
+  verify_migration_recovery_state
+  check_evidence release
+  check_evidence drain
+  step='record-migration-recovery'
+  receipt=$(mktemp "$state/.migration-verified.XXXXXXXX")
+  printf 'phase6-reconciled-v1 %s %s\n' "$new_sha" "$toolkit_digest" >"$receipt"
+  sync -f "$receipt"
+  mv -T -- "$receipt" "$state/migration-verified"
+  sync -f "$state"
+  printf 'Reconciled migration verified. Services remain stopped. Collect fresh resume evidence before a separate resume.\n'
+elif [[ $mode != rollback && $mode != resume ]]; then
   step=release-preconditions
   [[ ! -e $state && ! -L $state ]] || fail
   check_evidence release
@@ -834,9 +952,11 @@ elif [[ $mode == resume ]]; then
   if [[ $phase6 == yes ]]; then verify_hosting_edge; fi
 
   step=resume-migration-markers
-  for marker in interruption-started migration-started migration-verified; do
+  for marker in interruption-started migration-started; do
     private_input "$state/$marker" || fail
   done
+  private_input "$state/migration-verified" || fail
+  validate_verified_migration
 
   step=resume-dependency-continuity
   [[ $(<"$state/docker-invocation") == "$docker_invocation" &&
@@ -846,13 +966,18 @@ elif [[ $mode == resume ]]; then
   no_jobs || fail
 
   step=resume-override-integrity
-  for unit in "${units[@]}"; do
-    path=$(override "$unit")
-    [[ -f $path && ! -L $path &&
-       $path -ef $(dropin_record "$unit") ]] || fail
-  done
+  recovery_install=no
+  if [[ $reconciled == yes ]] && missing_recovery_overrides; then
+    require_stopped_units
+    recovery_install=yes
+  else
+    for unit in "${units[@]}"; do
+      path=$(override "$unit")
+      [[ -f $path && ! -L $path && $path -ef $(dropin_record "$unit") ]] || fail
+    done
 
-  verify_config "$new"
+    verify_config "$new"
+  fi
 
   step=resume-artifacts
   verify_artifacts
@@ -883,6 +1008,11 @@ elif [[ $mode == resume ]]; then
   check_evidence drain
   dependencies_unchanged || fail
   no_jobs || fail
+  if [[ $recovery_install == yes ]]; then
+    step='resume-reconciled-migration'
+    migration closed || fail
+    install_recovered_overrides
+  fi
 
   for unit in "${start_order[@]}"; do
     step="resume-start $unit"
@@ -960,7 +1090,11 @@ else
   step=rollback-migration-state
   if [[ -e $state/migration-started || -L $state/migration-started ]]; then
     private_input "$state/migration-started" || fail
-    private_input "$state/migration-verified" || fail
+    if [[ -s $state/migration-verified ]]; then
+      validate_verified_migration
+    else
+      private_input "$state/migration-verified" || fail
+    fi
     migration settled || fail
   else
     migration baseline || fail
