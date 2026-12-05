@@ -211,7 +211,7 @@ jobs:
           bash -n infrastructure/aws/cloudpilot-release.sh
           bash -n infrastructure/aws/cloudpilot-release.systemd-test.sh
           bash -n infrastructure/aws/cloudpilot-release-rehearsal.sh
-          shellcheck infrastructure/aws/cloudpilot-release.sh infrastructure/aws/cloudpilot-release.systemd-test.sh +            infrastructure/aws/cloudpilot-release-rehearsal.sh infrastructure/aws/workload-hosting/*.sh
+          shellcheck infrastructure/aws/cloudpilot-release.sh infrastructure/aws/cloudpilot-release.systemd-test.sh infrastructure/aws/cloudpilot-release-rehearsal.sh infrastructure/aws/workload-hosting/*.sh
       - name: Run deployment fixtures
         if: success() || failure()
         run: sudo python3 infrastructure/aws/cloudpilot-release.test.py -v
