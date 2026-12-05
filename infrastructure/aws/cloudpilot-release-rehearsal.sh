@@ -425,6 +425,10 @@ record.update(format="phase6-trust-rotation-v1", review_base_commit=verify["ROTA
 print(json.dumps(record, sort_keys=True))
 ' "$tool" "$package" >"$package/authorization.json"
   sha256sum "$package/authorization.json" | cut -d ' ' -f1 >"$scratch/rotation.approval"
+  echo "=== Disposable rotation package verification ==="
+  python3 -I "$tool/cloudpilot-release-verify.py" rotation-check \
+    "$state" "$inputs" "$candidate" "$tool" "$package" \
+    "$(cat "$scratch/rotation.approval")"
   release authorize-trust-rotation
   release evidence-recover-migration
   release recover-migration
