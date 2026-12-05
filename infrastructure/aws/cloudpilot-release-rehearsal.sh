@@ -109,6 +109,7 @@ install -m 0755 "$here/cloudpilot-release.sh" "$tool/"
 install -m 0644 "$here"/cloudpilot-release-{migrate,verify,evidence}.py "$tool/"
 install -m 0644 "$here/cloudpilot-release-console-config.py" "$tool/"
 install -m 0644 "$here/cloudpilot-release-phase6.py" "$tool/"
+install -m 0644 "$here/cloudpilot-release-hosting-schema.json" "$tool/"
 install -m 0644 "$here/startup-readiness/readiness.mjs" /usr/local/libexec/cloudpilot/
 install -m 0755 "$here/workload-security/apply-metadata-firewall.sh" /usr/local/sbin/cloudpilot-apply-metadata-firewall
 install -m 0644 "$here/workload-security/cloudpilot-metadata-early.service" /etc/systemd/system/
@@ -360,7 +361,17 @@ done
 timeout 40 bash -c 'until [[ $(REDISCLI_AUTH=fixture-redis-admin redis-cli -p 56379 --user fixture_admin ZSCORE rehearsal:diagnostic:completed release-rehearsal) =~ ^[0-9]+$ ]]; do sleep 1; done'
 if [[ $scenario == migration-failure ]]; then
   if [[ $profile == phase6 ]]; then
-    admin fixture <<< 'CREATE TABLE public.application_routes (fixture integer);'
+    admin fixture <<'SQL'
+CREATE FUNCTION public.rehearsal_refuse_route_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF current_user = 'fixture_migrator' THEN
+    RAISE EXCEPTION 'disposable fixture migration failure';
+  END IF;
+END;
+$$;
+CREATE EVENT TRIGGER rehearsal_refuse_route_ddl ON ddl_command_start WHEN TAG IN ('CREATE TYPE')
+EXECUTE FUNCTION public.rehearsal_refuse_route_ddl();
+SQL
   else
     admin fixture <<< 'CREATE TABLE public.aws_inventory_connections (fixture integer);'
   fi

@@ -30,7 +30,8 @@ OLD_ROOT = "/home/ubuntu/CloudPilot"
 NEW_ROOT = "/home/ubuntu/cloudpilot-releases/7403edc"
 PHASE6 = False
 REHEARSAL_MARKER = Path("/run")
-MODES = ("preflight", "deploy", "resume", "rollback")
+MODES = ("preflight", "deploy", "recover-migration", "resume", "rollback")
+STOPPED_MODES = {"recover-migration", "resume", "rollback"}
 DRAIN = ("queue-drain", "database-outbox-drain", "recovery-drain")
 GATES = (
     "release-provenance", "effective-flags", "identity-permissions",
@@ -739,7 +740,7 @@ def verify_docker_egress_nat(container_pid):
 def firewall_check(mode="preflight"):
     require(mode in MODES, "invalid-evidence-mode")
     require(rehearsal_run_id() is not None, "firewall-topology-review-required")
-    identities = verify_service_network_and_identities(allow_stopped=mode in ("rollback", "resume"))
+    identities = verify_service_network_and_identities(allow_stopped=mode in STOPPED_MODES)
     nft_policy(json.loads(run(["nft", "-j", "-n", "list", "table", "inet", "cloudpilot_metadata"])),
                identities["api"])
     nft_hook_reachability(json.loads(run(["nft", "-j", "-n", "list", "ruleset"])))
@@ -841,7 +842,7 @@ def console_firewall(mode, scope):
     if rehearsal_run_id() is not None:
         firewall_check(mode)
         return ()
-    identities = verify_service_network_and_identities(allow_stopped=mode in ("rollback", "resume"))
+    identities = verify_service_network_and_identities(allow_stopped=mode in STOPPED_MODES)
     nft_policy(json.loads(run(["nft", "-j", "-n", "list", "table", "inet", "cloudpilot_metadata"])), identities["api"])
     nft_hook_reachability(json.loads(run(["nft", "-j", "-n", "list", "ruleset"])))
     docker_forwarding(run(["iptables-save", "-c"]))
@@ -887,7 +888,8 @@ def console_effective_flags(mode, scope):
                 and root in (OLD_ROOT, NEW_ROOT)
                 and (
                     mode == "rollback"
-                    or (mode == "resume" and root == NEW_ROOT)
+                    or (mode == "resume" and (root == NEW_ROOT or (PHASE6 and root == OLD_ROOT and state in {"inactive", "failed"})))
+                    or (mode == "recover-migration" and root == OLD_ROOT and state in {"inactive", "failed"})
                     or (mode in ("preflight", "deploy") and root == OLD_ROOT)
                 ), "unapproved-unit-configuration")
         if state == "active":
@@ -898,7 +900,7 @@ def console_effective_flags(mode, scope):
                 expected = {"api": api, "web": web, "worker": worker}[role]
                 require(all(values.get(key) == value for key, value in expected.items()), "console-process-configuration-mismatch")
         else:
-            require(mode in ("rollback", "resume") and state in {"failed", "inactive"} and pid == "0",
+            require(mode in STOPPED_MODES and state in {"failed", "inactive"} and pid == "0",
                     "unverified-service-process")
             # No stopped process can submit. The runner independently compares
             # the recorded full unit fingerprints before starting rollback units.
@@ -931,6 +933,7 @@ def console_effective_flags(mode, scope):
 
 def collect(mode, gate, write):
     require(mode != "resume" or CONSOLE, "resume-requires-console")
+    require(mode != "recover-migration" or PHASE6, "migration-recovery-requires-phase6")
     require(os.geteuid() == 0, "root-required")
     if CONSOLE and gate in ("dependency-health", "metadata-firewall", "effective-flags"):
         identity = scope_identity()
@@ -971,6 +974,7 @@ def collect(mode, gate, write):
 
 
 def attest(mode, gate):
+    require(mode != "recover-migration" or PHASE6, "migration-recovery-requires-phase6")
     require(CONSOLE and os.geteuid() == 0 and sys.stdin.isatty()
             and gate in {"release-provenance", "identity-permissions", "submission-barrier"}
             and (gate != "submission-barrier" or mode != "preflight"), "operator-attestation-not-allowed")

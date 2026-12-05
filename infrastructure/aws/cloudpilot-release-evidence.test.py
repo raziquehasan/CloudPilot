@@ -37,7 +37,7 @@ class EvidenceTests(unittest.TestCase):
                                side_effect=collector.Refusal("fixture verification reached")) as verify,
                   self.assertRaisesRegex(collector.Refusal, "fixture verification reached")):
                 collector.firewall_check(mode)
-            verify.assert_called_once_with(allow_stopped=mode in ("resume", "rollback"))
+            verify.assert_called_once_with(allow_stopped=mode in {"recover-migration", "resume", "rollback"})
 
     def record(self):
         return collector.evidence(GATE, MODE, IDENTITY, "review-1", NOW)

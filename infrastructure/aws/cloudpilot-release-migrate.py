@@ -29,9 +29,18 @@ SELECT CASE WHEN pg_is_in_recovery() THEN 'replica' ELSE 'primary' END,
        (SELECT system_identifier FROM pg_control_system());
 """
 LEDGER = """
-SELECT migration_name, checksum,
-       CASE WHEN finished_at IS NOT NULL AND rolled_back_at IS NULL THEN 'finished' ELSE 'invalid' END
-FROM public._prisma_migrations ORDER BY migration_name;
+SELECT attempt.migration_name, attempt.checksum,
+       CASE
+         WHEN attempt.finished_at >= attempt.started_at AND attempt.rolled_back_at IS NULL THEN 'finished'
+         WHEN attempt.finished_at IS NULL AND attempt.rolled_back_at >= attempt.started_at AND EXISTS (
+           SELECT 1 FROM public._prisma_migrations AS successor
+           WHERE successor.migration_name = attempt.migration_name
+             AND successor.started_at >= attempt.rolled_back_at
+             AND successor.finished_at >= successor.started_at AND successor.rolled_back_at IS NULL
+         ) THEN 'rolled-back'
+         ELSE 'invalid'
+       END
+FROM public._prisma_migrations AS attempt ORDER BY attempt.migration_name, attempt.started_at;
 """
 SETTLED = """
 SELECT CASE WHEN NOT open AND singleton THEN 'closed' ELSE 'unsafe' END,
@@ -40,16 +49,53 @@ SELECT count(*) FROM public.runtime_lifecycle_intents WHERE state IN ('PENDING',
 SELECT count(*) FROM public.runtime_dispatch_outbox WHERE "nextAttemptAt" IS NOT NULL;
 SELECT count(*) FROM public.deployment_recovery_attempts WHERE status IN ('REQUESTED','RUNNING');
 """
+HOSTING_BASELINE = """
+SELECT to_regclass('public.application_routes') IS NULL
+   AND to_regtype('public."ApplicationRouteKind"') IS NULL
+   AND to_regtype('public."ApplicationRouteStatus"') IS NULL
+   AND NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('public.github_installations')
+       AND NOT attisdropped AND attname IN ('githubAppId', 'lastVerifiedAt'));
+SELECT COALESCE((SELECT relkind = 'r' AND pg_has_role(current_user, relowner, 'USAGE')
+   FROM pg_class WHERE oid = to_regclass('public.github_installations')), false);
+SELECT NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+   AND has_schema_privilege('public', 'USAGE') AND has_schema_privilege('public', 'CREATE')
+   AND has_table_privilege('public._prisma_migrations', 'SELECT')
+   AND has_table_privilege('public._prisma_migrations', 'INSERT')
+   AND has_table_privilege('public._prisma_migrations', 'UPDATE')
+   AND COALESCE(has_table_privilege(to_regclass('public.deployment_runtime_instances'), 'REFERENCES'), false);
+"""
 HOSTING_SCHEMA = """
-SELECT count(*) FROM information_schema.columns
- WHERE table_schema = 'public' AND (
-   (table_name = 'application_routes' AND column_name IN ('runtimeGeneration', 'revision', 'verificationKey',
-                                                         'upstreamEndpointId', 'verifiedAt')) OR
-   (table_name = 'github_installations' AND column_name IN ('githubAppId', 'lastVerifiedAt')));
-SELECT count(*) FROM pg_constraint WHERE conrelid = to_regclass('public.application_routes')
- AND convalidated AND conname IN ('app_route_runtime_fkey', 'app_route_active_target');
-SELECT count(*) FROM pg_index WHERE indrelid = to_regclass('public.application_routes') AND indisvalid AND indisunique
- AND indexrelid IN (to_regclass('public.app_route_one_stable'), to_regclass('public.app_route_one_preview'));
+WITH relations AS (
+  SELECT to_regclass('public.application_routes') AS route, to_regclass('public.github_installations') AS github
+), columns AS (
+  SELECT a.attrelid, a.attnum, a.attname,
+         jsonb_build_array(a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull,
+            pg_get_expr(d.adbin, d.adrelid), a.attidentity::text, a.attgenerated::text) AS definition
+  FROM pg_attribute a
+  LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+  CROSS JOIN relations r
+  WHERE a.attnum > 0 AND NOT a.attisdropped AND (a.attrelid = r.route OR
+        (a.attrelid = r.github AND a.attname IN ('githubAppId', 'lastVerifiedAt')))
+)
+SELECT jsonb_build_object(
+  'table', (SELECT jsonb_build_array(relkind, relpersistence, relrowsecurity, relforcerowsecurity, relispartition)
+            FROM pg_class WHERE oid = r.route),
+  'columns', (SELECT jsonb_agg(definition ORDER BY attnum) FROM columns WHERE attrelid = r.route),
+  'github', (SELECT jsonb_agg(definition ORDER BY attname) FROM columns WHERE attrelid = r.github),
+  'enums', (SELECT jsonb_object_agg(name, labels) FROM (
+    SELECT t.typname AS name, jsonb_agg(e.enumlabel ORDER BY e.enumsortorder) AS labels
+    FROM pg_type t JOIN pg_enum e ON e.enumtypid = t.oid JOIN pg_namespace n ON n.oid = t.typnamespace
+    WHERE n.nspname = 'public' AND t.typname IN ('ApplicationRouteKind', 'ApplicationRouteStatus')
+    GROUP BY t.typname) AS kinds),
+  'constraints', (SELECT jsonb_agg(jsonb_build_array(conname, pg_get_constraintdef(oid, false), convalidated)
+                                   ORDER BY conname) FROM pg_constraint WHERE conrelid = r.route),
+  'indexes', (SELECT jsonb_agg(jsonb_build_array(c.relname, pg_get_indexdef(i.indexrelid), i.indisvalid, i.indisready)
+                               ORDER BY c.relname) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+               WHERE i.indrelid = r.route),
+  'customTriggers', (SELECT count(*) FROM pg_trigger WHERE tgrelid = r.route AND NOT tgisinternal),
+  'rules', (SELECT count(*) FROM pg_rewrite WHERE ev_class = r.route)
+)
+FROM relations r;
 """
 
 
@@ -125,6 +171,20 @@ def expected_ledger(root, phase6=False):
             for name in names]
 
 
+def check_ledger(rows, expected, reason):
+    finished = set()
+    accepted = {tuple(row.split("|")[:2]) for row in expected}
+    for row in rows:
+        parts = row.split("|")
+        require(len(parts) == 3 and tuple(parts[:2]) in accepted, reason)
+        name, _, state = parts
+        require(state in {"finished", "rolled-back"}, reason)
+        if state == "finished":
+            require(name not in finished, reason)
+            finished.add(name)
+    require(len(finished) == len(accepted), reason)
+
+
 def deploy(root, target, actor):
     user = quote(target["user"], safe="")
     password = quote(target["password"], safe="")
@@ -167,10 +227,15 @@ def run(action, root, config_path, phase6=False):
     expected = expected_ledger(root, phase6)
     if action in ("baseline", "deploy"):
         baseline = expected[:-1] if phase6 else expected[:19]
-        rows = postgres(target, LEDGER + (SETTLED + HOSTING_SCHEMA if phase6 else ""))
-        baseline_suffix = [f"closed|{target['admission_epoch']}", "0", "0", "0", "0", "0", "0"] if phase6 else []
-        require((rows[:len(baseline)] if phase6 else rows) == baseline, "baseline-ledger-mismatch")
-        require(rows[len(baseline):] == baseline_suffix, "baseline-state-mismatch")
+        rows = postgres(target, LEDGER + (SETTLED + HOSTING_BASELINE if phase6 else ""))
+        if phase6:
+            check_ledger(rows[:-7], baseline, "baseline-ledger-mismatch")
+            require(rows[-7:-2] == [f"closed|{target['admission_epoch']}", "0", "0", "0", "t"],
+                    "baseline-state-mismatch")
+            require(rows[-2] == "t", "migration-executor-does-not-own-github-installations")
+            require(rows[-1] == "t", "migration-executor-missing-ddl-privileges")
+        else:
+            check_ledger(rows, baseline, "baseline-ledger-mismatch")
         if action == "deploy":
             deploy(root, target, actor)
             if phase6:
@@ -182,21 +247,24 @@ def run(action, root, config_path, phase6=False):
 SELECT CASE WHEN to_regclass('public.application_routes') IS NULL THEN 0 ELSE (
  SELECT count(*) FROM (VALUES ('{target["api_db_role"]}'), ('{target["worker_db_role"]}')) AS approved(role)
  WHERE EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role)
+ AND has_schema_privilege(role, 'public', 'USAGE')
  AND has_table_privilege(role, 'public.application_routes', 'SELECT')
  AND has_table_privilege(role, 'public.application_routes', 'INSERT')
  AND has_table_privilege(role, 'public.application_routes', 'UPDATE')) END;
 """
     rows = postgres(target, LEDGER + SETTLED + (HOSTING_SCHEMA if phase6 else "") + grants)
-    count = len(expected)
-    require(rows[:count] == expected and len(rows) == count + (8 if phase6 else 4), "target-ledger-mismatch")
+    suffix = 6 if phase6 else 4
+    check_ledger(rows[:-suffix], expected, "target-ledger-mismatch")
+    count = len(rows) - suffix
     admission = re.fullmatch(r"closed\|([0-9]+)", rows[count])
     epoch = target["admission_epoch"] if phase6 else 0
     require(admission and int(admission[1]) >= epoch
-            and (action != "closed" or int(admission[1]) == epoch), "admission-not-closed")
+            and (action == "settled" or int(admission[1]) == epoch), "admission-not-closed")
     require(rows[count + 1:count + 4] == ["0", "0", "0"], "unsettled-dispatch-or-recovery")
     if phase6:
-        require(rows[count + 4:count + 7] == ["7", "2", "2"], "hosting-schema-mismatch")
-        require(rows[count + 7] == "2", "hosting-grants-mismatch")
+        schema_path = Path(__file__).with_name("cloudpilot-release-hosting-schema.json")
+        require(json.loads(rows[count + 4]) == json.loads(schema_path.read_bytes()), "hosting-schema-mismatch")
+        require(rows[count + 5] == "2", "hosting-grants-mismatch")
 
 
 if __name__ == "__main__":

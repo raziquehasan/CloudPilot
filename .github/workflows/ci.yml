@@ -319,6 +319,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install pinned Prisma CLI for the migration recovery rehearsal
+        run: npm ci --workspace @cloudpilot/database
       - name: Ensure local PostgreSQL and Redis clients are present
         run: |
           if ! command -v psql >/dev/null || ! command -v redis-cli >/dev/null || ! command -v setfacl >/dev/null; then
@@ -358,8 +364,7 @@ jobs:
         env:
           FIXTURE_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
         run: |
-          sudo env CLOUDPILOT_DISPOSABLE_FIXTURE=yes FIXTURE_POSTGRES_PORT="$FIXTURE_POSTGRES_PORT" \
-            python3 -B infrastructure/aws/cloudpilot-release-migrate.test.py -v
+          sudo env CLOUDPILOT_DISPOSABLE_FIXTURE=yes FIXTURE_POSTGRES_PORT="$FIXTURE_POSTGRES_PORT" FIXTURE_PRISMA_NODE="$(command -v node)" python3 -B infrastructure/aws/cloudpilot-release-migrate.test.py -v
 
       - name: Rehearse five-identity dispatch and dual-pin containment on disposable services
         env:

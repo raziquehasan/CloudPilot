@@ -16,9 +16,15 @@ LIBRARY, MAIN = SCRIPT.split(ENTRY, 1)
 API, WEB, WORKER = ("cloudpilot-" + role + ".service" for role in ("api", "web", "worker"))
 
 FIXTURE = r"""
-ask() { :; }
+ask() {
+  [[ $fault != authorization-denied || $1 != RECOVER-MIGRATION-* ]] || fail
+}
 check_stage() { :; }
-verify_artifacts() { :; }
+verify_artifacts() { [[ $fault != invalid-app-signature ]] || fail; }
+verified_recovery_toolkit() {
+  [[ $fault != invalid-toolkit-signature ]] || return 1
+  printf '%064d\n' 1
+}
 verify_disabled_features() { :; }
 verify_console_listener() { :; }
 verify_hosting_edge() {
@@ -310,6 +316,49 @@ class ReleaseTests(unittest.TestCase):
         self.release("deploy", "migration:deploy", "migration-apply")
         self.release("resume", failure="resume-migration-markers")
         self.release("rollback", failure="rollback-migration-state")
+
+    def test_phase6_records_recovery_only_then_separate_resume_installs_overrides(self):
+        self.enable_phase6()
+        self.release("deploy", "migration:deploy", "migration-apply")
+        self.release("recover-migration")
+        receipt = self.state / "migration-verified"
+        self.assertRegex(receipt.read_text(), r"^phase6-reconciled-v1 [a-f0-9]{40} [a-f0-9]{64}\n$")
+        for unit in (API, WEB, WORKER):
+            self.assertFalse(self.override(unit).exists())
+            self.assertTrue((self.root / f"{unit}.stopped").is_file())
+        self.release("recover-migration", failure="verify-migration-recovery-state")
+        self.release("resume", "interrupt", "resume-recovered-overrides")
+        self.assertTrue(self.override(API).is_file())
+        self.assertFalse(self.override(WEB).exists())
+        self.release("resume")
+        self.release("rollback")
+        self.assert_restored()
+
+    def test_phase6_recovery_refuses_incomplete_or_unapproved_reconciliation(self):
+        self.enable_phase6()
+        self.release("deploy", "migration:deploy", "migration-apply")
+        for fault, reason in (
+            ("invalid-toolkit-signature", "verify-recovery-toolkit"),
+            ("invalid-app-signature", "verify-recovery-application"),
+            ("authorization-denied", "authorize-migration-recovery"),
+            ("migration:closed", "verify-reconciled-migration"),
+        ):
+            with self.subTest(fault=fault):
+                self.release("recover-migration", fault, reason)
+                self.assertFalse((self.state / "migration-verified").exists())
+                self.assertFalse(any(self.override(unit).exists() for unit in (API, WEB, WORKER)))
+        self.evidence_for("deploy")
+        self.release("recover-migration", failure="evidence-release-provenance", prepare_evidence=False)
+        active = self.root / f"{WORKER}.stopped"
+        active.unlink()
+        self.release("recover-migration", failure="verify-migration-recovery-state")
+        active.touch()
+        os.link(self.state / f"{API}.conf", self.override(API))
+        self.release("recover-migration", failure="verify-migration-recovery-state")
+        self.override(API).unlink()
+        (self.state / "inputs.sha256").write_text("modified inputs\n")
+        self.release("recover-migration", failure="verify-transaction")
+        self.assertFalse((self.state / "migration-verified").exists())
 
     def assert_restored(self):
         self.assertTrue((self.state / "rollback-verified").is_file())
