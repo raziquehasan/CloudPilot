@@ -6,10 +6,11 @@ import {
   githubStart,
 } from "../controllers/github-auth.controller.js";
 import { requireAuth, requireCsrf } from "../middlewares/auth.middleware.js";
+import { oauthRateLimiter } from "../middlewares/rate-limit.middleware.js";
 
 export const githubAuthRouter = Router();
 
-githubAuthRouter.get("/start", githubStart);
-githubAuthRouter.get("/callback", githubCallback);
+githubAuthRouter.get("/start", oauthRateLimiter, githubStart);
+githubAuthRouter.get("/callback", oauthRateLimiter, githubCallback);
 githubAuthRouter.get("/me", githubMe);
 githubAuthRouter.post("/logout", requireAuth, requireCsrf, githubLogout);

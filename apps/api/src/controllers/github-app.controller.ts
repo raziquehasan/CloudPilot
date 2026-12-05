@@ -2,9 +2,10 @@ import { createHash, randomBytes } from "node:crypto";
 import type { Request, Response } from "express";
 import { Router } from "express";
 import { z } from "zod";
-import { prisma } from "@cloudpilot/database";
+import { prisma, type Prisma } from "@cloudpilot/database";
 import { env } from "../config/env.js";
 import { requireAuth, requireCsrf } from "../middlewares/auth.middleware.js";
+import { oauthRateLimiter } from "../middlewares/rate-limit.middleware.js";
 import {
   exchangeGitHubOAuthCode,
   fetchGitHubUser,
@@ -109,6 +110,29 @@ function parseInstallationId(value: unknown): bigint | null {
   } catch { return null; }
 }
 
+async function refreshInstallation(installation: Prisma.GitHubInstallationGetPayload<object>) {
+  if (!env.GITHUB_APP_ID) return "REMOVED";
+  if (installation.githubAppId !== null && installation.githubAppId !== BigInt(env.GITHUB_APP_ID)) return "REMOVED";
+  const where = { id: installation.id, updatedAt: installation.updatedAt, status: installation.status };
+  try {
+    const verified = await verifyAppInstallation(installation.installationId);
+    if (BigInt(verified.account.id) !== installation.githubAccountId) return "REMOVED";
+    const status = verified.suspended_at ? "SUSPENDED" : "ACTIVE";
+    await prisma.gitHubInstallation.updateMany({
+      where,
+      data: {
+        status, githubAppId: BigInt(verified.appId), lastVerifiedAt: new Date(),
+        suspendedAt: verified.suspended_at ? new Date(verified.suspended_at) : null,
+      },
+    });
+    return status;
+  } catch (error) {
+    if (!(error instanceof GitHubServiceError) || error.status !== 404) throw error;
+    await prisma.gitHubInstallation.updateMany({ where, data: { status: "REMOVED", lastVerifiedAt: new Date() } });
+    return "REMOVED";
+  }
+}
+
 async function verifyInstallationRecord(req: Request, rawId: unknown) {
   const installationId = parseInstallationId(rawId);
   const member = await currentMembership(req);
@@ -123,12 +147,11 @@ async function verifyInstallationRecord(req: Request, rawId: unknown) {
     return { error: { status: 403, code: "GITHUB_IDENTITY_REQUIRED", message: "Reconnect this installation with its authorized GitHub identity." } } as const;
   }
   try {
-    const verified = await verifyAppInstallation(installationId);
-    if (BigInt(verified.id) !== installationId || BigInt(verified.account.id) !== installation.githubAccountId) {
+    const status = await refreshInstallation(installation);
+    if (status === "REMOVED") {
       return { error: { status: 404, code: "INSTALLATION_NOT_FOUND", message: "GitHub installation not found." } } as const;
     }
-    if (verified.suspended_at) {
-      await prisma.gitHubInstallation.updateMany({ where: { id: installation.id }, data: { status: "SUSPENDED", suspendedAt: new Date(verified.suspended_at) } });
+    if (status === "SUSPENDED") {
       return { error: { status: 403, code: "INSTALLATION_SUSPENDED", message: "This GitHub installation is suspended." } } as const;
     }
   } catch (error) {
@@ -230,7 +253,11 @@ async function installationAuthorizationCallback(req: Request, res: Response): P
     for (const authorizedInstallation of appCandidates) {
       const installationId = BigInt(authorizedInstallation.id);
       if (state.installationId && installationId !== state.installationId) continue;
-      const appInstallation = await verifyAppInstallation(installationId);
+      const appInstallation = await verifyAppInstallation(installationId).catch((error: unknown) => {
+        if (error instanceof GitHubServiceError && error.status === 404) return null;
+        throw error;
+      });
+      if (!appInstallation) continue;
       if (appInstallation.appId !== expectedAppId || appInstallation.id !== authorizedInstallation.id || appInstallation.account.id !== authorizedInstallation.account.id) continue;
       verifiedInstallations.push({ installationId, appInstallation });
     }
@@ -260,6 +287,8 @@ async function installationAuthorizationCallback(req: Request, res: Response): P
             workspaceId: state.workspaceId,
             installationId,
             githubAccountId: BigInt(appInstallation.account.id),
+            githubAppId: BigInt(expectedAppId),
+            lastVerifiedAt: new Date(),
             accountLogin: appInstallation.account.login,
             accountType: appInstallation.account.type,
             repositorySelection: appInstallation.repository_selection === "all" ? "ALL" : "SELECTED",
@@ -271,6 +300,8 @@ async function installationAuthorizationCallback(req: Request, res: Response): P
           },
           update: {
             githubAccountId: BigInt(appInstallation.account.id),
+            githubAppId: BigInt(expectedAppId),
+            lastVerifiedAt: new Date(),
             accountLogin: appInstallation.account.login,
             accountType: appInstallation.account.type,
             repositorySelection: appInstallation.repository_selection === "all" ? "ALL" : "SELECTED",
@@ -298,13 +329,20 @@ async function listInstallations(req: Request, res: Response): Promise<void> {
   if (!member) { res.json({ success: true, data: [] }); return; }
   const installations = await prisma.gitHubInstallation.findMany({
     where: { workspaceId: member.workspaceId }, orderBy: { accountLogin: "asc" },
-    select: { installationId: true, githubAccountId: true, accountLogin: true, accountType: true, repositorySelection: true, status: true, authorizedUserId: true, createdAt: true },
   });
-  res.json({ success: true, data: installations.map((item) => ({
+  const stale = installations.filter(item => item.status !== "REMOVED" && item.authorizedUserId === req.userId &&
+    (!item.lastVerifiedAt || item.lastVerifiedAt.getTime() < Date.now() - 5 * 60_000)).slice(0, 8);
+  const checked = await Promise.all(stale.map(async item => [item.id, await refreshInstallation(item)
+    .catch(() => "UNAVAILABLE" as const)] as const));
+  const statuses = new Map(checked);
+  const candidates = installations.map(item => ({
     id: item.installationId.toString(), accountId: item.githubAccountId.toString(), accountLogin: item.accountLogin,
-    accountType: item.accountType, repositorySelection: item.repositorySelection, status: item.status,
+    accountType: item.accountType, repositorySelection: item.repositorySelection,
+    status: !env.GITHUB_APP_ID || (item.githubAppId !== null && item.githubAppId !== BigInt(env.GITHUB_APP_ID))
+      ? "REMOVED" : statuses.get(item.id) ?? item.status,
     canAccess: item.authorizedUserId === req.userId, createdAt: item.createdAt,
-  })) });
+  }));
+  res.json({ success: true, data: candidates });
 }
 
 async function listRepositories(req: Request, res: Response): Promise<void> {
@@ -312,9 +350,51 @@ async function listRepositories(req: Request, res: Response): Promise<void> {
   if ("error" in result) { sendError(res, result.error.status, result.error.code, result.error.message); return; }
   try {
     const repositories = await listInstallationRepositories(result.installation.installationId);
-    const imported = await prisma.repository.findMany({ where: { workspaceId: result.member.workspaceId, provider: "GITHUB" }, select: { externalId: true } });
-    const importedIds = new Set(imported.map((item) => item.externalId));
-    res.json({ success: true, data: repositories.map(({ cloneUrl: _cloneUrl, ...repository }) => ({ ...repository, imported: importedIds.has(String(repository.id)) })) });
+    const imported = await prisma.repository.findMany({ where: { workspaceId: result.member.workspaceId, provider: "GITHUB" },
+      select: { externalId: true, installationId: true } });
+    const importedIds = new Map(imported.map(item => [item.externalId, item.installationId]));
+    res.json({ success: true, data: repositories.map(({ cloneUrl: _cloneUrl, ...repository }) => ({
+      ...repository, imported: importedIds.has(String(repository.id)),
+      canReconnect: canManage(result.member.role) && importedIds.has(String(repository.id)) &&
+        importedIds.get(String(repository.id)) !== result.installation.id,
+    })) });
+  } catch (error) { sendGitHubError(res, error); }
+}
+
+async function reconnectRepository(req: Request, res: Response): Promise<void> {
+  const result = await verifyInstallationRecord(req, req.params.id);
+  const repositoryId = parseInstallationId(req.params.repositoryId);
+  if ("error" in result) { sendError(res, result.error.status, result.error.code, result.error.message); return; }
+  if (!canManage(result.member.role)) { sendError(res, 403, "FORBIDDEN", "Workspace administrator access required."); return; }
+  if (!repositoryId) { sendError(res, 404, "REPOSITORY_NOT_FOUND", "Repository not found."); return; }
+  try {
+    const repositories = await listInstallationRepositories(result.installation.installationId);
+    const accessible = repositories.find(repository => BigInt(repository.id) === repositoryId);
+    if (!accessible) { sendError(res, 404, "REPOSITORY_NOT_FOUND", "Repository is unavailable to this installation."); return; }
+    const updated = await prisma.$transaction(async tx => {
+      const workspaceId = result.member.workspaceId;
+      const installation = await tx.gitHubInstallation.findFirst({
+        where: { id: result.installation.id, workspaceId, status: "ACTIVE", authorizedUserId: req.userId! },
+        select: { id: true },
+      });
+      const existing = await tx.repository.findUnique({
+        where: { workspaceId_provider_externalId: { workspaceId, provider: "GITHUB", externalId: String(repositoryId) } },
+      });
+      if (!installation || !existing) return false;
+      if (existing.installationId === installation.id) return true;
+      const change = await tx.repository.updateMany({
+        where: { id: existing.id, workspaceId, installationId: existing.installationId },
+        data: { installationId: installation.id, installationWorkspaceId: workspaceId,
+          fullName: accessible.fullName, defaultBranch: accessible.defaultBranch },
+      });
+      if (change.count !== 1) return false;
+      await tx.auditLog.create({ data: {
+        workspaceId, actorId: req.userId!, entityType: "Project", entityId: existing.projectId, action: "PROJECT_GITHUB_RECONNECTED",
+      } });
+      return true;
+    });
+    if (!updated) { sendError(res, 409, "REPOSITORY_RECONNECT_CONFLICT", "Repository access changed. Refresh and try again."); return; }
+    res.status(204).end();
   } catch (error) { sendGitHubError(res, error); }
 }
 
@@ -387,11 +467,12 @@ async function importRepository(req: Request, res: Response): Promise<void> {
 
 export const githubAppRouter = Router();
 githubAppRouter.use(requireAuth);
-githubAppRouter.get("/installations/start", startUserAuthorization);
-githubAppRouter.get("/installations/install", startNewInstallation);
-githubAppRouter.get("/installations/callback", installationCallback);
-githubAppRouter.get("/installations/authorize/callback", installationAuthorizationCallback);
+githubAppRouter.get("/installations/start", oauthRateLimiter, startUserAuthorization);
+githubAppRouter.get("/installations/install", oauthRateLimiter, startNewInstallation);
+githubAppRouter.get("/installations/callback", oauthRateLimiter, installationCallback);
+githubAppRouter.get("/installations/authorize/callback", oauthRateLimiter, installationAuthorizationCallback);
 githubAppRouter.get("/installations", listInstallations);
 githubAppRouter.get("/installations/:id/repositories", listRepositories);
 githubAppRouter.get("/installations/:id/repositories/:repositoryId/branches", listBranches);
 githubAppRouter.post("/installations/:id/repositories/:repositoryId/import", requireCsrf, importRepository);
+githubAppRouter.post("/installations/:id/repositories/:repositoryId/reconnect", requireCsrf, reconnectRepository);

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import tempfile
 import time
@@ -19,13 +20,28 @@ ask() { :; }
 check_stage() { :; }
 verify_artifacts() { :; }
 verify_disabled_features() { :; }
+verify_console_listener() { :; }
+verify_hosting_edge() {
+  step=workload-nginx-configuration
+  [[ $fault != nginx ]] || fail
+}
+verify_hosting_gateway() {
+  step=workload-gateway
+  [[ $fault != gateway ]] || fail
+}
 input_fingerprints() { printf 'approved-inputs\n'; }
 migration() {
   printf 'migration %s\n' "$1" >>"$sandbox/log"
   [[ $fault != "migration:$1" ]]
 }
 git_read() { printf '%s\n' "$old_sha"; }
-no_jobs() { :; }
+no_jobs() {
+  if [[ $fault == systemd-busy && ! -e $sandbox/observed-systemd-job ]]; then
+    touch "$sandbox/observed-systemd-job"
+    return 1
+  fi
+  [[ $fault != systemd-never-idle ]]
+}
 live_unit() {
   [[ $(property "$1" ActiveState) == active && $(property "$1" WorkingDirectory) == "$2" ]]
 }
@@ -102,6 +118,7 @@ interface = sys.argv[-1].rsplit(".", 1)[-1]
 unit = sys.argv[5].rsplit("/", 1)[-1].replace("_2d", "-").replace("_2e", ".")
 loaded = (root / f"{unit}.loaded").exists()
 stopped = (root / f"{unit}.stopped").exists()
+phase6 = os.getenv("phase6_fixture") == "yes"
 names = json.loads((root / "properties").read_text())
 props = {name: {"type": "s", "data": ""} for name in names}
 for name in os.environ["dependency_names"].split():
@@ -119,18 +136,24 @@ props["UnsetEnvironment"] = {"type": "as", "data": []}
 if os.environ["fault"] == "unsafe-flags":
     props["Environment"]["data"].append("AUTO_RECOVERY_ENABLED=true")
 if loaded:
-    props["DropInPaths"]["data"].append(str(root / unit / "99-cloudpilot-release.conf"))
+    name = "zz-cloudpilot-phase6.conf" if phase6 else "99-cloudpilot-release.conf"
+    props["DropInPaths"]["data"].append(str(root / unit / name))
+    if phase6:
+        role = unit.removeprefix("cloudpilot-").removesuffix(".service")
+        props["EnvironmentFiles"]["data"].append([str(root / f"{role}.env"), False])
 props["ActiveState"] = {"type": "s", "data": "inactive" if stopped else "active"}
 for name in [name for name in names if name.endswith("Ex")]:
     props[name] = {"type": "a(sasasttttuii)", "data": []}
 argv = ["/bin/sleep", "secret; pid=argument", "second argument"]
+if phase6 and loaded and unit == "cloudpilot-web.service":
+    argv = ["/usr/bin/node", "node_modules/next/dist/bin/next", "start", "apps/web", "--hostname", "127.0.0.1", "--port", "3101"]
 if loaded and os.environ["fault"] == "config":
     argv[1:] = reversed(argv[1:])
 if loaded and os.environ["fault"] == "flags":
     flags = ["ignore-failure"]
 else:
     flags = []
-props["ExecStartEx"]["data"] = [["/bin/sleep", argv, flags, *([0] * 7 if stopped else [1, 2, 3, 4, 5, 6, 7])]]
+props["ExecStartEx"]["data"] = [[argv[0], argv, flags, *([0] * 7 if stopped else [1, 2, 3, 4, 5, 6, 7])]]
 if interface == "Unit":
     print(json.dumps({"type": "a{sv}", "data": [props]}))
 else:
@@ -140,6 +163,34 @@ else:
 PROPERTY_NAMES = re.search(r"local -a properties=\((.*?)\)", LIBRARY, re.S)[1].split()
 PROPERTY_NAMES += re.search(r"local -a commands=\((.*?)\)", LIBRARY, re.S)[1].split()
 DEPENDENCIES = re.search(r'dependencies = set\("(.*?)"', LIBRARY)[1]
+PHASE6_PROFILE = runpy.run_path(str(Path(__file__).with_name("cloudpilot-release-phase6.py")))["phase6_profile"]
+
+
+class Phase6ProfileTests(unittest.TestCase):
+    def test_requires_root_owned_inputs_and_pins_the_actual_previous_and_reviewed_commits(self):
+        candidate = "a" * 40
+        previous = "b" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inputs = root / f"release-phase6-{candidate}"
+            inputs.mkdir(mode=0o700)
+            baseline = inputs / "baseline.json"
+            prior_root = f"/home/ubuntu/cloudpilot-releases/{previous[:7]}"
+            values = {"previous_commit": previous, "previous_root": prior_root, "api_port": 8101, "web_port": 3101}
+            baseline.write_text(json.dumps(values))
+            baseline.chmod(0o600)
+            self.assertEqual(PHASE6_PROFILE(candidate, root), (f"phase6-{candidate}", inputs,
+                             f"/home/ubuntu/cloudpilot-releases/{candidate}", previous, prior_root, 8101, 3101))
+            for replacement in ({"previous_root": "/var/tmp/unknown"}, {"previous_commit": candidate}, {"api_port": 80}):
+                with self.subTest(replacement=replacement), self.assertRaises(ValueError):
+                    baseline.write_text(json.dumps(values | replacement))
+                    PHASE6_PROFILE(candidate, root)
+            baseline.write_text(json.dumps(values))
+            baseline.chmod(0o644)
+            with self.assertRaises(ValueError):
+                PHASE6_PROFILE(candidate, root)
+            with self.assertRaises(ValueError):
+                PHASE6_PROFILE(candidate[:7], root)
 
 
 class ReleaseTests(unittest.TestCase):
@@ -151,6 +202,7 @@ class ReleaseTests(unittest.TestCase):
         self.evidence = self.root / "evidence"
         self.evidence.mkdir(mode=0o700)
         self.script = self.root / "release.sh"
+        self.phase6 = False
         for unit in (API, WEB, WORKER):
             (self.root / unit).mkdir(mode=0o700)
         for name in ("unit", "unrelated.conf", "environment"):
@@ -171,7 +223,15 @@ class ReleaseTests(unittest.TestCase):
         self.script.write_text(script)
 
     def override(self, unit):
-        return self.root / unit / "99-cloudpilot-release.conf"
+        return self.root / unit / ("zz-cloudpilot-phase6.conf" if self.phase6 else "99-cloudpilot-release.conf")
+
+    def enable_phase6(self):
+        self.phase6 = True
+        for role in ("api", "web", "worker"):
+            (self.root / f"{role}.env").write_text("# fixture overlay\n")
+        script = self.script.read_text()
+        launch = 'phase6=yes\nconsole=yes\ninputs="$sandbox"\nevidence_directory() { printf "%s/evidence" "$sandbox"; }\n'
+        self.script.write_text(script.replace(ENTRY, launch + ENTRY, 1))
 
     def evidence_for(self, mode, stale_gate=None, attestation_gate=None):
         for gate in ("release-provenance", "effective-flags", "identity-permissions", "dependency-health",
@@ -195,13 +255,61 @@ class ReleaseTests(unittest.TestCase):
         result = subprocess.run(
             ["bash", self.script, mode], capture_output=True, text=True, timeout=45,
             env=dict(os.environ, sandbox=str(self.root), fault=fault, unit_to_fail=WEB,
-                     dependency_names=DEPENDENCIES),
+                     dependency_names=DEPENDENCIES, phase6_fixture="yes" if self.phase6 else "no"),
         )
         self.assertEqual(result.returncode, int(failure is not None), result.stdout + result.stderr)
         if failure:
             self.assertIn(failure, result.stderr)
         self.assertNotIn("secret", result.stdout + result.stderr)
         return result
+
+    def test_phase6_cutover_and_rollback_restore_prior_unit_configuration(self):
+        self.enable_phase6()
+        self.release("deploy")
+        self.assertTrue((self.state / "migration-verified").is_file())
+        self.release("rollback")
+        self.assert_restored()
+
+    def test_phase6_checks_nginx_before_interrupting_services(self):
+        self.enable_phase6()
+        self.release("deploy", "nginx", "workload-nginx-configuration")
+        self.assertFalse(self.state.exists())
+
+    def test_systemd_gate_waits_for_transient_jobs_and_refuses_a_busy_host(self):
+        self.enable_phase6()
+        self.release("preflight", "systemd-busy")
+        self.assertTrue((self.root / "observed-systemd-job").is_file())
+        self.release("preflight", "systemd-never-idle", "preflight/systemd-job-baseline")
+        self.assertFalse(self.state.exists())
+
+    def test_phase6_gateway_failure_blocks_cutover_and_allows_verified_resume(self):
+        self.enable_phase6()
+        self.release("deploy", "gateway", "workload-gateway")
+        self.assertTrue((self.state / "migration-verified").is_file())
+        self.release("resume", "gateway", "workload-gateway")
+        self.release("resume")
+        self.release("rollback")
+        self.assert_restored()
+
+    def test_phase6_startup_failure_resumes_from_signed_migrated_candidate(self):
+        self.enable_phase6()
+        self.release("deploy", f"start:{WEB}", f"start {WEB}")
+        self.release("resume")
+        self.release("rollback")
+        self.assert_restored()
+
+    def test_phase6_interrupted_override_installation_requires_rollback(self):
+        self.enable_phase6()
+        self.release("deploy", "interrupt", f"install-override {WEB}")
+        self.release("resume", failure="resume-override-integrity")
+        self.release("rollback")
+        self.assert_restored()
+
+    def test_phase6_uncertain_migration_blocks_activation_and_in_place_rollback(self):
+        self.enable_phase6()
+        self.release("deploy", "migration:deploy", "migration-apply")
+        self.release("resume", failure="resume-migration-markers")
+        self.release("rollback", failure="rollback-migration-state")
 
     def assert_restored(self):
         self.assertTrue((self.state / "rollback-verified").is_file())

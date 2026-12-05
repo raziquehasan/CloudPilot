@@ -30,6 +30,15 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(collector.Refusal, "durable-admission-or-dispatch-unsettled"):
                 collector.require_dispatch_settled()
 
+    def test_rehearsal_firewall_probe_accepts_stopped_units_during_resume_and_rollback(self):
+        for mode in collector.MODES:
+            with (self.subTest(mode=mode), patch.object(collector, "rehearsal_run_id", return_value="123"),
+                  patch.object(collector, "verify_service_network_and_identities",
+                               side_effect=collector.Refusal("fixture verification reached")) as verify,
+                  self.assertRaisesRegex(collector.Refusal, "fixture verification reached")):
+                collector.firewall_check(mode)
+            verify.assert_called_once_with(allow_stopped=mode in ("resume", "rollback"))
+
     def record(self):
         return collector.evidence(GATE, MODE, IDENTITY, "review-1", NOW)
 

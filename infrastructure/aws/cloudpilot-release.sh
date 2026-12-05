@@ -12,6 +12,9 @@ state=/var/lib/cloudpilot-release-0a4afa1
 inputs=/etc/cloudpilot/release-0a4afa1
 release_tag=0a4afa1
 console=no
+phase6=no
+old_api_port=8000
+old_web_port=3000
 toolkit=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
 units=(cloudpilot-api.service cloudpilot-web.service cloudpilot-worker.service)
 stop_order=(cloudpilot-web.service cloudpilot-api.service cloudpilot-worker.service)
@@ -37,11 +40,16 @@ trap fail INT TERM HUP
 bounded() { timeout --kill-after=3s "$@" 2>/dev/null; }
 ctl() { bounded 8s systemctl --no-pager "$@"; }
 property() { ctl show --value -p "$2" "$1"; }
-override() { printf '/etc/systemd/system/%s.d/99-cloudpilot-release.conf' "$1"; }
+override() {
+  local name=99-cloudpilot-release.conf
+  if [[ $phase6 == yes ]]; then name=zz-cloudpilot-phase6.conf; fi
+  printf '/etc/systemd/system/%s.d/%s' "$1" "$name"
+}
 
 evidence_directory() {
   local directory=/var/lib/cloudpilot-release-evidence-0a4afa1 run_id marker boot_id
   if [[ $console == yes ]]; then directory=/var/lib/cloudpilot-release-evidence-7403edc; fi
+  if [[ $phase6 == yes ]]; then directory="/var/lib/cloudpilot-release-evidence-$release_tag"; fi
   if [[ -n ${RUNNER_ENVIRONMENT:-}${GITHUB_ACTIONS:-}${GITHUB_RUN_ID:-} ]]; then
     run_id=${GITHUB_RUN_ID:-}
     [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && ${GITHUB_ACTIONS:-} == true &&
@@ -142,6 +150,15 @@ no_jobs() {
   [[ -z $jobs || $jobs == "No jobs running." ]]
 }
 
+wait_for_idle_systemd() {
+  local attempt
+  for ((attempt=1; attempt<=15; attempt++)); do
+    no_jobs && return 0
+    if (( attempt < 15 )); then sleep 1; fi
+  done
+  return 1
+}
+
 # Keep the allowlist explicit. WorkingDirectory is checked separately.
 settings_fingerprints() {
   local unit=$1 verify_flags=${2:-no} transition=${3:-legacy} object service=org.freedesktop.systemd1
@@ -180,8 +197,8 @@ if len(key) != 32:
     raise ValueError("invalid fingerprint key")
 override = sys.argv[2]
 release_roots = set(sys.argv[3:5])
-unit, verify_flags, transition, inputs = sys.argv[5:9]
-expected = set(sys.argv[9:])
+unit, verify_flags, transition, inputs, phase6 = sys.argv[5:10]
+expected = set(sys.argv[10:])
 dependencies = set("Requires Wants After Before BindsTo PartOf Requisite Conflicts Upholds RequiresMountsFor OnFailure OnSuccess PropagatesReloadTo PropagatesStopTo".split())
 properties = {}
 for line in sys.stdin:
@@ -217,7 +234,8 @@ for name in expected:
     settings[name] = value
 
 role = unit.removeprefix("cloudpilot-").removesuffix(".service")
-console_file = f"{inputs}/{role}.env" if transition != "legacy" and role in {"api", "web"} else None
+overlay_roles = {"api", "web", "worker"} if phase6 == "yes" else {"api", "web"}
+console_file = f"{inputs}/{role}.env" if transition != "legacy" and role in overlay_roles else None
 if console_file and role == "web":
     if transition == "target":
         argv = ["/usr/bin/node", "node_modules/next/dist/bin/next", "start", "apps/web", "--hostname", "127.0.0.1", "--port", "3101"]
@@ -292,7 +310,7 @@ if disabled:
 for name, value in sorted(settings.items()):
     payload = json.dumps([name, value], ensure_ascii=True, separators=(",", ":"))
     print(name, hmac.new(key, payload.encode(), hashlib.sha256).hexdigest())
-' "$state/fingerprint-key" "$(override "$unit")" "$old" "$new" "$unit" "$verify_flags" "$transition" "$inputs" "${properties[@]}" "${commands[@]}"
+' "$state/fingerprint-key" "$(override "$unit")" "$old" "$new" "$unit" "$verify_flags" "$transition" "$inputs" "$phase6" "${properties[@]}" "${commands[@]}"
 }
 
 verify_settings() {
@@ -328,6 +346,7 @@ input_fingerprints() {
   local -a names=(manifest.json manifest.sig signing.pub signing.sha256 frontend-origin migration.json)
   [[ -d $inputs && ! -L $inputs && $(stat -c '%u:%a' "$inputs") == 0:700 ]] || return 1
   if [[ $console == yes ]]; then names+=(console-release-id api.env web.env); fi
+  if [[ $phase6 == yes ]]; then names+=(baseline.json worker.env); fi
   for name in "${names[@]}"; do
     private_input "$inputs/$name" || return 1
     sha256sum -- "$inputs/$name" || return 1
@@ -336,7 +355,7 @@ input_fingerprints() {
 
 verify_artifacts() {
   local digest origin
-  local -a profile=()
+  local -a profile=() config_profile=()
   input_fingerprints >/dev/null || fail
   digest=$(<"$inputs/signing.sha256")
   origin=$(<"$inputs/frontend-origin")
@@ -346,13 +365,16 @@ verify_artifacts() {
     console_id=$(<"$inputs/console-release-id")
     [[ $console_id =~ ^${new_sha}-[1-9][0-9]*-[1-9][0-9]*$ && $origin == https://getcloudpilot.in ]] || fail
     profile=(--console-release-id "$console_id")
-    bounded 8s python3 -I "$toolkit/cloudpilot-release-console-config.py" "$inputs" || fail
+    if [[ $phase6 == yes ]]; then config_profile=("$new_sha"); fi
+    bounded 8s python3 -I "$toolkit/cloudpilot-release-console-config.py" "$inputs" "${config_profile[@]}" || fail
   fi
   bounded 180s python3 -I "$toolkit/cloudpilot-release-verify.py" verify "$new" "$inputs/manifest.json" "$inputs/manifest.sig" "$inputs/signing.pub" "$digest" --immutable --frontend-origin "$origin" "${profile[@]}" >/dev/null || fail
 }
 
 migration() {
-  bounded 230s python3 -I "$toolkit/cloudpilot-release-migrate.py" "$1" "$new" "$inputs/migration.json" >/dev/null
+  local -a profile=()
+  if [[ $phase6 == yes ]]; then profile=(--phase6); fi
+  bounded 230s python3 -I "$toolkit/cloudpilot-release-migrate.py" "$1" "$new" "$inputs/migration.json" "${profile[@]}" >/dev/null
 }
 
 verify_disabled_features() {
@@ -364,7 +386,7 @@ import sys
 from pathlib import Path
 import runpy
 
-unit, pid, console, inputs, toolkit = sys.argv[1:]
+unit, pid, console, inputs, toolkit, phase6_commit = sys.argv[1:]
 keys = {
     "cloudpilot-api.service": {b"AWS_INVENTORY_ENABLED", b"MANUAL_RECOVERY_ENABLED", b"AUTO_RECOVERY_ENABLED"},
     "cloudpilot-web.service": {b"PERSONA_ASSISTANT_READ_ONLY"},
@@ -377,8 +399,10 @@ for key in keys:
 if console == "yes":
     role = unit.removeprefix("cloudpilot-").removesuffix(".service")
     policy = runpy.run_path(f"{toolkit}/cloudpilot-release-console-config.py")
-    api, web = policy["validate"](Path(inputs))
-    expected = {"api": api, "web": web, "worker": {}}[role]
+    directory = Path(inputs)
+    api, web = policy["validate"](directory, phase6_commit or None)
+    worker = policy["worker_values"](directory) if phase6_commit else {}
+    expected = {"api": api, "web": web, "worker": worker}[role]
     for name, value in expected.items():
         if [entry for key, _, entry in entries if key == name.encode()] != [value.encode()]:
             raise SystemExit(1)
@@ -388,7 +412,7 @@ if console == "yes":
         values = [entry.lower() for key, _, entry in entries if key == name]
         if values != [b"true"]:
             raise SystemExit(1)
-' "$unit" "$pid" "$console" "$inputs" "$toolkit" || return 1
+' "$unit" "$pid" "$console" "$inputs" "$toolkit" "$([[ $phase6 == yes ]] && printf '%s' "$new_sha")" || return 1
   [[ $(property "$unit" MainPID) == "$pid" ]] || return 1
 }
 
@@ -466,12 +490,38 @@ check_stage() {
     [[ -f $new/$file && -s $new/$file ]] || fail
   done
   [[ -f /usr/local/libexec/cloudpilot/readiness.mjs ]] || fail
-  if [[ $console == yes ]]; then
+  if [[ $phase6 == yes && $old_api_port == 8101 ]]; then
+    verify_console_listener cloudpilot-api.service || fail
+    verify_console_listener cloudpilot-web.service || fail
+  elif [[ $console == yes ]]; then
     local listeners
     listeners=$(bounded 5s ss -Hlt '( sport = :3101 or sport = :8101 )') || fail
     [[ -z $listeners ]] || fail
   fi
   verify_artifacts
+}
+
+verify_hosting_edge() {
+  step=workload-nginx-configuration
+  bounded 10s nginx -t >/dev/null || fail
+  [[ -f /etc/nginx/conf.d/cloudpilot-workloads.conf && ! -L /etc/nginx/conf.d/cloudpilot-workloads.conf &&
+     $(stat -c '%u:%a' /etc/nginx/conf.d/cloudpilot-workloads.conf) == 0:644 ]] || fail
+}
+
+verify_hosting_gateway() {
+  step=workload-gateway
+  local socket=/run/cloudpilot-hosting/edge.sock directory=/run/cloudpilot-hosting code attempt
+  for ((attempt=1; attempt<=15; attempt++)); do
+    if [[ -d $directory && ! -L $directory && $(stat -c '%U:%G:%a' "$directory") == cloudpilot-worker:www-data:2750 &&
+          -S $socket && ! -L $socket && $(stat -c '%U:%G:%a' "$socket") == cloudpilot-worker:www-data:660 ]] &&
+      code=$(bounded 5s runuser -u www-data -- curl -q --noproxy '*' --proto '=http' --silent \
+        --unix-socket "$socket" --connect-timeout 2 --max-time 3 --output /dev/null --write-out '%{http_code}' \
+        http://localhost/healthcheck) && [[ $code == 421 ]]; then
+      return 0
+    fi
+    if (( attempt < 15 )); then sleep 2; fi
+  done
+  fail
 }
 
 live_unit() {
@@ -553,7 +603,7 @@ dependencies_unchanged() {
 }
 
 start_units() {
-  local root=$1 unit api_port=8000 web_port=3000
+  local root=$1 unit api_port=$old_api_port web_port=$old_web_port
   if [[ $console == yes && $root == "$new" ]]; then api_port=8101; web_port=3101; fi
   for unit in "${start_order[@]}"; do
     step="start $unit"
@@ -576,12 +626,7 @@ start_units() {
     fi
   done
   step=start-postconditions-systemd-jobs
-  local attempt
-  for ((attempt=1; attempt<=15; attempt++)); do
-    if no_jobs; then break; fi
-    sleep 1
-  done
-  if ! no_jobs; then
+  if ! wait_for_idle_systemd; then
     ctl list-jobs --no-legend --plain >&2 || true
     fail
   fi
@@ -590,6 +635,7 @@ start_units() {
     step="start-postconditions-live $unit"
     live_unit "$unit" "$root" || fail
   done
+  if [[ $phase6 == yes && $root == "$new" ]]; then verify_hosting_gateway; fi
 }
 
 verify_config() {
@@ -615,6 +661,8 @@ render_dropin() {
       cloudpilot-web.service)
         printf 'EnvironmentFile=%s/web.env\nExecStart=\n' "$inputs"
         printf 'ExecStart=/usr/bin/node node_modules/next/dist/bin/next start apps/web --hostname 127.0.0.1 --port 3101\n' ;;
+      cloudpilot-worker.service)
+        if [[ $phase6 == yes ]]; then printf 'EnvironmentFile=%s/worker.env\n' "$inputs"; fi ;;
     esac
   fi
 }
@@ -651,10 +699,28 @@ if [[ ${1:-} == --console ]]; then
   new=/home/ubuntu/cloudpilot-releases/7403edc
   state=/var/lib/cloudpilot-release-7403edc
   inputs=/etc/cloudpilot/release-7403edc
+elif [[ ${1:-} == --phase6 ]]; then
+  step='phase6-profile'
+  [[ $# == 3 && $EUID == 0 && $2 =~ ^[a-f0-9]{40}$ ]] || fail
+  new_sha=$2
+  profile_output=$(bounded 8s python3 -I "$toolkit/cloudpilot-release-phase6.py" "$new_sha") || fail
+  mapfile -t phase6_profile <<<"$profile_output"
+  [[ ${#phase6_profile[@]} == 7 ]] || fail
+  release_tag=${phase6_profile[0]}
+  inputs=${phase6_profile[1]}
+  new=${phase6_profile[2]}
+  old_sha=${phase6_profile[3]}
+  old=${phase6_profile[4]}
+  old_api_port=${phase6_profile[5]}
+  old_web_port=${phase6_profile[6]}
+  state="/var/lib/cloudpilot-release-$release_tag"
+  console=yes
+  phase6=yes
+  shift 2
 fi
 
 case ${1:-} in
-  --help) printf 'Usage: cloudpilot-release.sh [--console] {preflight|deploy|resume|rollback}\n'; exit 0 ;;
+  --help) printf 'Usage: cloudpilot-release.sh [--console | --phase6 COMMIT] {preflight|deploy|resume|rollback}\n'; exit 0 ;;
   preflight|deploy|resume|rollback) mode=$1 ;;
   *) fail ;;
 esac
@@ -665,7 +731,7 @@ exec 9</var/lib
 step='transaction-lock'
 flock -n 9 || fail
 step=systemd-job-baseline
-no_jobs || fail
+wait_for_idle_systemd || fail
 step=dependency-baseline
 [[ $(property docker.service ActiveState) == active && \
    $(property cloudpilot-metadata-early.service ActiveState) == active ]] || fail
@@ -679,6 +745,11 @@ if [[ $mode != rollback && $mode != resume ]]; then
   check_evidence release
   ask "RELEASE-$release_tag-REVIEWED" 'Confirm the private provenance, configuration, service access and dependency evidence.'
   check_stage
+  if [[ $phase6 == yes ]]; then
+    verify_hosting_edge
+    step='phase6-baseline'
+    migration baseline || fail
+  fi
   for unit in "${units[@]}"; do
     path=$(override "$unit")
     safe_override_dir "${path%/*}" || fail
@@ -693,7 +764,8 @@ if [[ $mode != rollback && $mode != resume ]]; then
   step=drain-and-authorization
   ask "DRAIN-$release_tag-VERIFIED" 'Confirm all producers are blocked and current queue, database, outbox and recovery evidence passes.'
   ask "DEPLOY-$release_tag" 'Confirm production interruption, verified backup, migration, and recorded dependency risk acceptance.'
-  no_jobs || fail
+  step=drain-systemd-jobs
+  wait_for_idle_systemd || fail
   for unit in "${units[@]}"; do live_unit "$unit" "$old" || fail; done
   check_stage
 
@@ -759,7 +831,9 @@ elif [[ $mode == resume ]]; then
   [[ $console == yes ]] || fail
   [[ ! -e $state/rollback-verified && ! -L $state/rollback-verified ]] || fail
   check_state
+  if [[ $phase6 == yes ]]; then verify_hosting_edge; fi
 
+  step=resume-migration-markers
   for marker in interruption-started migration-started migration-verified; do
     private_input "$state/$marker" || fail
   done
@@ -837,6 +911,7 @@ elif [[ $mode == resume ]]; then
   done
 
   step=resume-postconditions
+  if [[ $phase6 == yes ]]; then verify_hosting_gateway; fi
   migration closed || fail
   no_jobs || fail
   dependencies_unchanged || fail
@@ -875,7 +950,7 @@ else
      $(stat -c "%u:%a" "$state/interruption-started") == 0:600 ]] || fail
   [[ $(git_read "$old" rev-parse --verify HEAD) == "$old_sha" ]] || fail
   ask "ROLLBACK-DRAIN-$release_tag-VERIFIED" 'Confirm ingress remains blocked, workloads are drained, jobs have settled, and the old release is safe to start.'
-  ask "ROLLBACK-$release_tag-TO-b41e226" 'Confirm production interruption to restore the existing release.'
+  ask "ROLLBACK-$release_tag-TO-${old_sha:0:7}" 'Confirm production interruption to restore the existing release.'
   check_state
   check_evidence release
   check_evidence drain

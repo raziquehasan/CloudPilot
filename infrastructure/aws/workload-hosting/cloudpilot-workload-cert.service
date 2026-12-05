@@ -1,0 +1,10 @@
+[Unit]
+Description=Check CloudPilot wildcard certificate expiry
+ConditionPathExists=/etc/letsencrypt/live/cloudpilot-workloads/fullchain.pem
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/openssl x509 -checkend 1814400 -noout -in /etc/letsencrypt/live/cloudpilot-workloads/fullchain.pem
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes

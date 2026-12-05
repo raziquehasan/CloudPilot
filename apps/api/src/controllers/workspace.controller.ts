@@ -4,6 +4,9 @@ import { z } from "zod";
 import { prisma } from "@cloudpilot/database";
 import { requireAuth, requireCsrf } from "../middlewares/auth.middleware.js";
 import { deploymentSelect, serializeDeployment } from "./project-deployment.controller.js";
+import { env } from "../config/env.js";
+import { hasAvailableDeploymentWorker } from "../services/deployment-readiness.service.js";
+import { deriveMonitoringReport, readMonitoringHeartbeats } from "../services/monitoring-observability.js";
 
 const nameSchema = z.object({ name: z.string().trim().min(1).max(80) }).strict();
 const projectSchema = z.object({ name: z.string().trim().min(1).max(80), description: z.string().trim().max(500).optional().nullable() }).strict();
@@ -69,14 +72,36 @@ async function renameWorkspace(req: Request, res: Response) {
 async function overview(req: Request, res: Response) {
   const member = await activeWorkspace(req);
   if (!member) { res.json({ success: true, data: { workspace: null, projects: 0, deployments: 0, succeeded: 0, failed: 0, recentDeployments: [] } }); return; }
-  const [projects, deployments, succeeded, failed, recentDeployments] = await Promise.all([
+  const [projects, deployments, succeeded, failed, recentDeployments, admission, workerAvailable, heartbeats, installations] = await Promise.all([
     prisma.project.count({ where: { workspaceId: member.workspaceId } }),
     prisma.deployment.count({ where: { workspaceId: member.workspaceId } }),
     prisma.deployment.count({ where: { workspaceId: member.workspaceId, status: "SUCCEEDED" } }),
     prisma.deployment.count({ where: { workspaceId: member.workspaceId, status: "FAILED" } }),
     prisma.deployment.findMany({ where: { workspaceId: member.workspaceId }, orderBy: { createdAt: "desc" }, take: 8, select: { id: true, status: true, environment: true, createdAt: true, project: { select: { name: true } } } }),
+    prisma.maintenanceAdmission.findUnique({ where: { singleton: true }, select: { open: true } }).catch(() => null),
+    hasAvailableDeploymentWorker(),
+    readMonitoringHeartbeats(),
+    prisma.gitHubInstallation.findMany({
+      where: { workspaceId: member.workspaceId, authorizedUserId: req.userId! },
+      select: { githubAccountId: true, githubAppId: true, status: true },
+    }).catch(() => null),
   ]);
-  res.json({ success: true, data: { workspace: { id: member.workspaceId, name: member.workspace.name, role: member.role }, projects, deployments, succeeded, failed, recentDeployments } });
+  const appId = env.GITHUB_APP_ID ? BigInt(env.GITHUB_APP_ID) : null;
+  const accounts = new Set(installations?.filter(item => appId !== null && item.status === "ACTIVE" && item.githubAppId === appId)
+    .map(item => item.githubAccountId));
+  res.json({ success: true, data: {
+    workspace: { id: member.workspaceId, name: member.workspace.name, role: member.role },
+    projects, deployments, succeeded, failed, recentDeployments,
+    platform: {
+      accessMode: env.PUBLIC_EDGE_ENABLED ? "RESTRICTED_EDGE" : "LOCAL_OR_PRIVATE",
+      deployment: admission?.open === false ? "MAINTENANCE" : admission?.open && workerAvailable ? "READY" : "UNAVAILABLE",
+      workerAvailable,
+      monitoring: deriveMonitoringReport(heartbeats).status,
+      github: !installations ? "CONNECTION_FAILED" : !env.GITHUB_APP_ID ? "INSTALLATION_UNAVAILABLE" :
+        accounts.size ? "CONNECTED" : installations.length ? "INSTALLATION_UNAVAILABLE" : "NOT_CONNECTED",
+      githubAccountCount: accounts.size,
+    },
+  } });
 }
 async function listDeployments(req: Request, res: Response) {
   const member = await activeWorkspace(req);

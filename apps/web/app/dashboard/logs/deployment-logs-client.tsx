@@ -14,6 +14,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useDashboard } from "@/components/dashboard/dashboard-provider";
 import { DashboardPageShell } from "@/components/dashboard/page-shell";
 import DeploymentHealthPanel from "@/components/dashboard/deployment-health";
+import { ApplicationHostingCard } from "@/components/dashboard/application-hosting";
 import { ApiError, apiFetch } from "@/lib/api";
 
 import LogTerminal from "./log-terminal";
@@ -199,6 +200,7 @@ function LogsPageContent() {
     <>
       <div className="mx-4 mt-4 sm:mx-6 lg:mx-8">{detailsNavigation}</div>
       <DeploymentStatus projectId={projectId} deploymentId={deploymentId} />
+      <ApplicationHostingCard key={deploymentId} projectId={projectId} deploymentId={deploymentId} />
       <LogTerminal
         key={`${projectId}:${deploymentId}`}
         deploymentId={deploymentId}

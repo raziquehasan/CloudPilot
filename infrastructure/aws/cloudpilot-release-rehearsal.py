@@ -15,16 +15,20 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 OLD = Path("/home/ubuntu/CloudPilot")
-CONSOLE = os.environ.get("CLOUDPILOT_REHEARSAL_PROFILE") == "console"
-TAG = "7403edc" if CONSOLE else "0a4afa1"
-NEW = Path(f"/home/ubuntu/cloudpilot-releases/{TAG}")
+PROFILE = os.environ.get("CLOUDPILOT_REHEARSAL_PROFILE")
+PHASE6 = PROFILE == "phase6"
+CONSOLE = PROFILE in {"console", "phase6"}
+COMMIT = os.environ["CLOUDPILOT_REHEARSAL_COMMIT"] if PHASE6 else None
+PREVIOUS = os.environ["CLOUDPILOT_REHEARSAL_PREVIOUS"][:7] if PHASE6 else "b41e226"
+TAG = f"phase6-{COMMIT}" if PHASE6 else "7403edc" if CONSOLE else "0a4afa1"
+NEW = Path(f"/home/ubuntu/cloudpilot-releases/{COMMIT or TAG}")
 STATE = Path(f"/var/lib/cloudpilot-release-{TAG}")
 INPUTS = Path(f"/etc/cloudpilot/release-{TAG}")
 UNITS = tuple(f"cloudpilot-{role}.service" for role in ("api", "web", "worker"))
 APPROVALS = {
     f"RELEASE-{TAG}-REVIEWED", f"DRAIN-{TAG}-VERIFIED", f"DEPLOY-{TAG}",
     f"HEALTH-{TAG}-VERIFIED", f"ROLLBACK-DRAIN-{TAG}-VERIFIED",
-    f"ROLLBACK-{TAG}-TO-b41e226", "OLD-HEALTH-VERIFIED",
+    f"ROLLBACK-{TAG}-TO-{PREVIOUS}", f"RESUME-{TAG}-VERIFIED", "OLD-HEALTH-VERIFIED",
 }
 
 
@@ -81,6 +85,11 @@ def ready(root):
     invocation = prop(UNITS[-1], "InvocationID")
     eventually(lambda: "CloudPilot worker startup completed" in
                command("journalctl", "--no-pager", "-o", "cat", f"_SYSTEMD_INVOCATION_ID={invocation}").stdout)
+    if PHASE6 and root == NEW:
+        result = command("runuser", "-u", "www-data", "--", "curl", "-q", "--noproxy", "*", "--max-time", "3",
+                         "--unix-socket", "/run/cloudpilot-hosting/edge.sock", "-s", "-o", "/dev/null",
+                         "-w", "%{http_code}", "http://localhost/healthcheck")
+        assert result.stdout == "421"
 
 
 def smoke(root, scratch):
@@ -129,6 +138,9 @@ def smoke(root, scratch):
         assert me.status == 200 and json.load(me)["data"]["email"] == address
     if root == NEW:
         target_account.write_text(address)
+    if PHASE6 and root == NEW:
+        with response(f"{base}/session", cookie=session.split(";", 1)[0], origin=origin) as check:
+            assert check.status == 204
     print(f"Authenticated smoke and worker readiness passed for {root.name}", flush=True)
 
 
@@ -157,7 +169,9 @@ def fresh_evidence(mode, tool, scratch):
     spec = importlib.util.spec_from_file_location("observer", tool / "cloudpilot-release-evidence.py")
     obs = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(obs)
-    if CONSOLE:
+    if PHASE6:
+        obs.select_phase6(COMMIT)
+    elif CONSOLE:
         obs.select_console()
     directory = obs.evidence_directory()
     if any(directory.iterdir()):
@@ -170,9 +184,11 @@ def fresh_evidence(mode, tool, scratch):
                  redis_username="fixture_observer", redis_auth="fixture-observer",
                  expected_workloads=dict.fromkeys(list(obs.DB_TABLES)[:4], 0))
     if CONSOLE:
-        scope["approved_repositories"] = []
+        scope["approved_repositories"] = ["owner/pilot"] if PHASE6 else []
         scope["dependency_containers"] = {kind: command("docker", "inspect", "--format", "{{.Id}}", name).stdout.strip()
                                           for kind, name in (("postgres", "release-fixture-pg"), ("redis", "release-fixture-redis"))}
+    if PHASE6:
+        scope["retained_runtimes"] = []
     scope_path = obs.scope_path()
     scope_path.write_text(json.dumps(scope))
     scope_path.chmod(0o600)
@@ -233,7 +249,8 @@ def runner(tool, mode, expected_failure):
                in {"", "No jobs running."})
     pid, master = pty.fork()
     if pid == 0:
-        os.execv("/bin/bash", ["bash", str(tool / "cloudpilot-release.sh"), *(["--console"] if CONSOLE else []), mode])
+        options = ["--phase6", COMMIT] if PHASE6 else ["--console"] if CONSOLE else []
+        os.execv("/bin/bash", ["bash", str(tool / "cloudpilot-release.sh"), *options, mode])
     end = time.monotonic() + 600
     output = b""
     sent = set()
@@ -275,11 +292,15 @@ def runner(tool, mode, expected_failure):
         print(output.decode(errors="replace"), end="", flush=True)
     if expected_failure:
         assert os.waitstatus_to_exitcode(status) == 1 and expected_failure.encode() in output
-        if expected_failure != "deploy/confirm-new-runtime":
+        if expected_failure == "deploy/workload-nginx-configuration":
+            assert not STATE.exists()
+            ready(OLD)
+            return
+        if expected_failure not in {"deploy/confirm-new-runtime", "deploy/workload-gateway"}:
             assert all(prop(unit, "ActiveState") in {"failed", "inactive"} for unit in UNITS)
         assert (STATE / "migration-started").is_file()
         assert (STATE / "migration-verified").is_file() == (expected_failure in {
-            "deploy/start cloudpilot-api.service", "deploy/confirm-new-runtime",
+            "deploy/start cloudpilot-api.service", "deploy/confirm-new-runtime", "deploy/workload-gateway",
         })
     else:
         assert os.waitstatus_to_exitcode(status) == 0
@@ -297,5 +318,7 @@ if __name__ == "__main__":
         failure = {"deploy-migration-failure": "deploy/migration-apply",
                    "deploy-startup-failure": "deploy/start cloudpilot-api.service",
                    "deploy-interrupted-cutover": "deploy/confirm-new-runtime",
+                   "deploy-gateway-failure": "deploy/workload-gateway",
+                   "deploy-nginx-failure": "deploy/workload-nginx-configuration",
                    "rollback-migration-failure": "rollback/rollback-migration-state"}.get(action)
         runner(tool, mode, failure)
