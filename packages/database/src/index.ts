@@ -17,6 +17,7 @@ export * from "./health-ownership.js";
 export * from "./recovery-store.js";
 export * from "./maintenance-admission.js";
 export * from "./auto-recovery-circuit.js";
+export * from "./application-hosting.js";
 
 config({ path: fileURLToPath(new URL("../../../.env", import.meta.url)) });
 

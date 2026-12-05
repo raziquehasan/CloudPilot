@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -20,11 +21,19 @@ class MigrationGateTests(unittest.TestCase):
         cfg = patch.object(migrate, "config", return_value=(self.target, object()))
         cfg.start()
         self.addCleanup(cfg.stop)
-        self.ledger = migrate.expected_ledger(ROOT)
+        self.addCleanup((temporary := tempfile.TemporaryDirectory()).cleanup)
+        self.legacy = Path(temporary.name)
+        relative = Path("packages/database/prisma/migrations")
+        for source in (ROOT / relative).iterdir():
+            if source.is_dir() and source.name != migrate.HOSTING_MIGRATION:
+                shutil.copytree(source, self.legacy / relative / source.name)
+        self.ledger = migrate.expected_ledger(self.legacy)
 
-    def run_phase(self, phase, ledger):
-        with patch.object(migrate, "postgres", return_value=ledger), patch.object(migrate, "deploy") as deploy:
-            migrate.run(phase, ROOT, Path("fixture.json"))
+    def run_phase(self, phase, ledger, phase6=False):
+        with (patch.object(migrate, "postgres", return_value=ledger), patch.object(migrate, "deploy") as deploy,
+              patch.object(migrate, "grant_hosting_access") as grant):
+            migrate.run(phase, ROOT if phase6 else self.legacy, Path("fixture.json"), phase6)
+            self.assertEqual(grant.call_count, int(phase6 and phase == "deploy"))
             return deploy.call_count
 
     def test_deploy_requires_exact_baseline_with_no_unfinished_rows(self):
@@ -56,6 +65,27 @@ class MigrationGateTests(unittest.TestCase):
                 with self.assertRaisesRegex(migrate.Refusal, "database-identity-mismatch"):
                     migrate.postgres(self.target, migrate.LEDGER)
 
+    def test_phase6_checks_exact_history_schema_and_closed_epoch(self):
+        expected = migrate.expected_ledger(ROOT, phase6=True)
+        self.assertEqual(expected[:-1], self.ledger)
+        self.target.update(admission_epoch=2, api_db_role="api", worker_db_role="worker")
+        baseline = self.ledger + ["closed|2", "0", "0", "0", "0", "0", "0"]
+        after = expected + ["closed|2", "0", "0", "0", "7", "2", "2", "2"]
+        self.assertEqual(self.run_phase("deploy", baseline, True), 1)
+        self.assertEqual(self.run_phase("closed", after, True), 0)
+        for action, rows, reason in (
+            ("deploy", ["wrong-checksum", *baseline[1:]], "baseline-ledger-mismatch"),
+            ("deploy", self.ledger + ["closed|1", *baseline[23:]], "baseline-state-mismatch"),
+            ("deploy", baseline[:-1] + ["1"], "baseline-state-mismatch"),
+            ("closed", after[:-2] + ["1", "2"], "hosting-schema-mismatch"),
+            ("closed", after[:-1] + ["1"], "hosting-grants-mismatch"),
+            ("closed", expected + ["closed|3", *after[24:]], "admission-not-closed"),
+            ("settled", expected + ["closed|1", *after[24:]], "admission-not-closed"),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(migrate.Refusal, reason):
+                self.run_phase(action, rows, True)
+        self.assertEqual(self.run_phase("settled", expected + ["closed|3", *after[24:]], True), 0)
+
 
 @unittest.skipUnless(os.getenv("CLOUDPILOT_DISPOSABLE_FIXTURE") == "yes"
                      and os.getenv("FIXTURE_POSTGRES_PORT"), "requires disposable PostgreSQL")
@@ -82,14 +112,18 @@ CREATE TABLE public.maintenance_admission (singleton boolean, open boolean, epoc
 CREATE TABLE public.runtime_lifecycle_intents (state text);
 CREATE TABLE public.runtime_dispatch_outbox ("nextAttemptAt" timestamptz);
 CREATE TABLE public.deployment_recovery_attempts (status text);
-INSERT INTO public.maintenance_admission VALUES (true, false, 0);
+CREATE TABLE public.deployment_runtime_instances (
+ "workspaceId" uuid, "projectId" uuid, "deploymentId" uuid, id uuid,
+ PRIMARY KEY ("workspaceId", "projectId", "deploymentId", id));
+CREATE TABLE public.github_installations (id uuid);
+INSERT INTO public.maintenance_admission VALUES (true, false, 7);
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO {role};
 GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {role};
 """, database)
         oid, system_id = sql(
             "SELECT oid, (SELECT system_identifier FROM pg_control_system()) FROM pg_database WHERE datname=current_database();",
             database).split("|")
-        expected = migrate.expected_ledger(ROOT)
+        expected = migrate.expected_ledger(ROOT, phase6=True)
 
         def insert(rows):
             for row in rows:
@@ -99,18 +133,25 @@ GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {role};
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "migration.json"
             config.write_text(json.dumps(dict(port=port, database=database, user=role, password="fixture-probe-only",
-                                              database_oid=int(oid), system_identifier=int(system_id), os_user="nobody")))
+                                              database_oid=int(oid), system_identifier=int(system_id), os_user="nobody",
+                                              admission_epoch=7, api_db_role=role, worker_db_role=role)))
             config.chmod(0o600)
-            insert(expected[:19])
-            migrate.run("baseline", ROOT, config)
-            insert(expected[19:21])
+            insert(expected[:-1])
+            migrate.run("baseline", ROOT, config, True)
             with self.assertRaisesRegex(migrate.Refusal, "target-ledger-mismatch"):
-                migrate.run("closed", ROOT, config)
-            insert(expected[21:])
-            migrate.run("closed", ROOT, config)
+                migrate.run("closed", ROOT, config, True)
+            migration = ROOT / "packages/database/prisma/migrations" / migrate.HOSTING_MIGRATION / "migration.sql"
+            sql(migration.read_text(), database)
+            sql(f"GRANT SELECT ON public.application_routes TO {role};", database)
+            insert(expected[-1:])
+            with self.assertRaisesRegex(migrate.Refusal, "hosting-grants-mismatch"):
+                migrate.run("closed", ROOT, config, True)
+            grant_target = dict(json.loads(config.read_text()), user="postgres", password="fixture-admin")
+            migrate.grant_hosting_access(grant_target)
+            migrate.run("closed", ROOT, config, True)
             sql('INSERT INTO public.runtime_dispatch_outbox VALUES (now());', database)
             with self.assertRaisesRegex(migrate.Refusal, "unsettled-dispatch"):
-                migrate.run("settled", ROOT, config)
+                migrate.run("settled", ROOT, config, True)
 
 
 if __name__ == "__main__":

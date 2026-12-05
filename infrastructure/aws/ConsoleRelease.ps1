@@ -8,6 +8,7 @@ param(
     [string]$Envelope,
     [string]$EnvelopeSha256,
     [string]$ToolkitCommit,
+    [string]$Phase6Commit,
     [string]$RunId,
     [string]$StageDirectory,
     [string]$OfflineSigningKey,
@@ -17,6 +18,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repository = 'raziquehasan/CloudPilot'
+if ($Phase6Commit -and $Phase6Commit -cnotmatch '^[a-f0-9]{40}$') { throw 'Supply the full reviewed Phase 6 commit' }
+$profileArguments = @()
+if ($Phase6Commit) { $profileArguments = @('--phase6-commit', $Phase6Commit) }
 
 function Invoke-Checked([string]$Command, [string[]]$Arguments) {
     & $Command @Arguments
@@ -57,8 +61,10 @@ switch ($Action) {
         $certificateFile = (Resolve-Path -LiteralPath $Certificate).Path
         Invoke-Checked $OpenSsl @('x509', '-in', $certificateFile, '-noout', '-checkend', '0')
         $publicCertificate = [Convert]::ToBase64String([IO.File]::ReadAllBytes($certificateFile))
-        Invoke-Checked gh @('workflow', 'run', 'release-rehearsal.yml', '--repo', $repository, '--ref', $Ref,
+        $workflowArguments = @('workflow', 'run', 'release-rehearsal.yml', '--repo', $repository, '--ref', $Ref,
             '-f', "recipient_certificate=$publicCertificate")
+        if ($Phase6Commit) { $workflowArguments += @('-f', "phase6_commit=$Phase6Commit") }
+        Invoke-Checked gh $workflowArguments
     }
     'Download' {
         Require-Input $RunId 'RunId' '^[1-9][0-9]*$'
@@ -71,8 +77,9 @@ switch ($Action) {
             $run.conclusion -ne 'success' -or $run.headSha -cne $ToolkitCommit) { throw 'Build run does not match the approved toolkit' }
         if (Test-Path -LiteralPath (Join-Path $PrivateDirectory 'cloudpilot-console.cms')) { throw 'Use a fresh download directory' }
         $attempt = Invoke-Checked gh @('api', "repos/$repository/actions/runs/$RunId", '--jq', '.run_attempt')
+        $channel = if ($Phase6Commit) { "phase6-$Phase6Commit" } else { '7403edc' }
         Invoke-Checked gh @('run', 'download', $RunId, '--repo', $repository,
-            '--name', "console-7403edc-$RunId-$attempt", '--dir', $PrivateDirectory)
+            '--name', "console-$channel-$RunId-$attempt", '--dir', $PrivateDirectory)
         $payload = Join-Path $PrivateDirectory 'cloudpilot-console.cms'
         if ((Get-FileHash -LiteralPath $payload -Algorithm SHA256).Hash -ine $EnvelopeSha256) { throw 'Encrypted bundle digest mismatch' }
         Write-Output $payload
@@ -89,8 +96,8 @@ switch ($Action) {
             throw 'Choose a new staging subdirectory alongside the transport key to inherit its private ACL'
         }
         $helper = Join-Path $PSScriptRoot 'cloudpilot-release-console-bundle.py'
-        Invoke-Checked python @('-I', $helper, 'stage', (Resolve-Path -LiteralPath $Envelope).Path,
-            $key, $stage, $EnvelopeSha256, $ToolkitCommit, '--openssl', $OpenSsl)
+        Invoke-Checked python (@('-I', $helper, 'stage', (Resolve-Path -LiteralPath $Envelope).Path,
+            $key, $stage, $EnvelopeSha256, $ToolkitCommit, '--openssl', $OpenSsl) + $profileArguments)
     }
     'Sign' {
         Require-Input $StageDirectory 'StageDirectory'
@@ -102,7 +109,9 @@ switch ($Action) {
         $signature = Join-Path $stage 'manifest.sig'
         $public = Join-Path $stage 'signing.pub'
         $releasePattern = '^7403edcf92e6aeb40fd39f9ea3f44d0d64864c8e-[1-9][0-9]*-[1-9][0-9]*$'
+        if ($Phase6Commit) { $releasePattern = "^$Phase6Commit-[1-9][0-9]*-[1-9][0-9]*$" }
         if ($receipt.release -cnotmatch $releasePattern -or
+            ($Phase6Commit -and ($receipt.application_commit -cne $Phase6Commit -or $receipt.toolkit_commit -cne $Phase6Commit)) -or
             (Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash -ine $receipt.sha256.'manifest.json' -or
             (Test-Path -LiteralPath $signature) -or (Test-Path -LiteralPath $public)) {
             throw 'Stage the reviewed release into a fresh directory before signing'

@@ -19,6 +19,18 @@ jobs:
     name: Backend
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    services:
+      hosting-postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: fixture-admin
+          POSTGRES_DB: fixture
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d fixture"
+          --health-interval 5s --health-timeout 3s --health-retries 10
     env:
       DATABASE_URL: postgresql://fixture:fixture@127.0.0.1:1/cloudpilot_ci
       REDIS_URL: redis://127.0.0.1:1
@@ -78,9 +90,37 @@ jobs:
           done
           node --import tsx --test "${tests[@]}"
 
-      - name: Test runtime lifecycle reconciliation policy
+      - name: Run worker unit tests and Linux Docker smoke test
+        env:
+          CLOUDPILOT_TEST_DOCKER: '1'
+        run: npm run test -w @cloudpilot/worker
+
+      - name: Test runtime lifecycle, readiness, and routing gateway
         working-directory: apps/worker
-        run: node --import tsx --test test/runtime-lifecycle-policy.test.ts
+        run: node --import tsx --test test/runtime-lifecycle-policy.test.ts test/application-hosting.test.ts
+
+      - name: Run hosting API and worker integration against disposable PostgreSQL
+        env:
+          NODE_ENV: test
+          LOG_LEVEL: silent
+          PGHOST: 127.0.0.1
+          PGPORT: ${{ job.services.hosting-postgres.ports[5432] }}
+          PGUSER: postgres
+          PGPASSWORD: fixture-admin
+        run: |
+          if ! command -v createdb >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+          createdb cloudpilot_phase6_ci
+          export DATABASE_URL="postgresql://postgres:fixture-admin@127.0.0.1:$PGPORT/cloudpilot_phase6_ci"
+          export CLOUDPILOT_HOSTING_TEST_DATABASE_URL="$DATABASE_URL"
+          npm run db:validate
+          npm run db:migrate:deploy
+          npm run db:status
+          for pass in 1 2; do
+            node --import tsx --test apps/worker/test/application-hosting.integration.test.ts
+          done
 
       - name: Build API for production
         run: npm run build -w @cloudpilot/api
@@ -108,8 +148,15 @@ jobs:
       - name: Verify frontend types
         run: npm run typecheck -w web
 
-      - name: Verify assistant gateway policy
-        run: npm run test:assistant -w web
+      - name: Run frontend unit tests
+        working-directory: apps/web
+        run: node --import tsx --test test/*.test.ts test/*.test.tsx
+
+      - name: Verify hosting links and clipboard in Chromium
+        run: |
+          npm install --global agent-browser@0.27.0
+          agent-browser install --with-deps
+          node --test apps/web/test/application-hosting.browser.mjs
 
       - name: Lint frontend
         run: npm run lint -w web
@@ -149,6 +196,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends nginx
           fi
           python3 -B infrastructure/nginx/test-routing.py "$RUNNER_TEMP/public-release/landing.tar.gz"
+          python3 -B infrastructure/nginx/test-workload-routing.py
 
   deployment-regression:
     name: Deployment regression
@@ -162,7 +210,8 @@ jobs:
         run: |
           bash -n infrastructure/aws/cloudpilot-release.sh
           bash -n infrastructure/aws/cloudpilot-release.systemd-test.sh
-          shellcheck infrastructure/aws/cloudpilot-release.sh infrastructure/aws/cloudpilot-release.systemd-test.sh
+          bash -n infrastructure/aws/cloudpilot-release-rehearsal.sh
+          shellcheck infrastructure/aws/cloudpilot-release.sh infrastructure/aws/cloudpilot-release.systemd-test.sh +            infrastructure/aws/cloudpilot-release-rehearsal.sh infrastructure/aws/workload-hosting/*.sh
       - name: Run deployment fixtures
         if: success() || failure()
         run: sudo python3 infrastructure/aws/cloudpilot-release.test.py -v

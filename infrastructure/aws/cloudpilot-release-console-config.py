@@ -16,6 +16,10 @@ API = {
 }
 GITHUB = {"GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET", "GITHUB_APP_CLIENT_ID", "GITHUB_APP_CLIENT_SECRET",
           "GITHUB_APP_ID", "GITHUB_APP_SLUG", "GITHUB_APP_PRIVATE_KEY_PATH"}
+WORKLOAD_REQUIRED = {"WORKLOAD_DOMAIN", "WORKLOAD_EDGE_IPV4", "WORKLOAD_AUTO_PUBLISH_SINCE",
+                     "WORKLOAD_APPROVED_PROJECTS"}
+WORKLOAD_OPTIONAL = {"WORKLOAD_CONTROL_DOMAIN", "WORKLOAD_HEALTH_PATH", "WORKLOAD_HEALTH_STATUS"}
+RATE_LIMIT = {"RATE_LIMIT_WINDOW_MS": (1000, 2147483647), "RATE_LIMIT_MAX": (1, 100000)}
 
 
 def read_private(path):
@@ -46,16 +50,31 @@ def web_values(release):
             "NEXT_PUBLIC_PERSONA_PUBLIC_AGENT_ID": ""}
 
 
-def validate(directory):
+def worker_values(directory):
+    workload = assignments(read_private(directory / "worker.env"))
+    if not (WORKLOAD_REQUIRED <= set(workload) <= WORKLOAD_REQUIRED | WORKLOAD_OPTIONAL
+            and all(workload[key] for key in WORKLOAD_REQUIRED)):
+        raise ValueError("unexpected workload configuration")
+    return workload
+
+
+def validate(directory, phase6_commit=None):
     release = read_private(directory / "console-release-id").strip()
-    if not re.fullmatch(rf"{PIN}-[1-9][0-9]*-[1-9][0-9]*", release):
+    commit = phase6_commit or PIN
+    if not re.fullmatch(r"[a-f0-9]{40}", commit) or not re.fullmatch(rf"{commit}-[1-9][0-9]*-[1-9][0-9]*", release):
         raise ValueError("unexpected console release")
     api = assignments(read_private(directory / "api.env"))
-    if (set(api) != set(API) | GITHUB or any(api[key] != value for key, value in API.items())
+    workload = worker_values(directory) if phase6_commit else {}
+    rate_keys = set(RATE_LIMIT) if phase6_commit else set()
+    if (set(api) != set(API) | GITHUB | set(workload) | rate_keys
+            or any(api[key] != value for key, value in (API | workload).items())
             or any(not api[name] or api[name].startswith("replace-with-") for name in GITHUB)
             or not re.fullmatch(r"[1-9][0-9]{0,19}", api["GITHUB_APP_ID"])
             or not re.fullmatch(r"[A-Za-z0-9-]+", api["GITHUB_APP_SLUG"])):
         raise ValueError("unexpected console API configuration")
+    if phase6_commit and any(not re.fullmatch(r"[0-9]{1,10}", api[key]) or not low <= int(api[key]) <= high
+                            for key, (low, high) in RATE_LIMIT.items()):
+        raise ValueError("invalid rate-limit configuration")
     key = Path(api["GITHUB_APP_PRIVATE_KEY_PATH"])
     if not key.is_absolute() or ".." in key.parts or not key.is_relative_to("/etc/cloudpilot"):
         raise ValueError("unsafe GitHub App key path")
@@ -66,7 +85,9 @@ def validate(directory):
 
 if __name__ == "__main__":
     try:
-        validate(Path(sys.argv[1]))
+        if len(sys.argv) not in (2, 3):
+            raise ValueError("invalid console config invocation")
+        validate(Path(sys.argv[1]), sys.argv[2] if len(sys.argv) == 3 else None)
     except (OSError, ValueError, KeyError, IndexError):
         print("NO-GO [console-configuration]", file=sys.stderr)
         sys.exit(1)

@@ -58,7 +58,11 @@ export async function verifyAppInstallation(installationId: bigint): Promise<Ver
   try {
     const response = await app.octokit.request("GET /app/installations/{installation_id}", {
       installation_id: installationIdNumber(installationId),
+      request: { signal: AbortSignal.timeout(5000) },
     });
+    if (String(response.data.app_id) !== env.GITHUB_APP_ID || response.data.id !== Number(installationId)) {
+      throw new GitHubServiceError(404, "This installation is unavailable to the configured GitHub App.");
+    }
     const account = response.data.account;
     if (!account || !("login" in account) || !("type" in account)) throw new GitHubServiceError(502, "GitHub returned invalid installation metadata.");
     return {

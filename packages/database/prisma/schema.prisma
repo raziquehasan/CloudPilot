@@ -349,6 +349,8 @@ model GitHubInstallation {
   id                     String                    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   workspaceId            String                    @db.Uuid
   installationId         BigInt                    @unique
+  githubAppId            BigInt?
+  lastVerifiedAt         DateTime?
   githubAccountId        BigInt
   accountLogin           String
   accountType            String
@@ -669,6 +671,7 @@ model DeploymentRuntimeInstance {
   deployment Deployment @relation(fields: [workspaceId, projectId, deploymentId], references: [workspaceId, projectId, id], onDelete: Cascade, onUpdate: Cascade, map: "dri_deployment_fkey")
   build DeploymentBuild @relation(fields: [workspaceId, projectId, deploymentId, buildId], references: [workspaceId, projectId, deploymentId, id], onDelete: NoAction, onUpdate: Cascade, map: "dri_build_fkey")
   lifecycleIntents RuntimeLifecycleIntent[]
+  applicationRoutes ApplicationRoute[]
   healthStates DeploymentHealthState[]
   logEntries DeploymentLogEntry[] @relation("DeploymentLogRuntime")
 
@@ -1159,4 +1162,54 @@ model RuntimeDispatchOutbox {
 
   @@index([nextAttemptAt, id], map: "runtime_dispatch_due_idx")
   @@map("runtime_dispatch_outbox")
+}
+
+enum ApplicationRouteKind {
+  STABLE
+  PREVIEW
+}
+
+enum ApplicationRouteStatus {
+  PENDING
+  PROVISIONING
+  VERIFYING
+  ACTIVE
+  FAILED
+  DISABLED
+}
+
+model ApplicationRoute {
+  id                String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId       String @db.Uuid
+  projectId         String @db.Uuid
+  deploymentId      String @db.Uuid
+  runtimeInstanceId String @db.Uuid
+  runtimeGeneration Int
+  kind              ApplicationRouteKind
+  hostname          String @unique @db.VarChar(253)
+  status            ApplicationRouteStatus @default(PENDING)
+  upstreamAddress   String? @db.VarChar(45)
+  upstreamPort      Int?
+  upstreamEndpointId String? @db.VarChar(64)
+  dockerStartedAt   String? @db.VarChar(64)
+  runtimeReadyAt    DateTime?
+  revision          Int @default(0)
+  attempts          Int @default(0)
+  nextAttemptAt     DateTime? @default(now())
+  leaseExpiresAt    DateTime?
+  probeToken        String? @unique @db.Uuid
+  promote           Boolean @default(false)
+  autoPromote       Boolean @default(true)
+  promotionEpoch    Int @default(0)
+  verifiedAt        DateTime?
+  verificationKey   String? @db.VarChar(64)
+  failureCode       String? @db.VarChar(64)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  runtime           DeploymentRuntimeInstance @relation(fields: [workspaceId, projectId, deploymentId, runtimeInstanceId], references: [workspaceId, projectId, deploymentId, id], onDelete: Cascade, map: "app_route_runtime_fkey")
+
+  @@index([workspaceId, projectId, kind])
+  @@index([status, nextAttemptAt])
+  @@index([workspaceId, projectId, deploymentId, runtimeInstanceId], map: "app_route_runtime_idx")
+  @@map("application_routes")
 }

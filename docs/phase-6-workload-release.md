@@ -1,0 +1,216 @@
+# Phase 6 workload release
+
+The owner pilot uses the existing EC2 host. The control plane stays at `https://getcloudpilot.in`. Hosted applications use a separate registrable workload domain. Commercial onboarding remains closed.
+
+## Prepare DNS and certificates
+
+Obtain an operator-approved registrable domain and delegate it to a public Route 53 hosted zone. Set these values on an approved operator workstation. The two prompts require the actual purchased domain and its verified public hosted zone ID.
+
+```bash
+read -r -p 'Approved workload domain: ' WORKLOAD_DOMAIN
+read -r -p 'Verified public Route 53 zone ID: ' WORKLOAD_ZONE
+WORKLOAD_EDGE_IPV4=13.238.209.10
+aws route53 get-hosted-zone --id "$WORKLOAD_ZONE" --query '{Zone:HostedZone.Name,Private:HostedZone.Config.PrivateZone,Servers:DelegationSet.NameServers}'
+dig +short NS "$WORKLOAD_DOMAIN"
+jq -n --arg hostname "*.$WORKLOAD_DOMAIN" --arg ip "$WORKLOAD_EDGE_IPV4" \
+  '{Changes:[{Action:"UPSERT",ResourceRecordSet:{Name:$hostname,Type:"A",TTL:300,ResourceRecords:[{Value:$ip}]}}]}' \
+  > "$HOME/cloudpilot-workload-dns.json"
+aws route53 change-resource-record-sets --hosted-zone-id "$WORKLOAD_ZONE" \
+  --change-batch "file://$HOME/cloudpilot-workload-dns.json" --query 'ChangeInfo.Id'
+dig +short A "phase6-dns-check.$WORKLOAD_DOMAIN"
+dig +short AAAA "phase6-dns-check.$WORKLOAD_DOMAIN"
+```
+
+Confirm public delegation matches the approved hosted zone. The test hostname must resolve only to the approved IPv4 address and return no AAAA result. Use the DNS operator identity for this one-time A record. Give the separate ACME credential only Route 53 zone discovery, change-status read access and TXT writes for the exact challenge name. Replace the two uppercase placeholders in this policy before attaching it to the ACME identity. [Route 53 fine-grained permissions](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/specifying-conditions-route53.html) · [Certbot Route 53 authentication](https://certbot-dns-route53.readthedocs.io/en/stable/)
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect":"Allow","Action":"route53:ListHostedZones","Resource":"*"},
+    {"Effect":"Allow","Action":"route53:GetChange","Resource":"arn:aws:route53:::change/*"},
+    {
+      "Effect":"Allow","Action":"route53:ChangeResourceRecordSets",
+      "Resource":"arn:aws:route53:::hostedzone/WORKLOAD_ZONE_ID",
+      "Condition":{
+        "ForAllValues:StringEquals":{
+          "route53:ChangeResourceRecordSetsNormalizedRecordNames":["_acme-challenge.WORKLOAD_DOMAIN"],
+          "route53:ChangeResourceRecordSetsRecordTypes":["TXT"],
+          "route53:ChangeResourceRecordSetsActions":["UPSERT","DELETE"]
+        }
+      }
+    }
+  ]
+}
+```
+
+On Ubuntu, configure Certbot with the Route 53 plugin and the scoped ACME credentials. Store the approved credential in a root-owned mode-0600 file at `/etc/cloudpilot/workload-acme.credentials` using the AWS shared credentials format and a `[default]` profile. Verify that any other DNS certificate on the stock Certbot timer remains authorized with its existing configuration before selecting this credential for that service. Keep the credential outside application environment files and release archives.
+
+```bash
+sudo apt-get update
+sudo apt-get install -y certbot python3-certbot-dns-route53
+sudo env AWS_SHARED_CREDENTIALS_FILE=/etc/cloudpilot/workload-acme.credentials \
+  certbot certonly --dns-route53 --cert-name cloudpilot-workloads \
+  --agree-tos --non-interactive -m "$ACME_EMAIL" -d "*.$WORKLOAD_DOMAIN"
+```
+
+Use the following commands from the materialized, verified toolkit root. If the stock Certbot timer serves other DNS lineages, reconcile their credential configuration in the same operator change before enabling renewal. The deploy hook reloads Nginx only for the workload certificate. [Certbot renewal options](https://eff-certbot.readthedocs.io/en/stable/using.html#renewing-certificates)
+
+```bash
+sudo install -D -m 0755 infrastructure/aws/workload-hosting/certbot-deploy-hook.sh \
+  /etc/letsencrypt/renewal-hooks/deploy/cloudpilot-workload-reload
+sudo bash infrastructure/aws/workload-hosting/install-edge.sh "$WORKLOAD_DOMAIN"
+sudo install -m 0644 infrastructure/aws/workload-hosting/cloudpilot-workload-cert.{service,timer} /etc/systemd/system/
+sudo systemctl edit certbot.service
+```
+
+Add the following to the Certbot drop-in after reviewing its other DNS lineages.
+
+```ini
+[Service]
+Environment=AWS_SHARED_CREDENTIALS_FILE=/etc/cloudpilot/workload-acme.credentials
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now certbot.timer cloudpilot-workload-cert.timer
+sudo env AWS_SHARED_CREDENTIALS_FILE=/etc/cloudpilot/workload-acme.credentials \
+  certbot renew --cert-name cloudpilot-workloads --dry-run --run-deploy-hooks
+sudo systemctl start cloudpilot-workload-cert.service
+sudo nginx -t
+```
+
+## Prepare the signed candidate
+
+Use the full reviewed commit at the head of `main` after the PR is merged by its reviewer. The packaging workflow checks the commit of both the application and toolkit. The offline signer verifies the envelope digest, release output, and trusted signing key separately. Retain the release checksum, artifact, and review reference.
+
+```powershell
+git fetch origin main
+$commit = (git rev-parse origin/main).Trim()
+$private = Join-Path $env:LOCALAPPDATA "CloudPilot-Phase6-$commit"
+$operator = '.\infrastructure\aws\ConsoleRelease.ps1'
+& $operator -Action NewRecipient -PrivateDirectory $private
+& $operator -Action Request -Ref main -Phase6Commit $commit -Certificate (Join-Path $private 'transport.pem')
+& $operator -Action Download -Phase6Commit $commit -ToolkitCommit $commit -RunId $reviewedRunId -EnvelopeSha256 $approvedEnvelopeDigest -PrivateDirectory $private
+& $operator -Action Stage -Phase6Commit $commit -ToolkitCommit $commit -EnvelopeSha256 $approvedEnvelopeDigest -Envelope (Join-Path $private 'cloudpilot-console.cms') -TransportKey (Join-Path $private 'transport.key') -StageDirectory (Join-Path $private 'stage')
+& $operator -Action Sign -Phase6Commit $commit -StageDirectory (Join-Path $private 'stage') -OfflineSigningKey $offlineSigningKey -TrustedSigningKeySha256 $trustedSigningKeyDigest
+```
+
+The reviewed run ID, envelope digest, and offline signing key and digest are independent operator inputs. Use the current checkout of main for the matching toolkit. Transfer the signed stage privately. On the approved Linux staging host materialize to a new directory.
+
+```bash
+python3 -I infrastructure/aws/cloudpilot-release-console-bundle.py materialize "$SIGNED_STAGE" "$MATERIALIZED" --phase6-commit "$PHASE6_COMMIT"
+tag="phase6-$PHASE6_COMMIT"
+inputs="/etc/cloudpilot/release-$tag"
+app="/home/ubuntu/cloudpilot-releases/$PHASE6_COMMIT"
+tool="/usr/local/libexec/cloudpilot/release-$tag"
+evidence="/var/lib/cloudpilot-release-evidence-$tag"
+sudo install -d -o root -g root -m 0700 "$inputs" "$evidence"
+sudo install -d -o root -g root -m 0755 "$tool"
+sudo cp -a "$MATERIALIZED/toolkit/infrastructure/aws/." "$tool/"
+sudo test ! -e "$app"
+sudo cp -a "$MATERIALIZED/application" "$app"
+sudo chown -R root:root "$app" "$tool"
+for file in manifest.json manifest.sig signing.pub signing.sha256 frontend-origin console-release-id; do
+  sudo install -o root -g root -m 0600 "$SIGNED_STAGE/$file" "$inputs/$file"
+done
+sudo python3 -I "$tool/cloudpilot-release-verify.py" verify "$app" "$inputs/manifest.json" \
+  "$inputs/manifest.sig" "$inputs/signing.pub" "$(sudo cat "$inputs/signing.sha256")" --immutable \
+  --console-release-id "$(sudo cat "$inputs/console-release-id")"
+```
+
+Use an approved private configuration change to stage these mode-0600 files.
+
+| File | Contents |
+|---|---|
+| `baseline.json` | `previous_commit` and `previous_root` from the actual running reviewed release. Capture `api_port` and `web_port` as either `8101/3101` or `8000/3000`, based on the actual previous loopback listeners. |
+| `migration.json` | Existing pinned primary DB fields `port`, `database`, `user`, `password`, `system_identifier`, `database_oid`, and `os_user`, plus the closed `admission_epoch` and the actual `api_db_role` and `worker_db_role` from the running services. The migration role must own the schema objects. The runner grants and checks SELECT, INSERT, and UPDATE on the new route table for those two roles. |
+| `api.env` | Existing production console values validated by the release toolkit. Carry the actual reviewed OAuth and GitHub App credentials and callback configuration forward. Set the reviewed `RATE_LIMIT_WINDOW_MS` and `RATE_LIMIT_MAX` explicitly. Include the workload variables below. |
+| `worker.env` | Exactly the same workload variables as the API. The existing build and runtime allowlists and trusted-only flags stay in their approved inherited systemd configuration. |
+| `web.env` | Existing console profile built for the exact signed `console-release-id`. |
+
+The code validates `WORKLOAD_DOMAIN` as a lowercase registrable ICANN domain separate from `getcloudpilot.in`, using the public suffix list. `WORKLOAD_EDGE_IPV4` is the pinned public IPv4 address. Set `WORKLOAD_AUTO_PUBLISH_SINCE` to a reviewed UTC ISO timestamp at or after planned activation. Runtimes ready before this time require an explicit publish operation. Set `WORKLOAD_APPROVED_PROJECTS` to one to sixteen comma-separated entries in `project-uuid:owner/repository:numeric-github-repository-id` format, with lowercase repository names and no duplicate project IDs. Verify the numeric ID of the demo repository through its current GitHub installation. The optional `WORKLOAD_HEALTH_PATH` defaults to `/` and accepts a single safe path with no query or dot segments. `WORKLOAD_HEALTH_STATUS` defaults to any 2xx response or can pin one 2xx code.
+
+## Backup and release
+
+Record the current service identities, running commit, loopback listeners, environment and unit fingerprints, signed artifact inputs, Docker and firewall invocation IDs, maintenance epoch, and previous public Nginx configuration. Reconcile the live values before preparing approval evidence. Keep the recovery features disabled. Verify public traffic enters only through Nginx and that the approved workload bridge cannot route to PostgreSQL, Redis, the control plane, or metadata. Keep existing EC2 security group ports unchanged.
+
+Use the independently approved primary and the operator backup credentials in a private libpq service file. Restore a fresh backup on an isolated disposable PostgreSQL instance and verify the checksum, migration ledger, audit rows, and expected deployment and runtime counts.
+
+```bash
+umask 077
+pg_dump --dbname="service=$PRIMARY_BACKUP_SERVICE" --format=custom --file="$PRIVATE_BACKUP/cloudpilot.dump"
+sha256sum "$PRIVATE_BACKUP/cloudpilot.dump" > "$PRIVATE_BACKUP/cloudpilot.dump.sha256"
+sha256sum --check "$PRIVATE_BACKUP/cloudpilot.dump.sha256"
+pg_restore --list "$PRIVATE_BACKUP/cloudpilot.dump" > "$PRIVATE_BACKUP/cloudpilot.dump.contents"
+pg_restore --exit-on-error --single-transaction --dbname="service=$DISPOSABLE_RESTORE_SERVICE" "$PRIVATE_BACKUP/cloudpilot.dump"
+```
+
+Close maintenance admission using the existing approved operator function. Pin its resulting epoch in `migration.json`. Allow existing trusted runtime containers to stay running only if their verified runtime IDs appear in the `retained_runtimes` observer scope. The Phase 6 database observer checks the running DB cohort against that list, checks expected total counts for the four workload tables, and requires empty active leases and durable dispatch. Preserve containers and leave queue producers blocked during the release. Set up the same observer files and scope as the existing console, using `/etc/cloudpilot/release-$tag-observers.json`, `/etc/cloudpilot/release-$tag-observer.pg_service.conf`, and `/etc/cloudpilot/release-$tag-observer.pgpass`. Use one independently approved reference per phase and retain the prior evidence before populating an empty evidence directory for the next phase. [Existing observer and gate setup](production-console.md)
+
+```bash
+export tool PHASE6_COMMIT
+release_evidence() {
+  local phase=$1 gate
+  for gate in effective-flags dependency-health metadata-firewall; do
+    sudo python3 -I "$tool/cloudpilot-release-evidence.py" --phase6 "$PHASE6_COMMIT" "$phase" "$gate" --publish || return
+  done
+  for gate in release-provenance identity-permissions; do
+    sudo python3 -I "$tool/cloudpilot-release-evidence.py" --phase6 "$PHASE6_COMMIT" "$phase" "$gate" --attest || return
+  done
+  if [[ $phase != preflight ]]; then
+    sudo python3 -I "$tool/cloudpilot-release-evidence.py" --phase6 "$PHASE6_COMMIT" "$phase" submission-barrier --attest || return
+    for gate in queue-drain database-outbox-drain recovery-drain; do
+      sudo python3 -I "$tool/cloudpilot-release-evidence.py" --phase6 "$PHASE6_COMMIT" "$phase" "$gate" --publish || return
+    done
+  fi
+}
+release_evidence preflight
+sudo "$tool/cloudpilot-release.sh" --phase6 "$PHASE6_COMMIT" preflight
+# Switch to the approved deploy observer scope and an empty evidence directory first.
+release_evidence deploy
+sudo "$tool/cloudpilot-release.sh" --phase6 "$PHASE6_COMMIT" deploy
+sudo nginx -t
+sudo stat -c '%U:%G:%a %n' /run/cloudpilot-hosting /run/cloudpilot-hosting/edge.sock
+```
+
+Keep the console behind the closed access include during cutover. Retain a private copy of the previous control-plane Nginx files. Under the existing ingress approval procedure, stage the signed toolkit's `cloudpilot-site.conf` and `access-restricted.conf` at their approved installed paths. Preserve the port-80 vhost, the console proxy and allowlist includes, and the current landing and certificates. Switch the candidate HTTPS site from the closed access include to the reviewed restricted include only when its isolated session endpoint is healthy. Run `sudo nginx -t && sudo systemctl reload nginx`. Check unauthenticated redirects and authenticated navigation from an allowed address before reopening submissions. Publish the exact signed candidate's versioned browser assets through the existing approval procedure before opening the console. [Versioned publication procedure](public-production.md)
+
+If startup is interrupted after the verified migration and all candidate drop-ins were installed, keep admission closed, correct the cause, and refresh the release and drain evidence in resume mode. Run `sudo "$tool/cloudpilot-release.sh" --phase6 "$PHASE6_COMMIT" resume`. If the migration outcome is uncertain, keep services stopped and reconcile the actual ledger with the database owner before taking any further cutover action.
+
+## Pilot acceptance and rollback
+
+After authorization to reopen admission, find deployment `6908513d-8751-4771-b5d4-f66c564b38b6` in project `ca12b91e-631c-497b-b43e-4aac198bdf56`. Compare the deployment's current runtime owner, runtime attempt, container, build image and loopback port binding with the approved project, repository, commit and current Docker inspection. The known historical host port is informational. Use the port from the current record and verify it against Docker.
+
+```bash
+psql -X "service=$APPROVED_READ_ONLY_SERVICE" -v ON_ERROR_STOP=1 <<'SQL'
+SELECT r."workspaceId", r."projectId", r.id, r."runtimeAttempt", r."containerId",
+       r."imageId", b."imageId" AS "buildImageId", d."commitSha", r."containerPort",
+       r."hostBindingAddress", r."hostPort", r.status
+FROM public.deployment_runtime_instances r
+JOIN public.deployments d ON d.id = r."deploymentId"
+JOIN public.deployment_builds b ON b.id = r."buildId"
+WHERE d.id = '6908513d-8751-4771-b5d4-f66c564b38b6'
+  AND r."projectId" = 'ca12b91e-631c-497b-b43e-4aac198bdf56'
+ORDER BY r."runtimeAttempt" DESC LIMIT 1;
+SQL
+sudo docker inspect --type container --format \
+  '{{.Id}} {{.Image}} {{.State.Status}} {{.State.StartedAt}} {{json .Config.Labels}} {{json .NetworkSettings.Ports}}' \
+  "$VERIFIED_CONTAINER_ID"
+curl --noproxy '*' --proto '=http' --connect-timeout 2 --max-time 5 --silent \
+  --output /dev/null --write-out '%{http_code}\n' \
+  "http://127.0.0.1:$VERIFIED_RUNTIME_PORT${WORKLOAD_HEALTH_PATH:-/}"
+```
+
+Use **Publish running deployment** if the deployment is still eligible. The worker repeats the identity and readiness checks before publishing. Open and copy both URLs from an external browser. Verify a fresh approved deployment, stable promotion, a failed replacement preserving the previous healthy route, and route withdrawal on stop. Verify the control-plane console remains restricted.
+
+For rollback, close admission, block producers, remove the workload edge, and collect fresh rollback evidence. The reviewed previous release restarts against the additive schema, preserving route and audit history. Restore from backup only under an independently approved data recovery procedure if the database owner determines it is required.
+
+```bash
+sudo bash infrastructure/aws/workload-hosting/install-edge.sh --remove
+release_evidence rollback
+sudo "$tool/cloudpilot-release.sh" --phase6 "$PHASE6_COMMIT" rollback
+sudo nginx -t
+```
+
+Restore the previous control-plane Nginx configuration with ingress still contained, run `sudo nginx -t && sudo systemctl reload nginx`, and verify the previous console before requesting permission to reopen it.

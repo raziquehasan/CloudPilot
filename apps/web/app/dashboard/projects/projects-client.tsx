@@ -19,8 +19,8 @@ type Project = {
   deployments?: { id: string; status: string; createdAt: string }[];
   repository?: { fullName: string | null; selectedBranch: string | null; defaultBranch: string | null; language: string | null; isPrivate: boolean } | null;
 };
-type Installation = { id: string; accountLogin: string; accountType: string; repositorySelection: "ALL" | "SELECTED"; status: string; canAccess: boolean };
-type GitHubRepository = { id: number; name: string; fullName: string; private: boolean; language: string | null; defaultBranch: string; imported: boolean };
+type Installation = { id: string; accountId: string; accountLogin: string; accountType: string; repositorySelection: "ALL" | "SELECTED"; status: string; canAccess: boolean };
+type GitHubRepository = { id: number; name: string; fullName: string; private: boolean; language: string | null; defaultBranch: string; imported: boolean; canReconnect?: boolean };
 type Branch = { name: string; protected: boolean; commitSha: string };
 
 export default function ProjectsPage() {
@@ -110,6 +110,11 @@ export default function ProjectsPage() {
     const timer = window.setTimeout(() => {
       const params = new URLSearchParams(window.location.search);
       const status = params.get("github");
+      if (params.get("connect") === "1") {
+        setManageDialogOpen(true);
+        window.history.replaceState({}, "", window.location.pathname);
+        return;
+      }
       if (!status) return;
       window.history.replaceState({}, "", window.location.pathname);
       if (status === "connected") {
@@ -144,8 +149,11 @@ export default function ProjectsPage() {
     ? a.name.localeCompare(b.name)
     : new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()), [projects, sort]);
   const usableInstallations = installations.filter((row) => row.status === "ACTIVE" && row.canAccess);
+  const connectedAccountCount = new Set(usableInstallations.map(row => row.accountId)).size;
   const filteredRepositories = useMemo(() => repositories.filter((repository) => repository.fullName.toLowerCase().includes(repositorySearch.toLowerCase())), [repositories, repositorySearch]);
-  const connectionStatus = connectionLoading ? "loading" : connectionError ? "error" : usableInstallations.length ? "connected" : installations.length ? "authorization-required" : "disconnected";
+  const connectionStatus = connectionLoading ? "loading" : connectionError ? "error" : connectedAccountCount ? "connected" :
+    installations.some(row => row.status === "UNAVAILABLE") ? "error" :
+    installations.some(row => row.status === "ACTIVE") ? "authorization-required" : installations.length ? "unavailable" : "disconnected";
 
   async function saveProject(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -200,10 +208,17 @@ export default function ProjectsPage() {
   }
 
   async function importRepository() {
-    if (!selectedRepository || !selectedBranch || !projectName.trim()) return;
+    if (!selectedRepository || (!selectedRepository.canReconnect && (!selectedBranch || !projectName.trim()))) return;
     setImportLoading(true);
     setImportError("");
     try {
+      if (selectedRepository.canReconnect) {
+        await apiFetch(`/github/installations/${encodeURIComponent(installationId)}/repositories/${selectedRepository.id}/reconnect`, { method: "POST" });
+        setImportDialogOpen(false);
+        setNotice(`${selectedRepository.fullName} reconnected.`);
+        await loadProjects();
+        return;
+      }
       await apiFetch(`/github/installations/${encodeURIComponent(installationId)}/repositories/${selectedRepository.id}/import`, {
         method: "POST", body: JSON.stringify({ projectName: projectName.trim(), branch: selectedBranch }),
       });
@@ -235,7 +250,7 @@ export default function ProjectsPage() {
         <div className="flex min-w-0 items-center gap-3">
           <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-zinc-100 dark:bg-zinc-900"><GitHubIcon className="size-4" /></span>
           <div className="min-w-0"><p className="text-sm font-medium">GitHub App</p><p className="text-xs text-zinc-500">
-            {connectionStatus === "loading" ? "Checking connection…" : connectionStatus === "error" ? connectionError : connectionStatus === "connected" ? `${usableInstallations.length} authorized account${usableInstallations.length === 1 ? "" : "s"} connected` : connectionStatus === "authorization-required" ? "Installation found; authorize your GitHub identity to continue." : "Connect an existing installation or install the App."}
+            {connectionStatus === "loading" ? "Checking connection…" : connectionStatus === "error" ? connectionError || "GitHub connection failed. Try again shortly." : connectionStatus === "unavailable" ? "GitHub installation unavailable." : connectionStatus === "connected" ? `${connectedAccountCount} authorized account${connectedAccountCount === 1 ? "" : "s"} connected` : connectionStatus === "authorization-required" ? "Installation found; authorize your GitHub identity to continue." : "Connect an existing installation or install the App."}
           </p></div>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -271,11 +286,11 @@ export default function ProjectsPage() {
               : <div className="space-y-4">
                 <div className="grid gap-3 sm:grid-cols-2"><label className="min-w-0 text-xs font-medium">GitHub account<select aria-label="GitHub account" value={installationId} onChange={(event) => { setInstallationId(event.target.value); void loadRepositories(event.target.value); }} className="mt-1.5 h-10 w-full min-w-0 rounded-md border bg-background px-3 text-sm">{usableInstallations.map((row) => <option key={row.id} value={row.id}>{row.accountLogin} · {row.accountType.toLowerCase()}</option>)}</select></label><div className="min-w-0 text-xs"><span className="font-medium">Repository access</span><p className="mt-1.5 truncate rounded-md border px-3 py-2 text-muted-foreground">{installations.find((row) => row.id === installationId)?.repositorySelection === "ALL" ? "All repositories" : "Selected repositories"}</p></div></div>
                 <label className="flex h-10 items-center gap-2 rounded-md border px-3"><Search className="size-4 text-muted-foreground" /><input aria-label="Search repositories" value={repositorySearch} onChange={(event) => setRepositorySearch(event.target.value)} placeholder="Search accessible repositories" className="w-full bg-transparent text-sm outline-none" /></label>
-                <div aria-label="Available repositories" className="max-h-[min(34vh,300px)] min-h-40 space-y-1 overflow-y-auto overscroll-contain rounded-lg border p-1">{repositoryLoading ? <div className="flex items-center justify-center gap-2 p-8 text-xs text-muted-foreground"><LoaderCircle className="size-4 animate-spin" />Fetching repositories from GitHub…</div> : filteredRepositories.length ? filteredRepositories.map((repository) => <button type="button" aria-pressed={selectedRepository?.id === repository.id} aria-label={`${repository.fullName}, ${repository.private ? "private" : "public"}${repository.imported ? ", already imported" : ""}`} disabled={repository.imported} onClick={() => void chooseRepository(repository)} key={repository.id} className={`flex w-full min-w-0 items-start justify-between gap-3 rounded-md border border-transparent p-3 text-left outline-none transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60 ${selectedRepository?.id === repository.id ? "border-blue-600/30 bg-blue-500/5 ring-1 ring-blue-600/20" : ""}`}><span className="min-w-0 flex-1"><span title={repository.fullName} className="block truncate text-sm font-medium">{repository.fullName}</span><span className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground">{repository.private ? <span className="inline-flex items-center gap-1"><LockKeyhole className="size-3" />Private</span> : <span className="inline-flex items-center gap-1"><Globe2 className="size-3" />Public</span>}{repository.language && <span>{repository.language}</span>}<span className="inline-flex min-w-0 items-center gap-1"><GitBranch className="size-3 shrink-0" /><span className="max-w-40 truncate">{repository.defaultBranch}</span></span></span></span>{repository.imported ? <span className="shrink-0 text-[10px] text-muted-foreground">Already imported</span> : selectedRepository?.id === repository.id ? <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-medium text-blue-700 dark:text-blue-300"><CircleCheck className="size-3.5" />Selected</span> : <span className="shrink-0 text-[10px] text-muted-foreground">Select</span>}</button>) : <p className="p-8 text-center text-xs text-muted-foreground">{repositories.length ? "No repositories match your search." : "No repositories are available through this installation."}</p>}</div>
-                {selectedRepository && <div className="grid gap-3 border-t pt-4 sm:grid-cols-2"><label className="text-xs font-medium">Project name<input aria-label="Project name" value={projectName} maxLength={80} onChange={(event) => setProjectName(event.target.value)} className="mt-1.5 h-10 w-full rounded-md border bg-background px-3 text-sm" /></label><label className="text-xs font-medium">Branch{branchLoading ? <span className="mt-1.5 flex h-10 items-center gap-2 rounded-md border px-3 font-normal text-muted-foreground"><LoaderCircle className="size-3 animate-spin" />Loading branches…</span> : <select aria-label="Branch" value={selectedBranch} onChange={(event) => setSelectedBranch(event.target.value)} className="mt-1.5 h-10 w-full rounded-md border bg-background px-3 text-sm">{branches.map((branch) => <option key={branch.name} value={branch.name}>{branch.name}{branch.protected ? " · protected" : ""}</option>)}</select>}</label></div>}
+                <div aria-label="Available repositories" className="max-h-[min(34vh,300px)] min-h-40 space-y-1 overflow-y-auto overscroll-contain rounded-lg border p-1">{repositoryLoading ? <div className="flex items-center justify-center gap-2 p-8 text-xs text-muted-foreground"><LoaderCircle className="size-4 animate-spin" />Fetching repositories from GitHub…</div> : filteredRepositories.length ? filteredRepositories.map((repository) => <button type="button" aria-pressed={selectedRepository?.id === repository.id} aria-label={`${repository.fullName}, ${repository.private ? "private" : "public"}${repository.imported ? ", already imported" : ""}`} disabled={repository.imported && !repository.canReconnect} onClick={() => repository.canReconnect ? setSelectedRepository(repository) : void chooseRepository(repository)} key={repository.id} className={`flex w-full min-w-0 items-start justify-between gap-3 rounded-md border border-transparent p-3 text-left outline-none transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60 ${selectedRepository?.id === repository.id ? "border-blue-600/30 bg-blue-500/5 ring-1 ring-blue-600/20" : ""}`}><span className="min-w-0 flex-1"><span title={repository.fullName} className="block truncate text-sm font-medium">{repository.fullName}</span><span className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground">{repository.private ? <span className="inline-flex items-center gap-1"><LockKeyhole className="size-3" />Private</span> : <span className="inline-flex items-center gap-1"><Globe2 className="size-3" />Public</span>}{repository.language && <span>{repository.language}</span>}<span className="inline-flex min-w-0 items-center gap-1"><GitBranch className="size-3 shrink-0" /><span className="max-w-40 truncate">{repository.defaultBranch}</span></span></span></span>{repository.imported ? <span className="shrink-0 text-[10px] text-muted-foreground">{repository.canReconnect ? "Reconnect" : "Already imported"}</span> : selectedRepository?.id === repository.id ? <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-medium text-blue-700 dark:text-blue-300"><CircleCheck className="size-3.5" />Selected</span> : <span className="shrink-0 text-[10px] text-muted-foreground">Select</span>}</button>) : <p className="p-8 text-center text-xs text-muted-foreground">{repositories.length ? "No repositories match your search." : "No repositories are available through this installation."}</p>}</div>
+                {selectedRepository && !selectedRepository.canReconnect && <div className="grid gap-3 border-t pt-4 sm:grid-cols-2"><label className="text-xs font-medium">Project name<input aria-label="Project name" value={projectName} maxLength={80} onChange={(event) => setProjectName(event.target.value)} className="mt-1.5 h-10 w-full rounded-md border bg-background px-3 text-sm" /></label><label className="text-xs font-medium">Branch{branchLoading ? <span className="mt-1.5 flex h-10 items-center gap-2 rounded-md border px-3 font-normal text-muted-foreground"><LoaderCircle className="size-3 animate-spin" />Loading branches…</span> : <select aria-label="Branch" value={selectedBranch} onChange={(event) => setSelectedBranch(event.target.value)} className="mt-1.5 h-10 w-full rounded-md border bg-background px-3 text-sm">{branches.map((branch) => <option key={branch.name} value={branch.name}>{branch.name}{branch.protected ? " · protected" : ""}</option>)}</select>}</label></div>}
               </div>}
         {importError && <p role="alert" className="rounded-md border border-red-200 bg-red-50 p-3 text-xs text-red-800">{importError}</p>}
-        </div><DialogFooter className="!mx-0 !mb-0 sticky bottom-0 z-10 shrink-0 flex-col-reverse gap-2 border-t bg-background/95 px-4 py-3 backdrop-blur sm:flex-row sm:px-5"><button type="button" onClick={() => setImportDialogOpen(false)} className="h-9 rounded-md border px-4 text-xs">Cancel</button>{usableInstallations.length > 0 && <button type="button" disabled={!selectedRepository || !selectedBranch || branchLoading || importLoading || !projectName.trim()} onClick={() => void importRepository()} className="h-9 rounded-md bg-zinc-950 px-4 text-xs text-white disabled:opacity-50 dark:bg-white dark:text-zinc-950">{importLoading ? "Importing…" : "Import project"}</button>}</DialogFooter>
+        </div><DialogFooter className="!mx-0 !mb-0 sticky bottom-0 z-10 shrink-0 flex-col-reverse gap-2 border-t bg-background/95 px-4 py-3 backdrop-blur sm:flex-row sm:px-5"><button type="button" onClick={() => setImportDialogOpen(false)} className="h-9 rounded-md border px-4 text-xs">Cancel</button>{usableInstallations.length > 0 && <button type="button" disabled={!selectedRepository || importLoading || (!selectedRepository.canReconnect && (!selectedBranch || branchLoading || !projectName.trim()))} onClick={() => void importRepository()} className="h-9 rounded-md bg-zinc-950 px-4 text-xs text-white disabled:opacity-50 dark:bg-white dark:text-zinc-950">{selectedRepository?.canReconnect ? importLoading ? "Reconnecting…" : "Reconnect repository" : importLoading ? "Importing…" : "Import project"}</button>}</DialogFooter>
       </DialogContent></Dialog>
     </DashboardPageShell>
   );

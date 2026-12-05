@@ -23,8 +23,9 @@ class Candidate(BaseHTTPRequestHandler):
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b"candidate web")
-        elif path == "/api/v1/auth/me":
-            self.send_response(200 if self.headers.get("Cookie") == "__Host-cloudpilot_session=fixture" else 401)
+        elif path == "/api/v1/auth/session":
+            session = self.headers.get("Cookie", "").removeprefix("__Host-cloudpilot_session=")
+            self.send_response({"fixture": 204, "throttled": 429, "dependency": 503}.get(session, 401))
             self.end_headers()
         elif path == "/socket.io/":
             assert self.headers["Upgrade"] == "websocket"
@@ -58,7 +59,7 @@ def main(archive_path):
             port = listener.getsockname()[1]
 
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                        "-subj", "/CN=getcloudpilot.in", "-addext", "subjectAltName=IP:127.0.0.1",
+                        "-subj", "/CN=getcloudpilot.in", "-addext", "subjectAltName=DNS:getcloudpilot.in",
                         "-keyout", str(root / "key.pem"),
                         "-out", str(root / "cert.pem")], check=True, capture_output=True)
         tls = ssl.create_default_context(cafile=str(root / "cert.pem"))
@@ -75,7 +76,8 @@ def main(archive_path):
                  .replace("/etc/letsencrypt/live/getcloudpilot.in/privkey.pem", str(root / "key.pem")))
 
         def request(path, status, **headers):
-            with closing(HTTPSConnection("127.0.0.1", port, context=tls, timeout=5)) as conn:
+            with closing(HTTPSConnection("getcloudpilot.in", port, context=tls, timeout=5)) as conn:
+                conn._create_connection = lambda _address, *args: socket.create_connection(("127.0.0.1", port), *args)
                 conn.request("GET", path, headers={"Host": "getcloudpilot.in", **headers})
                 response = conn.getresponse()
                 assert response.status == status, (path, response.status, status)
@@ -88,7 +90,7 @@ def main(archive_path):
                 (root / "console-allowlist.conf").write_text("deny all;\n")
             config = root / "nginx.conf"
             temp_paths = " ".join(f"{name}_temp_path {root}/{name};" for name in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
-            config.write_text(f"pid {root}/nginx.pid; error_log stderr; events {{}} http {{ access_log off; {temp_paths} "
+            config.write_text(f"master_process off; pid {root}/nginx.pid; error_log stderr; events {{}} http {{ access_log off; {temp_paths} "
                               f"{vhost.replace('access-closed.conf', f'access-{include}.conf')} }}")
             command = ["nginx", "-p", f"{root}/", "-c", str(config), "-e", "stderr"]
             subprocess.run([*command, "-t"], check=True)
@@ -112,6 +114,10 @@ def main(archive_path):
                     elif mode == "restricted":
                         assert request("/dashboard", 302)[0]["Location"].endswith("/login")
                         assert request("/dashboard/projects", 200, Cookie="__Host-cloudpilot_session=fixture")[1] == b"candidate web"
+                        request("/dashboard/projects", 429, Cookie="__Host-cloudpilot_session=throttled")
+                        request("/dashboard/projects", 503, Cookie="__Host-cloudpilot_session=dependency")
+                        for path in ("/api/v1/auth/session", "/api/v1/auth/session/"):
+                            request(path, 404, Cookie="__Host-cloudpilot_session=fixture")
                         assert request("/login", 200)[1] == b"candidate web"
                         for path in ("/api/v1/auth/github/start", "/api/v1/auth/github/callback?code=fixture&state=fixture",
                                      "/api/v1/github/installations/authorize/callback?code=fixture"):

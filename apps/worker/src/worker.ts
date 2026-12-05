@@ -57,6 +57,9 @@ import { startDeploymentHealthMonitor } from "./health/health-monitor-runtime.js
 import type { RecoveryJobQueue } from "./health/auto-recovery-publisher.js";
 import { startAlertScheduler, type AlertSchedulerHandle } from "./alerting/runtime.js";
 import type { AlertLogger } from "./alerting/observability.js";
+import { readHostingConfig } from "@cloudpilot/database";
+import { startHostingGateway } from "./hosting/gateway.js";
+import { reconcileHosting } from "./hosting/controller.js";
 
 // ==================================================
 // Constants
@@ -306,6 +309,8 @@ const runtimeExecutor = workerEnv.RUNTIME_ENABLED
   ? new DockerRuntimeExecutor()
   : null;
 let healthMonitor: ReturnType<typeof startDeploymentHealthMonitor> = null;
+let hostingGateway: Awaited<ReturnType<typeof startHostingGateway>> | null = null;
+let hostingTask: Promise<void> | null = null;
 
 let alertScheduler: AlertSchedulerHandle | null = null;
 
@@ -1823,6 +1828,29 @@ async function start(): Promise<void> {
     }
   }
 
+  const hostingConfig = readHostingConfig(process.env);
+  if (hostingConfig && !shuttingDown) {
+    if (!runtimeExecutor || !runtimeWorker || !workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY ||
+        !workerEnv.BUILD_TRUSTED_LOCAL_ONLY ||
+        [...hostingConfig.approvals.values()].some(({ repository }) =>
+          !workerEnv.BUILD_TRUSTED_REPOSITORIES.some(value => value.toLowerCase() === repository))) {
+      throw new Error("Public hosting requires an approved trusted-local runtime and build policy");
+    }
+    hostingGateway = await startHostingGateway(hostingConfig, runtimeExecutor);
+    const hostExecutor = runtimeExecutor;
+    hostingTask = (async () => {
+      const signal = shutdownController.signal;
+      while (!signal.aborted) {
+        try {
+          await reconcileHosting(hostingConfig, hostExecutor, signal);
+        } catch {
+          if (!signal.aborted) workerLogger.warn("Application hosting reconciliation did not complete");
+        }
+        await delay(5_000, undefined, { signal }).catch(() => {});
+      }
+    })();
+  }
+
   if (!sourceRetrievalConfigured) {
     workerLogger.warn(
       {
@@ -2225,6 +2253,9 @@ function shutdown(
 
           if (healthMonitor) pendingTasks.push(healthMonitor.stop());
           if (runtimeReconciliationTask) pendingTasks.push(runtimeReconciliationTask);
+          hostingGateway?.close();
+          hostingGateway?.closeAllConnections();
+          if (hostingTask) pendingTasks.push(hostingTask);
 
           if (maintenanceTask) {
             pendingTasks.push(maintenanceTask);

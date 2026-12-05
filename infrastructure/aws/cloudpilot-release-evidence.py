@@ -26,6 +26,9 @@ PG_SERVICE = Path("/etc/cloudpilot/release-0a4afa1-observer.pg_service.conf")
 PG_PASS = Path("/etc/cloudpilot/release-0a4afa1-observer.pgpass")
 CONSOLE = False
 CONSOLE_INPUTS = Path("/etc/cloudpilot/release-7403edc")
+OLD_ROOT = "/home/ubuntu/CloudPilot"
+NEW_ROOT = "/home/ubuntu/cloudpilot-releases/7403edc"
+PHASE6 = False
 REHEARSAL_MARKER = Path("/run")
 MODES = ("preflight", "deploy", "resume", "rollback")
 DRAIN = ("queue-drain", "database-outbox-drain", "recovery-drain")
@@ -49,6 +52,12 @@ DB_TABLES = {
     "deployment_outbox_events": ("PUBLISHED", "leaseToken", "leaseExpiresAt"),
     "deployment_log_notification_outbox": ("PUBLISHED", "leaseToken", "leaseExpiresAt"),
 }
+PHASE6_TERMINAL = {
+    "deployments": {"RUNNING", "STOPPED", "SUCCEEDED", "FAILED", "CANCELLED", "ROLLED_BACK"},
+    "deployment_runtime_instances": {"RUNNING", "STOPPED", "FAILED", "CANCELLED"},
+    "deployment_builds": {"SUCCEEDED", "FAILED", "CANCELLED"},
+    "deployment_source_preparations": {"READY", "FAILED", "CANCELLED"},
+}
 RECOVERY_TABLE = "deployment_recovery_attempts"
 ENVIRONMENT = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 
@@ -70,6 +79,17 @@ def select_console():
     SCOPE = Path("/etc/cloudpilot/release-7403edc-observers.json")
     PG_SERVICE = Path("/etc/cloudpilot/release-7403edc-observer.pg_service.conf")
     PG_PASS = Path("/etc/cloudpilot/release-7403edc-observer.pgpass")
+
+
+def select_phase6(commit):
+    global CONSOLE, PHASE6, OLD, NEW, OLD_ROOT, NEW_ROOT, DIRECTORY, SCOPE, PG_SERVICE, PG_PASS, CONSOLE_INPUTS
+    profile = runpy.run_path(str(Path(__file__).with_name("cloudpilot-release-phase6.py")))["phase6_profile"]
+    tag, CONSOLE_INPUTS, NEW_ROOT, OLD, OLD_ROOT, _, _ = profile(commit)
+    CONSOLE, PHASE6, NEW = True, True, commit
+    DIRECTORY = Path(f"/var/lib/cloudpilot-release-evidence-{tag}")
+    SCOPE = Path(f"/etc/cloudpilot/release-{tag}-observers.json")
+    PG_SERVICE = Path(f"/etc/cloudpilot/release-{tag}-observer.pg_service.conf")
+    PG_PASS = Path(f"/etc/cloudpilot/release-{tag}-observer.pgpass")
 
 
 def rehearsal_run_id():
@@ -258,6 +278,11 @@ def load_scope(identity, mode, gate):
         expected = scope.get("expected_workloads")
         require(isinstance(expected, dict) and set(expected) == set(list(DB_TABLES)[:4])
                 and all(type(n) is int and n >= 0 for n in expected.values()), "missing-approved-workload-counts")
+        if PHASE6:
+            retained = scope.get("retained_runtimes")
+            require(isinstance(retained, list) and len(retained) <= 16
+                    and all(isinstance(item, str) and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", item)
+                            for item in retained) and len(set(retained)) == len(retained), "invalid-retained-runtimes")
     return scope
 
 
@@ -354,15 +379,31 @@ def database_counts(scope):
         queries.append(grouped_sql(table))
         if columns:
             queries.append(lease_sql(table, columns))
+    if PHASE6:
+        retained = scope["retained_runtimes"]
+        pinned = ", ".join(f"'{item}'::uuid" for item in retained) if retained else "NULL::uuid"
+        queries.append(f"""
+SELECT 'retained_runtimes', count(*) FROM public.deployment_runtime_instances r
+JOIN public.deployments d ON d.id = r."deploymentId" AND d."projectId" = r."projectId"
+ AND d."workspaceId" = r."workspaceId"
+WHERE r.id IN ({pinned}) AND r.status = 'RUNNING' AND d.status = 'RUNNING' AND r."readyAt" IS NOT NULL
+ AND r."hostBindingAddress" = '127.0.0.1' AND r."hostPort" BETWEEN 1 AND 65535;
+""")
     counts = postgres("\n".join(queries))
+    if PHASE6:
+        require(counts["retained_runtimes"] == len(retained)
+                and counts.get("deployment_runtime_instances.status.RUNNING", 0) == len(retained)
+                and counts.get("deployments.status.RUNNING", 0) == len(retained), "unapproved-running-workload")
     for table, (allowed, *columns) in DB_TABLES.items():
         prefix = f"{table}.status."
-        require(all(key == prefix + allowed for key in counts if key.startswith(prefix)),
+        statuses = PHASE6_TERMINAL.get(table, {allowed}) if PHASE6 else {allowed}
+        cohort = [count for key, count in counts.items() if key.startswith(prefix)]
+        require(all(key[len(prefix):] in statuses for key in counts if key.startswith(prefix)),
                 "unexpected-database-status")
         if columns:
             require(counts.get(f"{table}.leases") == 0, "database-leases-present")
         if table in scope["expected_workloads"]:
-            require(counts.get(prefix + allowed, 0) == scope["expected_workloads"][table],
+            require(sum(cohort) == scope["expected_workloads"][table],
                     "workload-cohort-mismatch")
     return counts
 
@@ -828,7 +869,9 @@ def console_firewall(mode, scope):
 
 def console_effective_flags(mode, scope):
     config = runpy.run_path(str(Path(__file__).with_name("cloudpilot-release-console-config.py")))
-    api, web = config["validate"](CONSOLE_INPUTS)
+    api, web = config["validate"](CONSOLE_INPUTS, NEW if PHASE6 else None)
+    worker = config["worker_values"](CONSOLE_INPUTS) if PHASE6 else {}
+    approved_database = secure_json(CONSOLE_INPUTS / "migration.json") if PHASE6 else None
     allowed = scope.get("approved_repositories")
     require(isinstance(allowed, list) and all(isinstance(item, str) and re.fullmatch(r"[a-z0-9_.-]+/[a-z0-9_.-]+", item)
                                               for item in allowed), "unapproved-repository-policy")
@@ -841,18 +884,18 @@ def console_effective_flags(mode, scope):
         pid = unit_property(unit, "MainPID")
         invocation = unit_property(unit, "InvocationID")
         require(unit_property(unit, "NeedDaemonReload") == "no"
-                and root in ("/home/ubuntu/CloudPilot", "/home/ubuntu/cloudpilot-releases/7403edc")
+                and root in (OLD_ROOT, NEW_ROOT)
                 and (
                     mode == "rollback"
-                    or (mode == "resume" and root == "/home/ubuntu/cloudpilot-releases/7403edc")
-                    or (mode in ("preflight", "deploy") and root == "/home/ubuntu/CloudPilot")
+                    or (mode == "resume" and root == NEW_ROOT)
+                    or (mode in ("preflight", "deploy") and root == OLD_ROOT)
                 ), "unapproved-unit-configuration")
         if state == "active":
             require(re.fullmatch(UID, pid), "unverified-service-process")
             values = dict(entry.decode().split("=", 1) for entry in
                           Path(f"/proc/{pid}/environ").read_bytes().split(b"\0") if entry)
-            if root.endswith("/7403edc"):
-                expected = {"api": api, "web": web, "worker": {}}[role]
+            if root == NEW_ROOT:
+                expected = {"api": api, "web": web, "worker": worker}[role]
                 require(all(values.get(key) == value for key, value in expected.items()), "console-process-configuration-mismatch")
         else:
             require(mode in ("rollback", "resume") and state in {"failed", "inactive"} and pid == "0",
@@ -878,6 +921,8 @@ def console_effective_flags(mode, scope):
                     and redis.scheme == "redis" and redis.hostname == "127.0.0.1"
                     and (redis.port or 6379, redis.path) == (scope["redis_port"], "/" + str(scope["redis_db"]))
                     and values.get("QUEUE_PREFIX") == scope["redis_prefix"], "unapproved-process-dependency-scope")
+            if approved_database is not None:
+                require(database.username == approved_database[f"{role}_db_role"], "unapproved-database-service-role")
         require(unit_property(unit, "MainPID") == pid and unit_property(unit, "InvocationID") == invocation,
                 "service-process-changed")
         snapshot.append((unit, root, state, invocation, pid))
@@ -948,11 +993,15 @@ def main():
     write = parser.add_mutually_exclusive_group()
     write.add_argument("--publish", action="store_true")
     write.add_argument("--attest", action="store_true")
-    parser.add_argument("--console", action="store_true")
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--console", action="store_true")
+    profile.add_argument("--phase6", metavar="COMMIT")
     args = parser.parse_args()
-    if args.console:
-        select_console()
     try:
+        if args.phase6:
+            select_phase6(args.phase6)
+        elif args.console:
+            select_console()
         result = attest(args.mode, args.gate) if args.attest else collect(args.mode, args.gate, args.publish)
     except Refusal as error:
         print(json.dumps({"gate": args.gate, "verdict": "no-go", "reason": str(error)}))

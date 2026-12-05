@@ -467,13 +467,13 @@ const envSchema = z.object({
   RATE_LIMIT_WINDOW_MS: integerEnv(
     1_000,
     MAX_TIMER_MS,
-    900_000,
+    60_000,
   ),
 
   RATE_LIMIT_MAX: integerEnv(
     1,
     100_000,
-    100,
+    300,
   ),
 
   // ------------------------------------------------

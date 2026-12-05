@@ -1345,6 +1345,8 @@ async function processRuntimeLifecycle(
   }
   if (!observation.ownershipVerified || observation.inspection.containerId !== id ||
       !lifecycleEffectObserved(action, observation.inspection, sourceStartedAt)) return review();
+  if (action !== "stop" && (observation.inspection.imageId !== instance.imageId ||
+      observation.inspection.hostPort === null)) return review();
 
   const settledAt = await prisma.$transaction(async (tx) => {
     const { now, instance: current, currentTarget } = await fence(tx);
@@ -1360,6 +1362,7 @@ async function processRuntimeLifecycle(
         status: running ? "RUNNING" : "STOPPED",
         stoppedAt: running ? null : now,
         readyAt: running ? now : null,
+        ...(running ? { hostPort: observation.inspection.hostPort } : {}),
         ...(action === "restart" ? { restartCount: { increment: 1 } } : {}),
       },
     });

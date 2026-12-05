@@ -23,6 +23,7 @@
  */
 
 import { spawn } from "node:child_process";
+import { isIPv4 } from "node:net";
 
 import {
   mkdtemp,
@@ -47,6 +48,7 @@ import type {
   StreamLogsRequest,
 } from "./runtime-executor.js";
 import { pinLocalDockerEnvironment } from "./local-docker.js";
+import { assertLoopbackBind, assertValidContainerPort } from "./runtime-config.js";
 
 export const managedContainerSecurityArgs = Object.freeze([
   "--read-only",
@@ -160,6 +162,7 @@ interface ManagedContainerSnapshot {
   labels: Record<string, string>;
 
   name: string;
+  networks: unknown;
 }
 
 interface ManagedNetworkSnapshot {
@@ -1268,7 +1271,8 @@ const CONTAINER_INSPECT_FORMAT =
   '"RestartCount":{{json .RestartCount}},' +
   '"State":{{json .State}},' +
   '"Ports":{{json .NetworkSettings.Ports}},' +
-  '"Labels":{{json .Config.Labels}}}';
+  '"Labels":{{json .Config.Labels}},' +
+  '"Networks":{{json .NetworkSettings.Networks}}}';
 
 function parseInspection(
   stdout: string,
@@ -1357,6 +1361,7 @@ function parseInspection(
 
   return {
     name: normalizedName,
+    networks: parsed.Networks,
 
     labels: labels ?? {},
 
@@ -1897,6 +1902,46 @@ export class DockerRuntimeExecutor
     return {
       inspection: snapshot?.inspection ?? missingContainer(),
       ownershipVerified: snapshot !== null && labelsMatch(snapshot.labels, ownershipLabels),
+    };
+  }
+
+  async inspectHostingPeer(input: {
+    id: string;
+    labels: Record<string, string>;
+    imageId: string;
+    containerPort: number;
+    bindHost: string;
+    hostPort: number;
+    networkName: string;
+  }, signal: AbortSignal) {
+    assertContainerId(input.id);
+    assertLoopbackBind(input.bindHost);
+    assertValidContainerPort(input.containerPort);
+    const snapshot = await this.inspectManagedContainer(input.id, input.containerPort, signal, input.bindHost, true);
+    if (!snapshot || !labelsMatch(snapshot.labels, input.labels) ||
+        snapshot.inspection.imageId !== input.imageId || !snapshot.inspection.running ||
+        snapshot.inspection.state !== "running" || snapshot.inspection.hostPort !== input.hostPort ||
+        !snapshot.inspection.startedAt || !isRecord(snapshot.networks) ||
+        Object.keys(snapshot.networks).length !== 1) return null;
+
+    const endpoint = snapshot.networks[input.networkName];
+    if (!isRecord(endpoint) || !isValidContainerId(endpoint.NetworkID) ||
+        !isValidContainerId(endpoint.EndpointID) || typeof endpoint.IPAddress !== "string" ||
+        !isIPv4(endpoint.IPAddress) || endpoint.IPAddress === endpoint.Gateway) return null;
+    const [first, second] = endpoint.IPAddress.split(".").map(Number);
+    if (!(first === 10 || (first === 172 && second! >= 16 && second! <= 31) ||
+        (first === 192 && second === 168))) return null;
+
+    const network = await this.inspectNetwork(input.networkName, signal);
+    if (!network || network.id !== endpoint.NetworkID || !labelsMatch(network.labels, {
+      "cloudpilot.managed": "true",
+      "cloudpilot.workspaceId": input.labels["cloudpilot.workspaceId"]!,
+      "cloudpilot.projectId": input.labels["cloudpilot.projectId"]!,
+    })) return null;
+
+    return {
+      address: endpoint.IPAddress, port: input.containerPort,
+      startedAt: snapshot.inspection.startedAt, endpointId: endpoint.EndpointID,
     };
   }
 

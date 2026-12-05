@@ -7,10 +7,16 @@ on:
         description: Base64 PEM of the approved public transport certificate, or fixture for a disposable package verification
         required: false
         type: string
+      phase6_commit:
+        description: Full reviewed Phase 6 commit at the head of main for a signed candidate
+        required: false
+        type: string
   pull_request:
     paths:
       - .github/workflows/release-rehearsal.yml
       - infrastructure/aws/cloudpilot-release*
+      - infrastructure/aws/workload-hosting/**
+      - infrastructure/nginx/workload-site.conf.template
 
 permissions:
   contents: read
@@ -26,6 +32,19 @@ jobs:
       matrix:
         profile: [tunnel, console]
         scenario: [cutover, migration-failure, startup-failure, interrupted-cutover]
+        include:
+          - profile: phase6
+            scenario: cutover
+          - profile: phase6
+            scenario: migration-failure
+          - profile: phase6
+            scenario: startup-failure
+          - profile: phase6
+            scenario: interrupted-cutover
+          - profile: phase6
+            scenario: gateway-failure
+          - profile: phase6
+            scenario: nginx-failure
     env:
       DATABASE_URL: postgresql://fixture:fixture@127.0.0.1:1/cloudpilot_build
       NEXT_PUBLIC_API_URL: http://localhost:8100
@@ -45,13 +64,18 @@ jobs:
           PROFILE: ${{ matrix.profile }}
         run: |
           target=0a4afa180bb5a4481548b619606fac031800b4b0
+          previous=b41e226c7605e6431f2116c01ad250b690537789
           if [[ $PROFILE == console ]]; then target=7403edcf92e6aeb40fd39f9ea3f44d0d64864c8e; fi
-          for entry in original:b41e226c7605e6431f2116c01ad250b690537789 "target:$target"; do
+          if [[ $PROFILE == phase6 ]]; then
+            target=$(git rev-parse HEAD)
+            previous=c676f1d88e5bccfd31da4fae4c0991bf36c9321f
+          fi
+          for entry in "original:$previous" "target:$target"; do
             destination="$RUNNER_TEMP/${entry%%:*}"
             git clone --quiet --no-local "$GITHUB_WORKSPACE" "$destination"
             git -C "$destination" checkout --quiet --detach "${entry#*:}"
             (cd "$destination" && npm ci &&
-              if [[ $PROFILE == console && $entry == target:* ]]; then
+              if [[ $PROFILE != tunnel && $entry == target:* ]]; then
                 NEXT_PUBLIC_EDGE=true NEXT_PUBLIC_API_URL=https://getcloudpilot.in \
                   CLOUDPILOT_RELEASE_ID="$target-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" npm run build
               else
@@ -59,9 +83,12 @@ jobs:
               fi)
           done
       - name: Run the pinned release and rollback on the disposable VM
+        env:
+          PROFILE: ${{ matrix.profile }}
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq postgresql-client redis-tools nftables
+          if [[ $PROFILE == phase6 ]]; then sudo apt-get install -y -qq nginx; fi
           sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_ACTIONS="$GITHUB_ACTIONS" \
             GITHUB_RUN_ID="$GITHUB_RUN_ID" bash infrastructure/aws/cloudpilot-release-rehearsal.sh \
             "$RUNNER_TEMP/original" "$RUNNER_TEMP/target" "$(command -v node)" '${{ matrix.scenario }}' '${{ matrix.profile }}'
@@ -84,7 +111,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      APPLICATION_COMMIT: 7403edcf92e6aeb40fd39f9ea3f44d0d64864c8e
+      APPLICATION_COMMIT: ${{ inputs.phase6_commit || '7403edcf92e6aeb40fd39f9ea3f44d0d64864c8e' }}
+      PHASE6_COMMIT: ${{ inputs.phase6_commit }}
       NEXT_PUBLIC_EDGE: 'true'
       NEXT_PUBLIC_API_URL: https://getcloudpilot.in
       NEXT_TELEMETRY_DISABLED: '1'
@@ -99,7 +127,13 @@ jobs:
         with:
           node-version: '22'
       - name: Build the exact pinned application
+        env:
+          RECIPIENT: ${{ inputs.recipient_certificate }}
         run: |
+          if [[ -n $PHASE6_COMMIT ]]; then
+            [[ $PHASE6_COMMIT =~ ^[a-f0-9]{40}$ && $PHASE6_COMMIT == "$GITHUB_SHA" ]]
+            if [[ $RECIPIENT != fixture ]]; then [[ $GITHUB_REF == refs/heads/main ]]; fi
+          fi
           export CLOUDPILOT_RELEASE_ID="$APPLICATION_COMMIT-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           git init --quiet "$RUNNER_TEMP/application"
           git -C "$RUNNER_TEMP/application" fetch --quiet --depth 1 "$GITHUB_WORKSPACE" "$APPLICATION_COMMIT"
@@ -115,6 +149,8 @@ jobs:
           RECIPIENT: ${{ inputs.recipient_certificate }}
         run: |
           umask 077
+          profile=()
+          if [[ -n $PHASE6_COMMIT ]]; then profile=(--phase6-commit "$PHASE6_COMMIT"); fi
           certificate="$RUNNER_TEMP/recipient.pem"
           if [[ $RECIPIENT == fixture ]]; then
             openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=DisposableCloudPilotTransport \
@@ -125,13 +161,14 @@ jobs:
           openssl x509 -in "$certificate" -noout -checkend 0
           release="$APPLICATION_COMMIT-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           python3 -I infrastructure/aws/cloudpilot-release-console-bundle.py pack \
-            "$RUNNER_TEMP/application" "$GITHUB_WORKSPACE" "$certificate" "$RUNNER_TEMP/transport" "$release"
+            "$RUNNER_TEMP/application" "$GITHUB_WORKSPACE" "$certificate" "$RUNNER_TEMP/transport" "$release" "${profile[@]}"
           if [[ $RECIPIENT == fixture ]]; then
             envelope="$RUNNER_TEMP/transport/cloudpilot-console.cms"
             python3 -I infrastructure/aws/cloudpilot-release-console-bundle.py stage "$envelope" \
-              "$RUNNER_TEMP/fixture-transport.key" "$RUNNER_TEMP/offline" "$(sha256sum "$envelope" | cut -d ' ' -f1)" "$GITHUB_SHA"
+              "$RUNNER_TEMP/fixture-transport.key" "$RUNNER_TEMP/offline" "$(sha256sum "$envelope" | cut -d ' ' -f1)" \
+              "$GITHUB_SHA" "${profile[@]}"
             python3 -I infrastructure/aws/cloudpilot-release-console-bundle.py materialize \
-              "$RUNNER_TEMP/offline" "$RUNNER_TEMP/materialized"
+              "$RUNNER_TEMP/offline" "$RUNNER_TEMP/materialized" "${profile[@]}"
             openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$RUNNER_TEMP/fixture-signing.key" 2>/dev/null
             openssl dgst -sha256 -sign "$RUNNER_TEMP/fixture-signing.key" \
               -out "$RUNNER_TEMP/offline/manifest.sig" "$RUNNER_TEMP/offline/manifest.json"
@@ -145,7 +182,7 @@ jobs:
         if: inputs.recipient_certificate != 'fixture'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: console-7403edc-${{ github.run_id }}-${{ github.run_attempt }}
+          name: console-${{ inputs.phase6_commit && format('phase6-{0}', inputs.phase6_commit) || '7403edc' }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/transport/cloudpilot-console.cms
           if-no-files-found: error
           retention-days: 3

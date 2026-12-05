@@ -15,6 +15,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { GitHubIcon } from "@/components/shared/github-icon";
 import { apiFetch } from "@/lib/api";
 import type { Project, ProjectDeployment } from "./project-types";
+import { ApplicationHostingCard } from "@/components/dashboard/application-hosting";
 import { useDashboard } from "@/components/dashboard/dashboard-provider";
 import { useBuildConfiguration, useBranches, useChangeProjectBranch, useCommitDetail, useCommits, useLatestCommit, useRefreshRepository, useRepository, useRepositoryDetection, useRepositoryFiles, useRepositoryLanguages, useResetBuildConfiguration, useSaveBuildConfiguration, type BuildConfiguration, type Commit, type RepositoryDetection } from "@/lib/repository-intelligence";
 
@@ -140,6 +141,7 @@ function Overview({ project }: { project: Project }) {
   const canRefresh = activeWorkspace?.role === "OWNER" || activeWorkspace?.role === "ADMIN";
 
   return <div className="space-y-4">
+    <ApplicationHostingCard projectId={project.id} />
     {project.repository && <Card size="sm">
       <CardHeader className="border-b">
         <div className="flex flex-wrap items-center justify-between gap-2">

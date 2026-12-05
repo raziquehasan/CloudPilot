@@ -31,6 +31,12 @@ TOOLKIT = (
     "infrastructure/aws/cloudpilot-release-console-bundle.py",
     "infrastructure/aws/ConsoleRelease.ps1",
 )
+PHASE6_TOOLKIT = (
+    "infrastructure/aws/cloudpilot-release-phase6.py",
+    "infrastructure/aws/workload-hosting",
+    "infrastructure/nginx/workload-site.conf.template",
+    "docs/phase-6-workload-release.md",
+)
 ARCHIVES = ("application.tar.gz", "toolkit.tar.gz", "landing-assets.tar.gz")
 MEMBERS = {*ARCHIVES, "receipt.json", "provenance.json", "manifest.json"}
 
@@ -53,10 +59,18 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def pack(app, toolkit, certificate, destination, release):
-    require(re.fullmatch(rf"{PIN}-[1-9][0-9]*-[1-9][0-9]*", release)
-            and git(app, "rev-parse", "HEAD") == PIN and not git(app, "status", "--porcelain"),
+def release_commit(commit, release):
+    require(re.fullmatch(r"[a-f0-9]{40}", commit)
+            and re.fullmatch(rf"{commit}-[1-9][0-9]*-[1-9][0-9]*", release), "application release pin mismatch")
+    return commit
+
+
+def pack(app, toolkit, certificate, destination, release, phase6_commit=None):
+    commit = release_commit(phase6_commit or PIN, release)
+    require(git(app, "rev-parse", "HEAD") == commit and not git(app, "status", "--porcelain"),
             "application pin or checkout mismatch")
+    if phase6_commit:
+        require(git(toolkit, "rev-parse", "HEAD") == commit, "Phase 6 toolkit must use the reviewed commit")
     require(not destination.exists(), "destination already exists")
     destination.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory() as temp:
@@ -69,9 +83,9 @@ def pack(app, toolkit, certificate, destination, release):
         run("tar", "--hard-dereference", "--exclude=./apps/web/.next/cache", "--exclude=./apps/web/.next/dev",
             "-I", "gzip -1", "-cf", str(work / "application.tar.gz"), "-C", str(app), ".")
         run("git", "-C", str(toolkit), "archive", "--format=tar.gz", "--output", str(work / "toolkit.tar.gz"),
-            "HEAD", *TOOLKIT)
+            "HEAD", *TOOLKIT, *(PHASE6_TOOLKIT if phase6_commit else ()))
         run("tar", "-czf", str(work / "landing-assets.tar.gz"), "-C", str(work / "assets"), ".")
-        receipt = {"application_commit": PIN, "toolkit_commit": git(toolkit, "rev-parse", "HEAD"), "release": release,
+        receipt = {"application_commit": commit, "toolkit_commit": git(toolkit, "rev-parse", "HEAD"), "release": release,
                    "node": run("node", "--version", text=True, stdout=subprocess.PIPE).stdout.strip(),
                    "npm": run("npm", "--version", text=True, stdout=subprocess.PIPE).stdout.strip()}
         provenance = {"platform": "linux-x64", "node": receipt["node"], "npm": receipt["npm"],
@@ -89,7 +103,7 @@ def pack(app, toolkit, certificate, destination, release):
         run("openssl", "cms", "-encrypt", "-binary", "-stream", "-outform", "DER", "-aes-256-gcm",
             "-in", str(work / "envelope.tar"), "-out", str(envelope), str(certificate))
         print(f"{digest(envelope)}  cloudpilot-console.cms")
-        print(f"Application {PIN} | toolkit {receipt['toolkit_commit']} | release {release}")
+        print(f"Application {commit} | toolkit {receipt['toolkit_commit']} | release {release}")
 
 
 def unpack(source, directory, *, expected_names=None):
@@ -107,7 +121,7 @@ def unpack(source, directory, *, expected_names=None):
         archive.extractall(directory, filter=release_filter)
 
 
-def stage(envelope, key, destination, approved_digest, approved_toolkit, openssl="openssl"):
+def stage(envelope, key, destination, approved_digest, approved_toolkit, openssl="openssl", phase6_commit=None):
     require(re.fullmatch(r"[a-f0-9]{64}", approved_digest) and digest(envelope) == approved_digest
             and re.fullmatch(r"[a-f0-9]{40}", approved_toolkit), "transport or toolkit pin missing")
     require(not destination.exists(), "destination already exists")
@@ -118,8 +132,9 @@ def stage(envelope, key, destination, approved_digest, approved_toolkit, openssl
         content = work / "content"
         unpack(work / "envelope.tar", content, expected_names=MEMBERS)
         receipt = json.loads((content / "receipt.json").read_text(encoding="ascii"))
-        require(receipt["application_commit"] == PIN and receipt["toolkit_commit"] == approved_toolkit
-                and re.fullmatch(rf"{PIN}-[1-9][0-9]*-[1-9][0-9]*", receipt["release"])
+        commit = release_commit(phase6_commit or PIN, receipt["release"])
+        require(receipt["application_commit"] == commit and receipt["toolkit_commit"] == approved_toolkit
+                and (not phase6_commit or approved_toolkit == commit)
                 and set(receipt["sha256"]) == MEMBERS - {"receipt.json"}, "receipt pin mismatch")
         for name, expected in receipt["sha256"].items():
             require(digest(content / name) == expected, "transport member checksum mismatch")
@@ -129,16 +144,18 @@ def stage(envelope, key, destination, approved_digest, approved_toolkit, openssl
     print("Staged private archives and the unsigned manifest")
 
 
-def materialize(source, destination):
+def materialize(source, destination, phase6_commit=None):
     receipt = json.loads((source / "receipt.json").read_text(encoding="ascii"))
-    require(receipt["application_commit"] == PIN and set(receipt["sha256"]) == MEMBERS - {"receipt.json"}, "receipt pin mismatch")
+    commit = release_commit(phase6_commit or PIN, receipt["release"])
+    require(receipt["application_commit"] == commit and (not phase6_commit or receipt["toolkit_commit"] == commit)
+            and set(receipt["sha256"]) == MEMBERS - {"receipt.json"}, "receipt pin mismatch")
     for name, expected in receipt["sha256"].items():
         require(digest(source / name) == expected, "staged archive checksum mismatch")
     destination.mkdir(mode=0o755)
     for name in ARCHIVES:
         unpack(source / name, destination / name.removesuffix(".tar.gz"))
     app = destination / "application"
-    require(git(app, "rev-parse", "HEAD") == PIN and not git(app, "status", "--porcelain"), "staged application pin mismatch")
+    require(git(app, "rev-parse", "HEAD") == commit and not git(app, "status", "--porcelain"), "staged application pin mismatch")
     verifier = destination / "toolkit" / TOOLKIT[1]
     run("python3", "-I", str(destination / "toolkit" / TOOLKIT[5]), "verify", receipt["release"],
         str(destination / "landing-assets"))
@@ -165,13 +182,16 @@ def main():
     material = modes.add_parser("materialize")
     for name in ("source", "destination"):
         material.add_argument(name, type=lambda value: Path(value).resolve())
+    for subcommand in (build, extract, material):
+        subcommand.add_argument("--phase6-commit")
     args = parser.parse_args()
     if args.mode == "pack":
-        pack(args.application, args.toolkit, args.certificate, args.destination, args.release)
+        pack(args.application, args.toolkit, args.certificate, args.destination, args.release, args.phase6_commit)
     elif args.mode == "stage":
-        stage(args.envelope, args.key, args.destination, args.approved_digest, args.approved_toolkit, args.openssl)
+        stage(args.envelope, args.key, args.destination, args.approved_digest, args.approved_toolkit,
+              args.openssl, args.phase6_commit)
     else:
-        materialize(args.source, args.destination)
+        materialize(args.source, args.destination, args.phase6_commit)
 
 
 if __name__ == "__main__":

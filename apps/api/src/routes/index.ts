@@ -20,6 +20,7 @@ import { deploymentMonitoringRouter } from "../controllers/deployment-monitoring
 import { platformMonitoringRouter } from "../controllers/platform-monitoring.controller.js";
 import { alertRouter } from "../controllers/alert.controller.js";
 import { infrastructureRouter } from "../controllers/infrastructure.controller.js";
+import { applicationHostingRouter } from "../controllers/application-hosting.controller.js";
 
 export const routes = Router();
 
@@ -32,6 +33,7 @@ mount(`/api/${env.API_VERSION}/health`, healthRouter);
 mount(`/api/${env.API_VERSION}/auth/github`, githubAuthRouter);
 mount(`/api/${env.API_VERSION}/auth`, authRouter);
 mount(`/api/${env.API_VERSION}/github`, githubAppRouter);
+mount(`/api/${env.API_VERSION}/projects`, applicationHostingRouter);
 mount(`/api/${env.API_VERSION}/projects`, projectEnvironmentVariableRouter);
 mount(`/api/${env.API_VERSION}/projects`, projectRepositoryRouter);
 mount(`/api/${env.API_VERSION}/projects`, projectBuildConfigurationRouter);

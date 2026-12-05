@@ -5,13 +5,14 @@ umask 077
 [[ ( $# == 4 || $# == 5 ) && $EUID == 0 && ${RUNNER_ENVIRONMENT:-} == github-hosted &&
    ${GITHUB_ACTIONS:-} == true && ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ &&
    $(cat /proc/1/comm) == systemd ]]
-[[ $4 =~ ^(cutover|migration-failure|startup-failure|interrupted-cutover)$ ]]
+[[ $4 =~ ^(cutover|migration-failure|startup-failure|interrupted-cutover|gateway-failure|nginx-failure)$ ]]
 original_input=$(realpath -- "$1")
 target_input=$(realpath -- "$2")
 node_input=$(realpath -- "$3")
 scenario=$4
 profile=${5:-tunnel}
-[[ $profile == tunnel || $profile == console ]]
+[[ $profile == tunnel || $profile == console || $profile == phase6 ]]
+if [[ $scenario == gateway-failure || $scenario == nginx-failure ]]; then [[ $profile == phase6 ]]; fi
 export CLOUDPILOT_REHEARSAL_PROFILE=$profile
 here=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
 old=/home/ubuntu/CloudPilot
@@ -26,6 +27,17 @@ if [[ $profile == console ]]; then
   inputs=/etc/cloudpilot/release-7403edc
   state=/var/lib/cloudpilot-release-7403edc
   production_evidence=/var/lib/cloudpilot-release-evidence-7403edc
+elif [[ $profile == phase6 ]]; then
+  candidate=$(git -c "safe.directory=$target_input" -C "$target_input" rev-parse HEAD)
+  previous=$(git -c "safe.directory=$original_input" -C "$original_input" rev-parse HEAD)
+  [[ $candidate =~ ^[a-f0-9]{40}$ && $previous == c676f1d88e5bccfd31da4fae4c0991bf36c9321f ]]
+  export CLOUDPILOT_REHEARSAL_COMMIT=$candidate CLOUDPILOT_REHEARSAL_PREVIOUS=$previous
+  tag="phase6-$candidate"
+  new="/home/ubuntu/cloudpilot-releases/$candidate"
+  tool="/usr/local/libexec/cloudpilot/release-$tag"
+  inputs="/etc/cloudpilot/release-$tag"
+  state="/var/lib/cloudpilot-release-$tag"
+  production_evidence="/var/lib/cloudpilot-release-evidence-$tag"
 fi
 evidence=/var/lib/cloudpilot-release-rehearsal-evidence-$GITHUB_RUN_ID
 marker=/run/cloudpilot-release-rehearsal-$GITHUB_RUN_ID
@@ -96,10 +108,22 @@ chmod -R go-w "$old" "$new"
 install -m 0755 "$here/cloudpilot-release.sh" "$tool/"
 install -m 0644 "$here"/cloudpilot-release-{migrate,verify,evidence}.py "$tool/"
 install -m 0644 "$here/cloudpilot-release-console-config.py" "$tool/"
+install -m 0644 "$here/cloudpilot-release-phase6.py" "$tool/"
 install -m 0644 "$here/startup-readiness/readiness.mjs" /usr/local/libexec/cloudpilot/
 install -m 0755 "$here/workload-security/apply-metadata-firewall.sh" /usr/local/sbin/cloudpilot-apply-metadata-firewall
 install -m 0644 "$here/workload-security/cloudpilot-metadata-early.service" /etc/systemd/system/
 install -d -m 0700 "$inputs" "$evidence"
+if [[ $profile == phase6 ]]; then
+  printf '{"previous_commit":"%s","previous_root":"%s","api_port":8000,"web_port":3000}\n' \
+    "$previous" "$old" >"$inputs/baseline.json"
+  usermod -a -G docker cloudpilot-worker
+  install -d -m 0700 /etc/letsencrypt/live/cloudpilot-workloads
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=*.example.com' \
+    -addext 'subjectAltName=DNS:*.example.com' -keyout /etc/letsencrypt/live/cloudpilot-workloads/privkey.pem \
+    -out /etc/letsencrypt/live/cloudpilot-workloads/fullchain.pem 2>/dev/null
+  systemctl start nginx
+  bash "$here/workload-hosting/install-edge.sh" example.com
+fi
 systemctl daemon-reload
 systemctl start cloudpilot-metadata-early.service docker.service
 iptables -P FORWARD DROP
@@ -138,6 +162,7 @@ admin() {
   PGPASSWORD=fixture-admin psql -XwqAt -h 127.0.0.1 -p 55432 -U postgres -d "${1:-postgres}" -v ON_ERROR_STOP=1
 }
 timeout 45 bash -c 'until pg_isready -qh 127.0.0.1 -p 55432; do sleep 1; done'
+# shellcheck disable=SC2016 # Poll inside the timeout-controlled shell.
 timeout 45 bash -c 'until [[ $(redis-cli -p 56379 PING) == PONG ]]; do sleep 1; done'
 admin <<'SQL'
 CREATE ROLE fixture_migrator LOGIN PASSWORD 'fixture-migrator';
@@ -152,7 +177,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE fixture_migrator GRANT SELECT ON TABLES TO fix
 ALTER DEFAULT PRIVILEGES FOR ROLE fixture_migrator GRANT SELECT,INSERT,UPDATE,DELETE ON TABLES TO fixture_app;
 ALTER DEFAULT PRIVILEGES FOR ROLE fixture_migrator GRANT USAGE,SELECT ON SEQUENCES TO fixture_app;
 SQL
-baseline_url=postgresql://fixture_migrator:fixture-migrator@127.0.0.1:55432/fixture?schema=public
+baseline_url='postgresql://fixture_migrator:fixture-migrator@127.0.0.1:55432/fixture?schema=public'
 (cd "$old/packages/database" && runuser -u rehearsal-migrator -- env DATABASE_URL="$baseline_url" \
   /usr/bin/node "$old/node_modules/prisma/build/index.js" migrate deploy >"$scratch/baseline.log" 2>&1)
 printf '%s\n' 'Original database populated using the pinned Prisma baseline'
@@ -198,6 +223,10 @@ RUNTIME_TRUSTED_LOCAL_ONLY=true
 BUILD_TRUSTED_REPOSITORIES=
 SOURCE_WORKSPACE_ROOT=/var/lib/cloudpilot-rehearsal-worker
 ENV
+if [[ $profile == phase6 ]]; then
+  sed -i -e 's/^RUNTIME_ENABLED=false$/RUNTIME_ENABLED=true/' \
+    -e 's|^BUILD_TRUSTED_REPOSITORIES=$|BUILD_TRUSTED_REPOSITORIES=owner/pilot|' "$inputs/runtime.env"
+fi
 install -d -m 0700 -o cloudpilot-worker -g cloudpilot-worker /var/lib/cloudpilot-rehearsal-worker
 for role in api web worker; do
   case $role in
@@ -231,6 +260,9 @@ SQL
 )
 printf '{"port":55432,"database":"fixture","user":"fixture_migrator","password":"fixture-migrator","system_identifier":%s,"database_oid":%s,"os_user":"rehearsal-migrator"}\n' \
   "$system_id" "$oid" >"$inputs/migration.json"
+if [[ $profile == phase6 ]]; then
+  sed -i 's/}$/,"admission_epoch":0,"api_db_role":"fixture_app","worker_db_role":"fixture_app"}/' "$inputs/migration.json"
+fi
 cat >"$observer_service" <<'ENV'
 [cloudpilot-release-observer]
 host=127.0.0.1
@@ -241,7 +273,7 @@ ENV
 printf '%s\n' '127.0.0.1:55432:fixture:fixture_observer:fixture-observer' >"$observer_pass"
 origin=http://localhost:8100
 profile_args=()
-if [[ $profile == console ]]; then
+if [[ $profile == console || $profile == phase6 ]]; then
   origin=https://getcloudpilot.in
   release_id=$(<"$new/apps/web/.next/BUILD_ID")
   profile_args=(--console-release-id "$release_id")
@@ -263,6 +295,16 @@ GITHUB_APP_CLIENT_ID=fixture-app-id
 GITHUB_APP_CLIENT_SECRET=fixture-app-secret
 GITHUB_APP_PRIVATE_KEY_PATH=/etc/cloudpilot/rehearsal-only.pem
 ENV
+  if [[ $profile == phase6 ]]; then
+    cat >"$inputs/worker.env" <<'ENV'
+WORKLOAD_DOMAIN=example.com
+WORKLOAD_EDGE_IPV4=1.1.1.1
+WORKLOAD_AUTO_PUBLISH_SINCE=2026-12-05T12:00:00Z
+WORKLOAD_APPROVED_PROJECTS=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb:owner/pilot:42
+ENV
+    cat "$inputs/worker.env" >>"$inputs/api.env"
+    printf '%s\n' RATE_LIMIT_WINDOW_MS=60000 RATE_LIMIT_MAX=300 >>"$inputs/api.env"
+  fi
   cat >"$inputs/web.env" <<ENV
 NODE_ENV=production
 NEXT_PUBLIC_EDGE=true
@@ -314,17 +356,44 @@ for port in 8000 8101; do
   iptables -I OUTPUT 1 -p tcp -d 127.0.0.1 --dport "$port" -m owner --uid-owner rehearsal-producer -j REJECT
 done
 [[ $(redis ZSCORE rehearsal:diagnostic:delayed release-rehearsal) ]]
+# shellcheck disable=SC2016 # Poll inside the timeout-controlled shell.
 timeout 40 bash -c 'until [[ $(REDISCLI_AUTH=fixture-redis-admin redis-cli -p 56379 --user fixture_admin ZSCORE rehearsal:diagnostic:completed release-rehearsal) =~ ^[0-9]+$ ]]; do sleep 1; done'
 if [[ $scenario == migration-failure ]]; then
-  admin fixture <<< 'CREATE TABLE public.aws_inventory_connections (fixture integer);'
+  if [[ $profile == phase6 ]]; then
+    admin fixture <<< 'CREATE TABLE public.application_routes (fixture integer);'
+  else
+    admin fixture <<< 'CREATE TABLE public.aws_inventory_connections (fixture integer);'
+  fi
 fi
 release evidence-preflight
 release preflight
 release evidence-deploy
 if [[ $scenario == startup-failure ]]; then touch /var/lib/cloudpilot-rehearsal-fail-start; fi
+if [[ $scenario == gateway-failure ]]; then
+  chgrp cloudpilot-worker /run/cloudpilot-hosting
+  chmod 2750 /run/cloudpilot-hosting
+elif [[ $scenario == nginx-failure ]]; then
+  printf '%s\n' 'cloudpilot_invalid_fixture;' >/etc/nginx/conf.d/cloudpilot-rehearsal-invalid.conf
+fi
 release "deploy-$scenario"
+if [[ $scenario == nginx-failure ]]; then
+  rm -- /etc/nginx/conf.d/cloudpilot-rehearsal-invalid.conf
+  release smoke-original
+  nginx -t
+  [[ ! -e $production_evidence && ! -L $production_evidence ]]
+  exit 0
+fi
 if [[ $scenario == cutover ]]; then release smoke-target; fi
 if [[ $scenario == startup-failure ]]; then rm -- /var/lib/cloudpilot-rehearsal-fail-start; fi
+if [[ $scenario == gateway-failure ]]; then
+  systemctl stop cloudpilot-worker.service
+  systemd-tmpfiles --create /etc/tmpfiles.d/cloudpilot-hosting.conf
+fi
+if [[ $profile == phase6 && $scenario =~ ^(startup-failure|interrupted-cutover|gateway-failure)$ ]]; then
+  release evidence-resume
+  release resume
+  release smoke-target
+fi
 release evidence-rollback
 release "rollback-$scenario"
 if [[ $scenario != migration-failure ]]; then release smoke-original; fi

@@ -34,3 +34,5 @@ redis-data
 *.pfx
 *.crt
 *.cer
+__pycache__/
+*.py[cod]

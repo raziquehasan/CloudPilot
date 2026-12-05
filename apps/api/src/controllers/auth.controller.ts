@@ -6,6 +6,7 @@ import type { Request, Response } from "express";
 import { createSession, clearSessionCookies, revokeSession, SESSION_COOKIE } from "../services/session.service.js";
 import { requireAuth, requireCsrf } from "../middlewares/auth.middleware.js";
 import { rateLimit } from "express-rate-limit";
+import { sessionCheckLimiter } from "../middlewares/rate-limit.middleware.js";
 
 const registerSchema = z.object({
   name: z.string().trim().min(1).max(100),
@@ -106,6 +107,7 @@ const authRateLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardH
 authRouter.post("/register", authRateLimit, register);
 authRouter.post("/login", authRateLimit, login);
 authRouter.get("/me", requireAuth, me);
+authRouter.get("/session", sessionCheckLimiter, requireAuth, (_req, res) => { res.status(204).end(); });
 authRouter.patch("/me", requireAuth, requireCsrf, updateProfile);
 authRouter.post("/password", requireAuth, requireCsrf, changePassword);
 authRouter.post("/logout", requireAuth, requireCsrf, logout);
