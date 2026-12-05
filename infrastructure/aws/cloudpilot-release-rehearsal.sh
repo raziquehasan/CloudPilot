@@ -5,14 +5,14 @@ umask 077
 [[ ( $# == 4 || $# == 5 ) && $EUID == 0 && ${RUNNER_ENVIRONMENT:-} == github-hosted &&
    ${GITHUB_ACTIONS:-} == true && ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ &&
    $(cat /proc/1/comm) == systemd ]]
-[[ $4 =~ ^(cutover|migration-failure|startup-failure|interrupted-cutover|gateway-failure|nginx-failure)$ ]]
+[[ $4 =~ ^(cutover|migration-failure|startup-failure|interrupted-cutover|gateway-failure|nginx-failure|trust-rotation)$ ]]
 original_input=$(realpath -- "$1")
 target_input=$(realpath -- "$2")
 node_input=$(realpath -- "$3")
 scenario=$4
 profile=${5:-tunnel}
 [[ $profile == tunnel || $profile == console || $profile == phase6 ]]
-if [[ $scenario == gateway-failure || $scenario == nginx-failure ]]; then [[ $profile == phase6 ]]; fi
+if [[ $scenario =~ ^(gateway-failure|nginx-failure|trust-rotation)$ ]]; then [[ $profile == phase6 ]]; fi
 export CLOUDPILOT_REHEARSAL_PROFILE=$profile
 here=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
 old=/home/ubuntu/CloudPilot
@@ -329,7 +329,7 @@ python3 -I "$tool/cloudpilot-release-verify.py" verify "$new" \
   "$inputs/manifest.json" "$inputs/manifest.sig" "$inputs/signing.pub" "$(cat "$inputs/signing.sha256")" \
   --immutable --frontend-origin "$origin" "${profile_args[@]}"
 
-release() { python3 -I "$here/cloudpilot-release-rehearsal.py" "$@" "$tool" "$scratch"; }
+release() { python3 -B -I "$here/cloudpilot-release-rehearsal.py" "$@" "$tool" "$scratch"; }
 release smoke-original
 # Use a real accepted BullMQ job and verify the original worker completes it after
 # the external producer credentials are disabled.
@@ -359,7 +359,7 @@ done
 [[ $(redis ZSCORE rehearsal:diagnostic:delayed release-rehearsal) ]]
 # shellcheck disable=SC2016 # Poll inside the timeout-controlled shell.
 timeout 40 bash -c 'until [[ $(REDISCLI_AUTH=fixture-redis-admin redis-cli -p 56379 --user fixture_admin ZSCORE rehearsal:diagnostic:completed release-rehearsal) =~ ^[0-9]+$ ]]; do sleep 1; done'
-if [[ $scenario == migration-failure ]]; then
+if [[ $scenario == migration-failure || $scenario == trust-rotation ]]; then
   if [[ $profile == phase6 ]]; then
     admin fixture <<'SQL'
 CREATE FUNCTION public.rehearsal_refuse_route_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$
@@ -387,6 +387,57 @@ elif [[ $scenario == nginx-failure ]]; then
   printf '%s\n' 'cloudpilot_invalid_fixture;' >/etc/nginx/conf.d/cloudpilot-rehearsal-invalid.conf
 fi
 release "deploy-$scenario"
+if [[ $scenario == trust-rotation ]]; then
+  admin fixture <<'SQL'
+DROP EVENT TRIGGER rehearsal_refuse_route_ddl;
+DROP FUNCTION public.rehearsal_refuse_route_ddl();
+SQL
+  (cd "$new/packages/database"
+   runuser -u rehearsal-migrator -- env DATABASE_URL="$baseline_url" \
+     /usr/bin/node "$new/node_modules/prisma/build/index.js" migrate resolve --rolled-back 20261205200000_application_hosting
+   runuser -u rehearsal-migrator -- env DATABASE_URL="$baseline_url" \
+     /usr/bin/node "$new/node_modules/prisma/build/index.js" migrate deploy)
+  package="$scratch/rotation-package"
+  mkdir -m 0700 "$package"
+  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$scratch/rotation-fixture.key" 2>/dev/null
+  openssl pkey -in "$scratch/rotation-fixture.key" -pubout -out "$package/signing.pub"
+  openssl dgst -sha256 -sign "$scratch/rotation-fixture.key" -out "$package/application.sig" "$inputs/manifest.json"
+  python3 -I "$tool/cloudpilot-release-verify.py" recovery-manifest "$tool" "$candidate" "$candidate" \
+    >"$tool/recovery-toolkit.json"
+  openssl dgst -sha256 -sign "$scratch/rotation-fixture.key" -out "$tool/recovery-toolkit.sig" "$tool/recovery-toolkit.json"
+  rm -- "$scratch/rotation-fixture.key"
+  python3 -I "$tool/cloudpilot-release-verify.py" rotation-context "$state" "$inputs" "$candidate" |
+    python3 -I -c '
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import sys
+
+tool, package = map(Path, sys.argv[1:])
+verify = runpy.run_path(str(tool / "cloudpilot-release-verify.py"))
+record = json.load(sys.stdin)
+raw = (tool / "recovery-toolkit.json").read_bytes()
+record.update(format="phase6-trust-rotation-v1", review_base_commit=verify["ROTATION_REVIEW_BASE"],
+              reference="disposable-independent-approval", toolkit_commit=json.loads(raw)["toolkit_commit"],
+              toolkit_manifest_sha256=hashlib.sha256(raw).hexdigest(),
+              new_signer_sha256=hashlib.sha256((package / "signing.pub").read_bytes()).hexdigest())
+print(json.dumps(record, sort_keys=True))
+' "$tool" "$package" >"$package/authorization.json"
+  sha256sum "$package/authorization.json" | cut -d ' ' -f1 >"$scratch/rotation.approval"
+  echo "=== Disposable rotation package verification ==="
+  find "$tool" -mindepth 1 -printf "%P\n" | sort
+  python3 -I "$tool/cloudpilot-release-verify.py" rotation-check \
+    "$state" "$inputs" "$candidate" "$tool" "$package" \
+    "$(cat "$scratch/rotation.approval")"
+  release authorize-trust-rotation
+  release evidence-recover-migration
+  release recover-migration
+  grep -q '^phase6-rotated-v1 ' "$state/migration-verified"
+  release evidence-resume
+  release resume
+  release smoke-target
+fi
 if [[ $scenario == nginx-failure ]]; then
   rm -- /etc/nginx/conf.d/cloudpilot-rehearsal-invalid.conf
   release smoke-original

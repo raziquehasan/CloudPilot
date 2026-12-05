@@ -2,40 +2,11 @@
 
 This procedure targets the existing Phase 6 transaction for application commit `8694812f79c3396628778107e74990850860a3a4`. Use it after the database owner has completed the missing DDL, compared the affected PostgreSQL objects against a successful isolated migration, and used the pinned Prisma CLI to resolve the failed migration as applied. Preserve the original rolled-back attempt and its successful successor. The recovery command checks the result and records verification. It performs no database writes, starts no services, and installs no systemd overrides.
 
-## Approve and sign the corrected toolkit
+## Establish rotated trust
 
-On the private staging and signing systems, independently review the corrected toolkit commit and retain the review reference. Use a clean checkout at that commit. The signing key must match the public-key digest pinned by the interrupted application release. Keep the private key outside the toolkit and the application tree.
+This interrupted application requires activated trust rotation. The earlier recovery toolkit at `139e8a6c29007ff412d2d2590604dcaf3aff01bc` is the review baseline. Use the independently approved commit of the toolkit that implements rotation. [Signing, bootstrap and explicit trust activation](phase-6-trust-rotation.md)
 
-Confirm the original signer's custody independently before accepting any signature. Stop if a reported private-key exposure is unresolved or matches the signer. Escalate to the release owner for an approved trust rotation and independent reverification of the pinned application. A valid signature proves which key signed the toolkit. It does not establish the key's custody. Leave the original release trust and transaction files intact pending that review.
-
-```bash
-application=8694812f79c3396628778107e74990850860a3a4
-read -r -p 'Full reviewed recovery toolkit commit: ' toolkit_commit
-test "$(git rev-parse HEAD)" = "$toolkit_commit"
-test -z "$(git status --porcelain)"
-umask 077
-staging=$(mktemp -d)
-git archive -o "$staging/recovery-source.tar" "$toolkit_commit" \
-  infrastructure/aws/cloudpilot-release.sh \
-  infrastructure/aws/cloudpilot-release-migrate.py \
-  infrastructure/aws/cloudpilot-release-hosting-schema.json \
-  infrastructure/aws/cloudpilot-release-verify.py \
-  infrastructure/aws/cloudpilot-release-console-config.py \
-  infrastructure/aws/cloudpilot-release-evidence.py \
-  infrastructure/aws/cloudpilot-release-phase6.py
-mkdir -m 0700 "$staging/toolkit"
-tar --strip-components=2 -xf "$staging/recovery-source.tar" -C "$staging/toolkit"
-python3 -I "$staging/toolkit/cloudpilot-release-verify.py" recovery-manifest \
-  "$staging/toolkit" "$application" "$toolkit_commit" > "$staging/toolkit/recovery-toolkit.json"
-openssl dgst -sha256 -sign "$OFFLINE_SIGNING_KEY" \
-  -out "$staging/toolkit/recovery-toolkit.sig" "$staging/toolkit/recovery-toolkit.json"
-```
-
-Transfer only the signed toolkit directory through the approved private channel. Keep the existing signed application, signer pin, configuration and transaction fingerprints at their original paths.
-
-## Bootstrap verification on EC2
-
-Use an authorized operator session. Set `TRANSFERRED_TOOLKIT` to the privately transferred directory, `toolkit_commit` to the independently approved full SHA, and `APPROVED_RELEASE_SIGNING_KEY_SHA256` to the signer digest retained independently from the interrupted release. Verify the signature and the corrected verifier's checksum with host utilities before executing it. The example assumes Ubuntu with OpenSSL and `jq`.
+After trust activation, use the same versioned toolkit and original transaction for recovery, resume and rollback. Set the variables from the activation runbook.
 
 ```bash
 application=8694812f79c3396628778107e74990850860a3a4
@@ -44,31 +15,6 @@ inputs="/etc/cloudpilot/release-$tag"
 state="/var/lib/cloudpilot-release-$tag"
 evidence="/var/lib/cloudpilot-release-evidence-$tag"
 tool="/usr/local/libexec/cloudpilot/recovery-$toolkit_commit"
-
-(
-  set -euo pipefail
-  [[ $toolkit_commit =~ ^[a-f0-9]{40}$ ]]
-  sudo test ! -e "$tool"
-  sudo install -d -o root -g root -m 0755 "$tool"
-  for name in cloudpilot-release.sh cloudpilot-release-migrate.py cloudpilot-release-hosting-schema.json \
-      cloudpilot-release-verify.py cloudpilot-release-console-config.py cloudpilot-release-evidence.py \
-      cloudpilot-release-phase6.py recovery-toolkit.json recovery-toolkit.sig; do
-    sudo install -o root -g root -m 0644 "$TRANSFERRED_TOOLKIT/$name" "$tool/$name"
-  done
-  sudo chmod 0755 "$tool/cloudpilot-release.sh"
-  key_pin=$(sudo cat "$inputs/signing.sha256")
-  [[ $key_pin =~ ^[a-f0-9]{64}$ ]]
-  test "$key_pin" = "$APPROVED_RELEASE_SIGNING_KEY_SHA256"
-  test "$(sudo sha256sum "$inputs/signing.pub" | cut -d ' ' -f1)" = "$key_pin"
-  sudo openssl dgst -sha256 -verify "$inputs/signing.pub" -signature "$tool/recovery-toolkit.sig" "$tool/recovery-toolkit.json"
-  expected=$(sudo jq -er --arg application "$application" --arg toolkit "$toolkit_commit" \
-    'select(.application_commit == $application and .toolkit_commit == $toolkit) | .files["cloudpilot-release-verify.py"]' \
-    "$tool/recovery-toolkit.json")
-  [[ $expected =~ ^[a-f0-9]{64}$ ]]
-  test "$(sudo sha256sum "$tool/cloudpilot-release-verify.py" | cut -d ' ' -f1)" = "$expected"
-  sudo python3 -I "$tool/cloudpilot-release-verify.py" verify-recovery-toolkit \
-    "$tool" "$application" "$inputs/signing.pub" "$key_pin"
-)
 ```
 
 Stop if bootstrap verification fails. Retain the original release toolkit and the interrupted transaction. Keep deployment admission closed at the recorded epoch, producers blocked, and API, web and worker stopped. Verify the scoped backup and restore evidence and confirm the original Docker and metadata firewall invocation IDs still match the transaction. If an input or unit fingerprint changed, use the separately approved incident escalation procedure.
@@ -112,7 +58,7 @@ sudo stat -c '%U:%a:%h %n' "$state/migration-verified"
 sudo systemctl show -p ActiveState -p MainPID cloudpilot-{api,web,worker}.service
 ```
 
-The runner requires the exact token `RECOVER-MIGRATION-phase6-8694812f79c3396628778107e74990850860a3a4`. It verifies the original signed application, the corrected toolkit signature, the transaction, absent candidate overrides, stopped units and fresh release and drain evidence before recording its receipt. On success the receipt is root-owned mode 0600 and the services remain stopped. A second recovery invocation refuses the already recorded transaction.
+The runner requires the exact token `RECOVER-MIGRATION-phase6-8694812f79c3396628778107e74990850860a3a4`. It verifies activated trust, the original signed application, the corrected toolkit signature, the transaction, absent candidate overrides, stopped units and fresh release and drain evidence before recording its receipt. On success the root-owned mode-0600 receipt binds the application, toolkit manifest and approved rotation, and the services remain stopped. A second recovery invocation refuses the already recorded transaction.
 
 ## Resume or roll back under separate approval
 

@@ -17,7 +17,7 @@ API, WEB, WORKER = ("cloudpilot-" + role + ".service" for role in ("api", "web",
 
 FIXTURE = r"""
 ask() {
-  [[ $fault != authorization-denied || $1 != RECOVER-MIGRATION-* ]] || fail
+  if [[ $fault == authorization-denied && ( $1 == RECOVER-MIGRATION-* || $1 == ROTATE-* ) ]]; then fail; fi
   if [[ $1 == RESUME-* && $fault == database-changed-after-authorization ]]; then
     touch "$sandbox/database-changed"
   fi
@@ -88,8 +88,21 @@ bounded() {
   shift
   case $1 in
     python3)
-      [[ ${!#} == recovery-scope ]] || return 1
-      cat "$sandbox/approved-scope" ;;
+      case $4 in
+        rotation-current)
+          [[ $fault != invalid-active-rotation ]] || return 1
+          if [[ -e $state/trust-rotation ]]; then cat "$state/trust-rotation"; else printf 'legacy\n'; fi ;;
+        rotation-check)
+          [[ ! -e $state/trust-rotation && $fault != invalid-rotation-package ]] || return 1
+          printf '%s %064d\n' "${10}" 1 ;;
+        rotation-activate)
+          [[ ! -e $state/trust-rotation ]] || return 1
+          printf '%s %064d\n' "${10}" 1 >"$state/trust-rotation"
+          cat "$state/trust-rotation" ;;
+        *)
+          [[ ${!#} == recovery-scope ]] || return 1
+          cat "$sandbox/approved-scope" ;;
+      esac ;;
     busctl)
       python3 -I "$sandbox/bus.py" "$2" "${@:3}" ;;
     systemctl)
@@ -268,11 +281,11 @@ class ReleaseTests(unittest.TestCase):
             )))
             record.chmod(0o600)
 
-    def release(self, mode, fault="", failure=None, prepare_evidence=True):
+    def release(self, mode, fault="", failure=None, prepare_evidence=True, arguments=()):
         if prepare_evidence:
             self.evidence_for(mode)
         result = subprocess.run(
-            ["bash", self.script, mode], capture_output=True, text=True, timeout=45,
+            ["bash", self.script, mode, *arguments], capture_output=True, text=True, timeout=45,
             env=dict(os.environ, sandbox=str(self.root), fault=fault, unit_to_fail=WEB,
                      dependency_names=DEPENDENCIES, phase6_fixture="yes" if self.phase6 else "no"),
         )
@@ -346,6 +359,41 @@ class ReleaseTests(unittest.TestCase):
         self.release("resume")
         self.release("rollback")
         self.assert_restored()
+
+    def test_phase6_rotation_requires_approval_and_binds_receipt_to_activated_trust(self):
+        self.enable_phase6()
+        self.release("deploy", "migration:deploy", "migration-apply")
+        original = {path: path.read_bytes() for path in self.state.iterdir()}
+        approval = "e" * 64
+        arguments = (str(self.root / "rotation-package"), approval)
+        rotate = "authorize-trust-rotation"
+        for fault, stage in (("invalid-rotation-package", "verify-rotation-package"),
+                             ("authorization-denied", "authorize-trust-rotation"),
+                             ("invalid-app-signature", "verify-rotation-application"),
+                             ("migration:closed", "verify-rotation-application")):
+            with self.subTest(fault=fault):
+                self.release(rotate, fault, stage, prepare_evidence=False, arguments=arguments)
+                self.assertFalse((self.state / "trust-rotation").exists())
+        self.release(rotate, prepare_evidence=False, arguments=arguments)
+        self.assertEqual({path: path.read_bytes() for path in original}, original)
+        self.assertFalse((self.state / "migration-verified").exists())
+        self.assertFalse(any(self.override(unit).exists() for unit in (API, WEB, WORKER)))
+        self.release(rotate, failure="verify-rotation-package", prepare_evidence=False, arguments=arguments)
+        self.release("recover-migration", "invalid-active-rotation", "verify-release-trust")
+        self.release("recover-migration")
+        receipt = self.state / "migration-verified"
+        expected = receipt.read_text()
+        self.assertRegex(expected, rf"^phase6-rotated-v1 [a-f0-9]{{40}} [a-f0-9]{{64}} {approval}\n$")
+        for mode in ("resume", "rollback"):
+            self.release(mode, "invalid-active-rotation", "verify-release-trust")
+        receipt.write_text(expected.replace(approval, "f" * 64))
+        self.release("resume", failure="verify-migration-receipt")
+        self.release("rollback", failure="verify-migration-receipt")
+        receipt.write_text(expected)
+        self.release("resume")
+        self.release("rollback")
+        self.assert_restored()
+        self.assertTrue((self.state / "trust-rotation").exists())
 
     def test_phase6_recovery_refuses_incomplete_or_unapproved_reconciliation(self):
         self.enable_phase6()

@@ -9,6 +9,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import time
 from urllib.parse import urlsplit
 
 STAGED = "0a4afa180bb5a4481548b619606fac031800b4b0"
@@ -29,6 +30,18 @@ RECOVERY_FILES = (
 )
 RECOVERY_MANIFEST = "recovery-toolkit.json"
 RECOVERY_SIGNATURE = "recovery-toolkit.sig"
+ROTATION_APPLICATION = "8694812f79c3396628778107e74990850860a3a4"
+ROTATION_MANIFEST_SHA256 = "52518a1ab943b0350fef8b95cdc5085f9de968db3476e427fd2bf0a6e45115ed"
+ROTATION_REVIEW_BASE = "139e8a6c29007ff412d2d2590604dcaf3aff01bc"
+ROTATION_DIRECTORY = "trust-rotation"
+ROTATION_PAYLOAD = ("authorization.json", "signing.pub", "application.sig")
+ROTATION_AUDIT = "activation.json"
+TRANSACTION_FILES = ("prepared", "docker-invocation", "firewall-invocation", "fingerprint-key", "inputs.sha256",
+                     "interruption-started", "migration-started") + tuple(
+    f"cloudpilot-{role}.service.{kind}"
+    for role in ("api", "web", "worker")
+    for kind in ("settings", "console-settings", "conf")
+)
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0",
        "GIT_CONFIG_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_NO_LAZY_FETCH": "1"}
 
@@ -303,6 +316,164 @@ def verify_recovery_toolkit(root, application_commit, public_key, key_digest):
     return hashlib.sha256(raw).hexdigest()
 
 
+def private_snapshot(directory, limits, *, exact=False, linkable=()):
+    check(os.geteuid() == 0, "root-required")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = open_root(directory, flags)
+    try:
+        info = os.fstat(fd)
+        check(info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o700, "unsafe-rotation-directory")
+        if exact:
+            check(set(os.listdir(fd)) == set(limits), "unexpected-rotation-files")
+        snapshot = {}
+        for name, limit in limits.items():
+            with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as file:
+                metadata = os.fstat(file.fileno())
+                check(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == 0
+                      and stat.S_IMODE(metadata.st_mode) == 0o600
+                      and (metadata.st_nlink == 1 or (name in linkable and metadata.st_nlink == 2))
+                      and metadata.st_size <= limit, "unsafe-rotation-file")
+                data = file.read(limit + 1)
+                check(len(data) == metadata.st_size and same_inode(metadata, os.fstat(file.fileno())),
+                      "rotation-file-changed")
+                snapshot[name] = data
+        return snapshot
+    finally:
+        os.close(fd)
+
+
+def rotation_context(state, inputs, application):
+    files = private_snapshot(
+        state, {name: 65536 for name in TRANSACTION_FILES},
+        linkable={name for name in TRANSACTION_FILES if name.endswith(".conf")},
+    )
+    check(files["prepared"] == f"phase6-{application}-fingerprint-v2\n".encode("ascii")
+          and re.fullmatch(rb"[a-f0-9]{64}\n", files["fingerprint-key"])
+          and files["interruption-started"] == files["migration-started"] == b"", "invalid-rotation-transaction")
+    original = private_snapshot(inputs, {"manifest.json": 128 * 1024 * 1024, "manifest.sig": 8192,
+                                         "signing.pub": 8192, "signing.sha256": 65})
+    old_pin = original["signing.sha256"].decode("ascii").strip()
+    check(hashlib.sha256(original["signing.pub"]).hexdigest() == old_pin, "original-signer-pin-mismatch")
+    app_digest = hashlib.sha256(original["manifest.json"]).hexdigest()
+    check(application != ROTATION_APPLICATION or app_digest == ROTATION_MANIFEST_SHA256,
+          "rotation-application-manifest-pin-mismatch")
+    fingerprints = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+    transaction = json.dumps(fingerprints, sort_keys=True, separators=(",", ":")).encode("ascii")
+    expected = {"application_commit": application, "application_manifest_sha256": app_digest,
+                "original_signer_sha256": old_pin,
+                "transaction_sha256": hashlib.sha256(transaction).hexdigest()}
+    return expected, original
+
+
+def verify_rotation(state, inputs, toolkit, application, package, approval=None):
+    context, original = rotation_context(state, inputs, application)
+    limits = dict.fromkeys(ROTATION_PAYLOAD, 8192)
+    if approval is None:
+        limits[ROTATION_AUDIT] = 4096
+    package_files = private_snapshot(package, limits, exact=True)
+    authorization = package_files["authorization.json"]
+    approval_digest = hashlib.sha256(authorization).hexdigest()
+    if approval is None:
+        audit = json.loads(package_files[ROTATION_AUDIT], object_pairs_hook=json_object)
+        check(isinstance(audit, dict) and set(audit) == {"authorization_sha256", "activated_at"}
+              and type(audit["activated_at"]) is int and 0 < audit["activated_at"] <= int(time.time()),
+              "invalid-rotation-activation")
+        approval = audit["authorization_sha256"]
+    check(isinstance(approval, str) and approval == approval_digest, "rotation-approval-digest-mismatch")
+    record = json.loads(authorization, object_pairs_hook=json_object)
+    check(isinstance(record, dict) and record.get("format") == "phase6-trust-rotation-v1"
+          and record.get("review_base_commit") == ROTATION_REVIEW_BASE
+          and set(record) == set(context) | {"format", "review_base_commit", "new_signer_sha256",
+                                            "toolkit_commit", "toolkit_manifest_sha256", "reference"}
+          and all(record[key] == value for key, value in context.items()),
+          "rotation-authorization-context-mismatch")
+    check(isinstance(record["reference"], str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", record["reference"])
+          and all(isinstance(record[key], str) and re.fullmatch(r"[a-f0-9]{64}", record[key])
+                  for key in ("new_signer_sha256", "toolkit_manifest_sha256"))
+          and isinstance(record["toolkit_commit"], str) and re.fullmatch(r"[a-f0-9]{40}", record["toolkit_commit"])
+          and record["toolkit_commit"] != ROTATION_REVIEW_BASE, "invalid-rotation-authorization")
+    new_key = package_files["signing.pub"]
+    old_key = original["signing.pub"]
+    check(hashlib.sha256(new_key).hexdigest() == record["new_signer_sha256"], "rotation-new-signer-pin-mismatch")
+    parameters = command(["openssl", "rsa", "-pubin", "-text", "-noout"], stdin=new_key)
+    check(parameters.splitlines()[:1] == [b"Public-Key: (3072 bit)"], "rotation-requires-rsa-3072")
+    encode = ["openssl", "pkey", "-pubin", "-outform", "DER"]
+    check(command(encode, stdin=new_key) != command(encode, stdin=old_key), "rotation-signer-must-change")
+    with tempfile.TemporaryDirectory() as directory:
+        public = Path(directory) / "public.pem"
+        detached = Path(directory) / "application.sig"
+        public.write_bytes(new_key)
+        detached.write_bytes(package_files["application.sig"])
+        verify_signature(original["manifest.json"], detached, public, record["new_signer_sha256"])
+        toolkit_digest = verify_recovery_toolkit(toolkit, application, public, record["new_signer_sha256"])
+    check(toolkit_digest == record["toolkit_manifest_sha256"]
+          and json.loads((toolkit / RECOVERY_MANIFEST).read_bytes(), object_pairs_hook=json_object)["toolkit_commit"]
+          == record["toolkit_commit"], "rotation-reviewed-toolkit-mismatch")
+    return approval_digest, toolkit_digest, package_files
+
+
+def activate_rotation(state, approval, package_files):
+    active = state / ROTATION_DIRECTORY
+    check(not os.path.lexists(active), "rotation-already-activated")
+    payload = dict(package_files)
+    payload[ROTATION_AUDIT] = (json.dumps({"authorization_sha256": approval, "activated_at": int(time.time())},
+                                         sort_keys=True) + "\n").encode("ascii")
+    with tempfile.TemporaryDirectory(prefix=".rotation-", dir=state) as staging:
+        pending = Path(staging) / "activation"
+        pending.mkdir(mode=0o700)
+        for name, data in payload.items():
+            fd = os.open(pending / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as file:
+                file.write(data)
+                file.flush()
+                os.fsync(file.fileno())
+        for directory in (pending, Path(staging)):
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        # The runner holds the release lock. A concurrent activation already published here is nonempty.
+        os.rename(pending, active)
+        fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def rotation_command(args):
+    state = args.state
+    active = state / ROTATION_DIRECTORY
+    if args.action == "rotation-context":
+        context, _ = rotation_context(state, args.inputs, args.application)
+        print(json.dumps(context, sort_keys=True))
+        return
+    if args.action == "rotation-current":
+        if not os.path.lexists(active):
+            check(args.application != ROTATION_APPLICATION, "rotation-required")
+            print("legacy")
+            return
+        approval, toolkit, _ = verify_rotation(state, args.inputs, args.toolkit, args.application, active)
+    else:
+        check(not os.path.lexists(active), "rotation-already-activated")
+        check(all(not os.path.lexists(state / marker) for marker in ("migration-verified", "rollback-verified")),
+              "rotation-transaction-already-verified")
+        approval, toolkit, package_files = verify_rotation(
+            state, args.inputs, args.toolkit, args.application, args.package, args.approval,
+        )
+        if args.action == "rotation-activate":
+            import fcntl
+
+            lock = os.fstat(9)
+            directory = os.stat("/var/lib")
+            check(os.isatty(0) and (lock.st_dev, lock.st_ino) == (directory.st_dev, directory.st_ino),
+                  "rotation-requires-release-runner")
+            fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            activate_rotation(state, approval, package_files)
+    print(approval, toolkit)
+
+
 def inventory(destination):
     check(os.geteuid() == 0, "root-required")
     parent = destination.parent
@@ -512,6 +683,17 @@ def main():
     recovery_verify.add_argument("application_commit")
     recovery_verify.add_argument("public_key", type=Path)
     recovery_verify.add_argument("key_digest")
+    rotation_actions = {"rotation-context", "rotation-current", "rotation-check", "rotation-activate"}
+    for action in sorted(rotation_actions):
+        rotation = sub.add_parser(action)
+        rotation.add_argument("state", type=Path)
+        rotation.add_argument("inputs", type=Path)
+        rotation.add_argument("application")
+        if action != "rotation-context":
+            rotation.add_argument("toolkit", type=Path)
+        if action in {"rotation-check", "rotation-activate"}:
+            rotation.add_argument("package", type=Path)
+            rotation.add_argument("approval")
     config = sub.add_parser("configuration-diagnostic")
     config.add_argument("private_plan", type=Path)
     permissions = sub.add_parser("permissions-diagnostic")
@@ -526,6 +708,10 @@ def main():
             return 0
         if args.action == "verify-recovery-toolkit":
             print(verify_recovery_toolkit(args.root, args.application_commit, args.public_key, args.key_digest))
+            return 0
+        if args.action in rotation_actions:
+            check(os.geteuid() == 0 and re.fullmatch(r"[a-f0-9]{40}", args.application), "invalid-rotation-invocation")
+            rotation_command(args)
             return 0
         if args.action == "manifest":
             # Caller redirects to an approved private path outside the build.
