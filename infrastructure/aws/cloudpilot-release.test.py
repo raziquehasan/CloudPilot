@@ -35,7 +35,13 @@ migration() {
   [[ $fault != "migration:$1" ]]
 }
 git_read() { printf '%s\n' "$old_sha"; }
-no_jobs() { :; }
+no_jobs() {
+  if [[ $fault == systemd-busy && ! -e $sandbox/observed-systemd-job ]]; then
+    touch "$sandbox/observed-systemd-job"
+    return 1
+  fi
+  [[ $fault != systemd-never-idle ]]
+}
 live_unit() {
   [[ $(property "$1" ActiveState) == active && $(property "$1" WorkingDirectory) == "$2" ]]
 }
@@ -267,6 +273,13 @@ class ReleaseTests(unittest.TestCase):
     def test_phase6_checks_nginx_before_interrupting_services(self):
         self.enable_phase6()
         self.release("deploy", "nginx", "workload-nginx-configuration")
+        self.assertFalse(self.state.exists())
+
+    def test_systemd_gate_waits_for_transient_jobs_and_refuses_a_busy_host(self):
+        self.enable_phase6()
+        self.release("preflight", "systemd-busy")
+        self.assertTrue((self.root / "observed-systemd-job").is_file())
+        self.release("preflight", "systemd-never-idle", "preflight/systemd-job-baseline")
         self.assertFalse(self.state.exists())
 
     def test_phase6_gateway_failure_blocks_cutover_and_allows_verified_resume(self):

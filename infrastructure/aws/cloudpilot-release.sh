@@ -150,6 +150,15 @@ no_jobs() {
   [[ -z $jobs || $jobs == "No jobs running." ]]
 }
 
+wait_for_idle_systemd() {
+  local attempt
+  for ((attempt=1; attempt<=15; attempt++)); do
+    no_jobs && return 0
+    if (( attempt < 15 )); then sleep 1; fi
+  done
+  return 1
+}
+
 # Keep the allowlist explicit. WorkingDirectory is checked separately.
 settings_fingerprints() {
   local unit=$1 verify_flags=${2:-no} transition=${3:-legacy} object service=org.freedesktop.systemd1
@@ -617,12 +626,7 @@ start_units() {
     fi
   done
   step=start-postconditions-systemd-jobs
-  local attempt
-  for ((attempt=1; attempt<=15; attempt++)); do
-    if no_jobs; then break; fi
-    sleep 1
-  done
-  if ! no_jobs; then
+  if ! wait_for_idle_systemd; then
     ctl list-jobs --no-legend --plain >&2 || true
     fail
   fi
@@ -727,7 +731,7 @@ exec 9</var/lib
 step='transaction-lock'
 flock -n 9 || fail
 step=systemd-job-baseline
-no_jobs || fail
+wait_for_idle_systemd || fail
 step=dependency-baseline
 [[ $(property docker.service ActiveState) == active && \
    $(property cloudpilot-metadata-early.service ActiveState) == active ]] || fail
@@ -760,7 +764,8 @@ if [[ $mode != rollback && $mode != resume ]]; then
   step=drain-and-authorization
   ask "DRAIN-$release_tag-VERIFIED" 'Confirm all producers are blocked and current queue, database, outbox and recovery evidence passes.'
   ask "DEPLOY-$release_tag" 'Confirm production interruption, verified backup, migration, and recorded dependency risk acceptance.'
-  no_jobs || fail
+  step=drain-systemd-jobs
+  wait_for_idle_systemd || fail
   for unit in "${units[@]}"; do live_unit "$unit" "$old" || fail; done
   check_stage
 
