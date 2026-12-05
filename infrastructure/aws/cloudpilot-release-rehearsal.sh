@@ -47,6 +47,23 @@ diagnostics() {
   if (( code != 0 )); then
     if [[ -f $scratch/baseline.log ]]; then tail -n 24 "$scratch/baseline.log"; fi
     systemctl show cloudpilot-{api,web,worker}.service -p Id -p ActiveState -p SubState -p Result -p ExecMainStatus || true
+    echo "=== Console listener diagnostics ==="
+    for port in 8101 3101; do
+      echo "Port: $port"
+      ss -Hlnpt "sport = :$port" || true
+    done
+
+    for unit in cloudpilot-api.service cloudpilot-web.service; do
+      systemctl show "$unit" \
+        -p Id -p MainPID -p ControlGroup \
+        -p InvocationID -p ActiveState || true
+
+      group=$(systemctl show "$unit" -p ControlGroup --value)
+      if [[ -n $group && -f /sys/fs/cgroup$group/cgroup.procs ]]; then
+        cat "/sys/fs/cgroup$group/cgroup.procs"
+      fi
+    done
+
     iptables-save -c || true
     nft -a list table inet cloudpilot_metadata || true
     journalctl -u cloudpilot-api -u cloudpilot-worker -u cloudpilot-web -u cloudpilot-metadata-early --no-pager -n 45 || true
