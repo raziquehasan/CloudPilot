@@ -12,8 +12,8 @@ const plan = {
 const releaseId = `${"a".repeat(40)}-1-1`;
 const agent = { _id: plan.agentId, domain: plan.projectId, visibility: "private", ownerType: "Project", isActive: true };
 const deploy = { agentId: plan.agentId, environment: "production", version: plan.version, versionId: plan.versionId };
-const scope = { credentialId: plan.credentialId, projectId: plan.projectId, scopes: ["agent:invoke"] };
-const principal = { domain: plan.projectId, credentialId: plan.credentialId, principalType: "ProjectRuntime" };
+const scope = { credentialId: plan.credentialId, internalCredentialId: "6b1581e054ca7e34beddb959", projectId: plan.projectId, scopes: ["agent:invoke"] };
+const principal = { domain: plan.projectId, credentialId: scope.internalCredentialId, principalType: "ProjectRuntime" };
 const auditor = { domain: plan.projectId, credentialId: "audit-key", principalType: "ProjectMachine" };
 const snapshot = {
   agentType: "chat", systemPrompt: "A reviewed system prompt", sandboxEnabled: false,
@@ -393,4 +393,37 @@ test("restricted DeepAgents chat accepts compatible deployed metadata", () => {
       deploy, scope, principal, auditor,
     ));
   }
+});
+
+
+test("review binds public key ID to authenticated internal credential ID", () => {
+  const reviewed = reviewPersonaAgent(
+    plan, agent, version, deploy, scope, principal, auditor,
+  );
+
+  assert.equal(reviewed.credentialId, plan.credentialId);
+  assert.notEqual(reviewed.credentialId, principal.credentialId);
+
+  assert.throws(() => reviewPersonaAgent(
+    plan, agent, version, deploy,
+    { ...scope, internalCredentialId: "wrong-id" },
+    principal, auditor,
+  ));
+
+  assert.throws(() => reviewPersonaAgent(
+    plan, agent, version, deploy,
+    { ...scope, internalCredentialId: "" },
+    principal, auditor,
+  ));
+
+  assert.throws(() => reviewPersonaAgent(
+    plan, agent, version, deploy,
+    { ...scope, credentialId: "wrong-public-key" },
+    principal, auditor,
+  ));
+
+  assert.throws(() => reviewPersonaAgent(
+    plan, agent, version, deploy, scope, principal,
+    { ...auditor, credentialId: principal.credentialId },
+  ));
 });

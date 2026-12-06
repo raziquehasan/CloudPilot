@@ -64,7 +64,7 @@ type VersionReview = {
   snapshot: Record<string, unknown>;
 };
 type ProductionDeployment = { agentId: string; environment: string; version: number; versionId: string };
-export type CredentialReview = { credentialId: string; projectId: string; scopes: string[] };
+export type CredentialReview = { credentialId: string; internalCredentialId: string; projectId: string; scopes: string[] };
 type ReviewedAgent = { _id: string; domain: string; visibility: string; ownerType: string; isActive: boolean };
 type RuntimePrincipal = { domain: string; credentialId: string; principalType: string };
 
@@ -89,9 +89,9 @@ export function reviewPersonaAgent(
   }
   if (credential.credentialId !== expected.credentialId || credential.projectId !== expected.projectId ||
       !Array.isArray(credential.scopes) || credential.scopes.length !== 1 || credential.scopes[0] !== "agent:invoke" ||
-      principal.credentialId !== expected.credentialId || principal.principalType !== "ProjectRuntime" ||
+      typeof credential.internalCredentialId !== "string" || !credential.internalCredentialId || principal.credentialId !== credential.internalCredentialId || principal.principalType !== "ProjectRuntime" ||
       principal.domain !== expected.projectId || auditPrincipal.domain !== expected.projectId ||
-      auditPrincipal.principalType !== "ProjectMachine" || auditPrincipal.credentialId === expected.credentialId) {
+      auditPrincipal.principalType !== "ProjectMachine" || auditPrincipal.credentialId === credential.internalCredentialId) {
     throw new Error("Persona invocation credential is outside the approved scope");
   }
   const snapshot = version.snapshot;
