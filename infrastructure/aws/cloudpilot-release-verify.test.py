@@ -69,7 +69,7 @@ class VerificationTests(unittest.TestCase):
                     "version": 1,
                     "snapshotSha256": "b" * 64,
                     "baseUrl": "https://persona.example.test",
-                    "reviewReference": name + "-review",
+                    "reviewReference": name + "." + name + "-review",
                 }
 
             policy = {
