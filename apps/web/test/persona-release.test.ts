@@ -42,6 +42,64 @@ test("agent review requires a private project agent, exact deployment, invocatio
   assert.throws(() => reviewPersonaAgent(plan, agent, version, deploy, scope, { ...principal, domain: "another-project" }, auditor));
 });
 
+test("public visibility is allowed only for reviewed public product agents", () => {
+  const publicAgent = { ...agent, visibility: "public" };
+
+  const reviewed = reviewPersonaAgent(
+    plan, publicAgent, version, deploy, scope, principal, auditor, "public",
+  );
+  assert.match(reviewed.snapshotSha256, /^[a-f0-9]{64}$/);
+  assert.equal(reviewed.reviewReference, "public." + plan.reviewReference);
+
+  const publicPolicy: PersonaApproval = {
+    format: "phase6.1-persona-v1",
+    releaseId,
+    manifestSha256: "b".repeat(64),
+    dashboard: null,
+    public: reviewed,
+  };
+
+  assert.deepEqual(
+    parsePersonaApproval(Buffer.from(JSON.stringify(publicPolicy))),
+    publicPolicy,
+  );
+
+  assert.throws(() => parsePersonaApproval(Buffer.from(JSON.stringify({
+    ...publicPolicy, dashboard: reviewed, public: null,
+  }))));
+
+  assert.throws(() => reviewPersonaAgent(
+    plan, publicAgent, version, deploy, scope, principal, auditor, "dashboard",
+  ));
+
+  assert.throws(() => reviewPersonaAgent(
+    plan, { ...agent, visibility: "unlisted" },
+    version, deploy, scope, principal, auditor, "public",
+  ));
+
+  assert.throws(() => reviewPersonaAgent(
+    plan, publicAgent,
+    { ...version, snapshot: { ...snapshot, memoryEnabled: true } },
+    deploy, scope, principal, auditor, "public",
+  ));
+
+  assert.throws(() => reviewPersonaAgent(
+    plan, publicAgent,
+    { ...version, snapshot: { ...snapshot, tools: ["deployment-api"] } },
+    deploy, scope, principal, auditor, "public",
+  ));
+
+  assert.throws(() => reviewPersonaAgent(
+    plan, publicAgent, version, deploy,
+    { ...scope, scopes: ["*"] }, principal, auditor, "public",
+  ));
+
+  assert.throws(() => reviewPersonaAgent(
+    plan, publicAgent, version,
+    { ...deploy, version: 99 }, scope, principal, auditor, "public",
+  ));
+});
+
 test("signed release approval refuses altered bytes, an untrusted signer, and shared audiences", () => {
   const dashboard = reviewPersonaAgent(plan, agent, version, deploy, scope, principal, auditor);
   const policy: PersonaApproval = {

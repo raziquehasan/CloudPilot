@@ -67,7 +67,8 @@ export function parsePersonaApproval(bytes: Buffer): PersonaApproval {
       typeof policy.manifestSha256 !== "string" || !digest.test(policy.manifestSha256) || !policy.dashboard && !policy.public) {
     throw new Error("Invalid Persona release approval");
   }
-  for (const agent of [policy.dashboard, policy.public]) {
+  for (const audience of ["dashboard", "public"] as const) {
+    const agent = policy[audience];
     if (agent === null) continue;
     if (!agent || Object.keys(agent).sort().join(",") !==
         "agentId,baseUrl,credentialId,projectId,reviewReference,snapshotSha256,version,versionId" ||
@@ -75,6 +76,8 @@ export function parsePersonaApproval(bytes: Buffer): PersonaApproval {
         !Number.isSafeInteger(agent.version) || agent.version < 1 ||
         typeof agent.snapshotSha256 !== "string" || !digest.test(agent.snapshotSha256) ||
         typeof agent.reviewReference !== "string" || !reference.test(agent.reviewReference) ||
+        !agent.reviewReference.startsWith(audience + ".") ||
+        agent.reviewReference.length <= audience.length + 1 ||
         typeof agent.baseUrl !== "string" || !approvedBaseUrl(agent.baseUrl)) {
       throw new Error("Invalid Persona agent approval");
     }

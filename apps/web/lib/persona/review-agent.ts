@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { approvedBaseUrl, type AgentApproval } from "./release-policy";
+import { approvedBaseUrl, type AgentApproval, type Audience } from "./release-policy";
 
 const disabled = ["sandboxEnabled", "frontendToolsEnabled", "webSearchEnabled", "memoryEnabled", "imageInputEnabled"];
 const attachments = ["builtinTools", "skills", "mcps", "restApiTools", "restApiToolSources", "rcpSources",
@@ -33,9 +33,16 @@ export function reviewPersonaAgent(
   expected: Pick<AgentApproval, "agentId" | "version" | "versionId" | "projectId" | "credentialId" | "baseUrl" | "reviewReference">,
   agent: ReviewedAgent, version: VersionReview, production: ProductionDeployment | null,
   credential: CredentialReview, principal: RuntimePrincipal, auditPrincipal: RuntimePrincipal,
+  audience: Audience = "dashboard",
 ): AgentApproval {
+  if (audience !== "dashboard" && audience !== "public") {
+    throw new Error("Invalid Persona review audience");
+  }
+  const visibilityAllowed = agent.visibility === "private" ||
+    (audience === "public" && agent.visibility === "public");
+
   if (!approvedBaseUrl(expected.baseUrl) || agent._id !== expected.agentId ||
-      agent.visibility !== "private" || agent.ownerType !== "Project" || agent.isActive !== true ||
+      !visibilityAllowed || agent.ownerType !== "Project" || agent.isActive !== true ||
       agent.domain !== expected.projectId || !production || production.environment !== "production" ||
       [version, production].some(record => record.agentId !== expected.agentId || record.version !== expected.version) ||
       version.id !== expected.versionId || production.versionId !== expected.versionId) {
@@ -57,5 +64,5 @@ export function reviewPersonaAgent(
       Object.keys(snapshot).some(key => !reviewedFields.has(key))) {
     throw new Error("Persona snapshot is not a verified tool-free chat agent");
   }
-  return { ...expected, snapshotSha256: createHash("sha256").update(canonical(snapshot)).digest("hex") };
+  return { ...expected, reviewReference: `${audience}.${expected.reviewReference}`, snapshotSha256: createHash("sha256").update(canonical(snapshot)).digest("hex") };
 }

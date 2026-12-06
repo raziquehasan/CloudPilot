@@ -4,10 +4,11 @@ import { approvedBaseUrl } from "../lib/persona/release-policy";
 import { reviewPersonaAgent } from "../lib/persona/review-agent";
 
 async function main() {
-  const [planFile, scopeFile] = process.argv.slice(2);
+  const [planFile, scopeFile, audience = "dashboard"] = process.argv.slice(2);
+  if (audience !== "dashboard" && audience !== "public") throw new Error("Invalid audience");
   const auditor = process.env.PERSONA_REVIEW_CREDENTIAL;
   const invocation = process.env.PERSONA_INVOCATION_CREDENTIAL;
-  if (process.argv.length !== 4 || !auditor || !invocation) throw new Error("Missing review inputs");
+  if (![4, 5].includes(process.argv.length) || !auditor || !invocation) throw new Error("Missing review inputs");
   const { agentId, version, versionId, projectId, credentialId, baseUrl, reviewReference } =
     JSON.parse(await readFile(planFile, "utf8"));
   if (!approvedBaseUrl(baseUrl) || auditor.startsWith(credentialId + ".") ||
@@ -36,7 +37,7 @@ async function main() {
   ]);
   const result = reviewPersonaAgent(
     { agentId, version, versionId, projectId, credentialId, baseUrl, reviewReference },
-    agent, snapshot, deployed.environments.production, credential, principal, auditPrincipal,
+    agent, snapshot, deployed.environments.production, credential, principal, auditPrincipal, audience,
   );
   console.log(JSON.stringify(result, null, 2));
 }

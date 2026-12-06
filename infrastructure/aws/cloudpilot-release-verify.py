@@ -311,7 +311,8 @@ def persona_policy(directory, release, manifest, signer, signer_digest, approval
           and policy["manifestSha256"] == manifest_digest, "persona-release-binding")
     identifiers = {"agentId", "versionId", "projectId", "credentialId"}
     separate = {"agentId", "projectId", "credentialId", "reviewReference"}
-    for entry in (policy["dashboard"], policy["public"]):
+    for entry_audience in ("dashboard", "public"):
+        entry = policy[entry_audience]
         if entry is None:
             continue
         check(isinstance(entry, dict) and set(entry) == identifiers | {"version", "snapshotSha256", "baseUrl", "reviewReference"}
@@ -320,6 +321,8 @@ def persona_policy(directory, release, manifest, signer, signer_digest, approval
               and type(entry["version"]) is int and 1 <= entry["version"] <= 2**53 - 1
               and isinstance(entry["snapshotSha256"], str) and re.fullmatch(r"[a-f0-9]{64}", entry["snapshotSha256"])
               and isinstance(entry["reviewReference"], str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", entry["reviewReference"])
+              and entry["reviewReference"].startswith(entry_audience + ".")
+              and len(entry["reviewReference"]) > len(entry_audience) + 1
               and isinstance(entry["baseUrl"], str) and re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]+)?/?", entry["baseUrl"]),
               "persona-agent-approval")
         origin = urlsplit(entry["baseUrl"])
