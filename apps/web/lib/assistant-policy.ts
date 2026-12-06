@@ -30,6 +30,7 @@ export function redactAssistantText(input: string) {
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, "[private key redacted]")
     .replace(/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{12,}|\beyJ[\w-]+\.[\w-]+\.[\w-]+\b/g, "[redacted]")
     .replace(/\bAIza[\w-]{30,}\b|\bxox[baprs]-[\w-]{10,}\b/g, "[redacted]")
+    .replace(/\bpk_(?:live|test)_[\w-]+\.sk_(?:live|test)_[\w-]+\b/g, "[redacted]")
     .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s/]+:[^\s/@]+@/gi, "[connection credentials redacted]@")
     .replace(/\bBearer\s+[^\s,;]+/gi, "Bearer [redacted]")
     .replace(/(\b[\w.-]*(?:password|passwd|secret|token|api[_-]?key|credential|authorization)[\w.-]*\s*["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)/gi, "$1[redacted]");

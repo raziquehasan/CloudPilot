@@ -289,6 +289,49 @@ def verify_manifest(root, manifest_path, signature, public_key, key_digest, comm
     return decoded["provenance"]
 
 
+def persona_policy(directory, release, manifest, signer, signer_digest, approval_digest, audience):
+    """Authorize one audience for the same immutable console build and pinned signer."""
+    files = private_snapshot(directory, {"policy.json": 16384, "policy.sig": 8192}, exact=True)
+    raw = files["policy.json"]
+    policy_digest = hashlib.sha256(raw).hexdigest()
+    check(policy_digest == approval_digest, "persona-approval-digest")
+    with tempfile.TemporaryDirectory() as temporary:
+        signature = Path(temporary) / "policy.sig"
+        signature.write_bytes(files["policy.sig"])
+        try:
+            verify_signature(raw, signature, signer, signer_digest)
+        except Refusal:
+            raise Refusal("persona-policy-signature") from None
+
+    with manifest.open("rb") as file:
+        manifest_digest = hashlib.file_digest(file, "sha256").hexdigest()
+    policy = json.loads(raw, object_pairs_hook=json_object)
+    check(isinstance(policy, dict) and set(policy) == {"format", "releaseId", "manifestSha256", "dashboard", "public"}
+          and policy["format"] == "phase6.1-persona-v1" and policy["releaseId"] == release
+          and policy["manifestSha256"] == manifest_digest, "persona-release-binding")
+    identifiers = {"agentId", "versionId", "projectId", "credentialId"}
+    separate = {"agentId", "projectId", "credentialId", "reviewReference"}
+    for entry in (policy["dashboard"], policy["public"]):
+        if entry is None:
+            continue
+        check(isinstance(entry, dict) and set(entry) == identifiers | {"version", "snapshotSha256", "baseUrl", "reviewReference"}
+              and all(isinstance(entry[key], str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", entry[key])
+                      for key in identifiers)
+              and type(entry["version"]) is int and 1 <= entry["version"] <= 2**53 - 1
+              and isinstance(entry["snapshotSha256"], str) and re.fullmatch(r"[a-f0-9]{64}", entry["snapshotSha256"])
+              and isinstance(entry["reviewReference"], str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", entry["reviewReference"])
+              and isinstance(entry["baseUrl"], str) and re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]+)?/?", entry["baseUrl"]),
+              "persona-agent-approval")
+        origin = urlsplit(entry["baseUrl"])
+        check(origin.hostname and origin.netloc == origin.hostname + (f":{origin.port}" if origin.port is not None else "")
+              and origin.port != 443, "persona-origin")
+    check(policy[audience] is not None, "persona-audience-unapproved")
+    check(not (policy["dashboard"] and policy["public"]) or
+          all(policy["dashboard"][key] != policy["public"][key] for key in separate), "persona-approval-isolation")
+    return {"releaseId": release, "audience": audience, "manifestSha256": manifest_digest,
+            "signerSha256": signer_digest, "policySha256": policy_digest}
+
+
 def recovery_manifest(root, application_commit, toolkit_commit):
     check(all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{40}", value)
               for value in (application_commit, toolkit_commit)), "invalid-recovery-pin")
@@ -674,6 +717,9 @@ def main():
     verify.add_argument("--immutable", action="store_true")
     verify.add_argument("--frontend-origin")
     verify.add_argument("--console-release-id")
+    verify.add_argument("--persona-policy", type=Path)
+    verify.add_argument("--persona-approval")
+    verify.add_argument("--persona-audience", choices=("dashboard", "public"))
     recovery_create = sub.add_parser("recovery-manifest")
     recovery_create.add_argument("root", type=Path)
     recovery_create.add_argument("application_commit")
@@ -723,6 +769,10 @@ def main():
             print(json.dumps(value, sort_keys=True, separators=(",", ":")))
             return 0
         if args.action == "verify":
+            persona = (args.persona_policy, args.persona_approval, args.persona_audience)
+            if any(value is not None for value in persona):
+                check(all(persona) and args.console_release_id is not None and args.immutable and os.geteuid() == 0
+                      and re.fullmatch(r"[a-f0-9]{64}", args.persona_approval), "invalid-persona-verification")
             if args.console_release_id is not None:
                 check(args.immutable and args.frontend_origin in (None, CONSOLE_ORIGIN), "console-verification-requires-immutable-https")
             commit = console_commit(args.console_release_id) if args.console_release_id is not None else STAGED
@@ -732,6 +782,11 @@ def main():
                 verify_console_build(args.root, args.console_release_id, provenance)
             elif args.frontend_origin is not None:
                 verify_frontend_origin(args.frontend_origin, provenance)
+            if all(persona):
+                receipt = persona_policy(args.persona_policy, args.console_release_id, args.manifest,
+                                         args.public_key, args.key_digest, args.persona_approval, args.persona_audience)
+                print(json.dumps(receipt, sort_keys=True, separators=(",", ":")))
+                return 0
         elif args.action == "configuration-diagnostic":
             configuration_plan(args.private_plan)
             print("DIAGNOSTIC [configuration-literals-match]")

@@ -9,8 +9,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 import { PersonaLauncherIcon } from "./persona-launcher-icon";
-
-const PUBLIC_AGENT_ID = process.env.NEXT_PUBLIC_PERSONA_PUBLIC_AGENT_ID;
+import { discoverPersonaAgent } from "@/lib/persona/discover-agent";
 
 // --- Simple markdown renderer (no external dependency) ----------------------
 // Handles bold, italic, inline code, fenced code blocks, links, and paragraphs.
@@ -34,11 +33,11 @@ function renderMarkdown(text: string): React.ReactNode {
     const line = lines[i];
 
     // Fenced code block
-    const codeFence = line.match(/^```$/);
+    const codeFence = line.startsWith("```");
     if (codeFence) {
       const codeLines: string[] = [];
       i++;
-      while (i < lines.length && !lines[i].match(/^```$/)) {
+      while (i < lines.length && !lines[i].startsWith("```")) {
         codeLines.push(lines[i]);
         i++;
       }
@@ -122,10 +121,14 @@ function renderInlineMarkdown(text: string): React.ReactNode {
     // Link: [text](url)
     const linkMatch = part.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
     if (linkMatch) {
+      const url = URL.canParse(linkMatch[2]) ? new URL(linkMatch[2]) : null;
+      if (!url || url.protocol !== "https:" || url.username || url.password) {
+        return <span key={index}>{linkMatch[1]}</span>;
+      }
       return (
         <a
           key={index}
-          href={escapeHtml(linkMatch[2])}
+          href={url.href}
           target="_blank"
           rel="noopener noreferrer"
           className="text-blue-600 underline underline-offset-4 hover:text-blue-500 dark:text-blue-400 dark:hover:text-blue-300"
@@ -340,7 +343,7 @@ function PublicChatView({
               </div>
               {error && (
                 <div className="mt-3 rounded-lg border border-destructive/20 bg-destructive/10 px-3 py-2 text-[11px] text-destructive">
-                  {error.message || "Failed to communicate with assistant."}
+                  The assistant could not complete this request.
                   <button
                     type="button"
                     onClick={() => startNewChat()}
@@ -438,6 +441,17 @@ export function PublicChatPanel({
   const [uncontrolledOpen, setUncontrolledOpen] = React.useState(defaultOpen);
   const [retryKey, setRetryKey] = React.useState(0);
   const isOpen = isControlled ? open : uncontrolledOpen;
+  const [discovery, setDiscovery] = React.useState<{ key: number; id: string | null }>();
+  React.useEffect(() => {
+    if (!isOpen) return;
+    const controller = new AbortController();
+    void discoverPersonaAgent("/api/persona/public", controller.signal).then(
+      id => { if (!controller.signal.aborted) setDiscovery({ key: retryKey, id }); },
+      () => { if (!controller.signal.aborted) setDiscovery({ key: retryKey, id: null }); },
+    );
+    return () => controller.abort();
+  }, [isOpen, retryKey]);
+  const agentId = discovery?.key === retryKey ? discovery.id : null;
 
   const setOpen = React.useCallback(
     (next: boolean) => {
@@ -462,7 +476,7 @@ export function PublicChatPanel({
   // When the public agent ID is not configured, show an unavailable state
   // inside the chat panel instead of silently hiding the launcher. This
   // ensures visitors are aware the feature exists but is not operational.
-  if (!PUBLIC_AGENT_ID) {
+  if (!agentId) {
     return (
       <>
         {launcherButton}
@@ -503,12 +517,12 @@ export function PublicChatPanel({
                 <XIcon className="size-4" />
               </Button>
             </div>
+            {discovery?.key !== retryKey ? <p role="status" className="p-4 text-sm">Checking assistant availability…</p> :
             <PublicUnavailableState
               onRetry={() => {
                 setRetryKey((k) => k + 1);
-                setOpen(false);
               }}
-            />
+            />}
           </div>
         )}
       </>
@@ -519,7 +533,8 @@ export function PublicChatPanel({
     <PersonaProvider
       key={retryKey}
       baseUrl="/api/persona/public"
-      defaultAgentId={PUBLIC_AGENT_ID}
+      defaultAgentId={agentId}
+      logLevel="off"
     >
       {!isOpen && launcherButton}
       <PublicChatView isOpen={isOpen} setOpen={setOpen} />

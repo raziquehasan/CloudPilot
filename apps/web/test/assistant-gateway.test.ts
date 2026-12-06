@@ -10,6 +10,11 @@ import { assistantExternalIdentity } from "../lib/assistant-policy";
 const workspaceId = randomUUID();
 const userId = randomUUID();
 const agentId = "dedicated-read-only-agent";
+const approved = {
+  agentId, version: 6, versionId: "version-six", projectId: "private-project", credentialId: "private-key",
+  credential: "private-key.fixture", snapshotSha256: "f".repeat(64),
+  baseUrl: "https://persona.example.test", reviewReference: "fixture-review",
+};
 const origin = "https://cloudpilot.test";
 const contextData = { workspaceId, userId, evidence: { deployments: [], logs: null } };
 
@@ -26,6 +31,9 @@ function request(path: string[], init: RequestInit = {}) {
 function setup(options: {
   fetch?: AssistantGatewayOverrides["fetch"];
   runtimeResponse?: (method: string, route: string[], request: Request) => Promise<Response>;
+  threadOwner?: string;
+  threadAgent?: string;
+  ownerUser?: string;
   requestDeadlineMs?: number;
 } = {}) {
   process.env.PERSONA_ASSISTANT_READ_ONLY = "true";
@@ -40,6 +48,11 @@ function setup(options: {
   const runtime = {
     GET: async (req: Request, ctx: { params: { persona: string[] } }) => {
       const path = ctx.params.persona;
+      if (path[0] === "threads" && path.length === 2) {
+        if (path[1] === "foreign_thread") return Response.json({ diagnostic: "foreign thread" }, { status: 404 });
+        return Response.json({ agentId: options.threadAgent ?? agentId, subjectType: "ExternalUser",
+          externalUserId: options.threadOwner ?? assistantExternalIdentity(options.ownerUser ?? userId, workspaceId) });
+      }
       runtimeCalls.push({ method: "GET", path, body: null });
       return options.runtimeResponse?.("GET", path, req) ?? Response.json({ items: [] });
     },
@@ -47,7 +60,10 @@ function setup(options: {
       const path = ctx.params.persona;
       const body = await req.json() as Record<string, unknown>;
       runtimeCalls.push({ method: "POST", path, body });
-      return options.runtimeResponse?.("POST", path, req) ?? new Response("simulated upstream response");
+      return options.runtimeResponse?.("POST", path, req) ?? new Response(
+        'data: {"type":"TEXT_MESSAGE_CHUNK","delta":"simulated upstream response"}\n\ndata: {"type":"RUN_FINISHED"}\n\n',
+        { headers: { "content-type": "text/event-stream" } },
+      );
     },
     PATCH: async (req: Request, ctx: { params: { persona: string[] } }) => {
       const path = ctx.params.persona;
@@ -67,7 +83,7 @@ function setup(options: {
       apiBaseUrl: "https://api.internal",
       fetch: apiFetch,
       runtime,
-      agentId,
+      approval: () => process.env.PERSONA_ASSISTANT_READ_ONLY === "true" ? approved : null,
       requestDeadlineMs: options.requestDeadlineMs,
     }),
   };
@@ -78,6 +94,31 @@ const chatBody = (overrides: Record<string, unknown> = {}) => ({
   messages: [{ role: "user", content: "password=fixture-secret" }],
   context: { workspaceId },
   ...overrides,
+});
+
+test("a foreign Persona thread is refused before chat or deletion", async () => {
+  const fixture = setup({ threadOwner: assistantExternalIdentity(userId, randomUUID()) });
+  const chat = await fixture.handler(request(["chat"], { method: "POST", body: JSON.stringify(chatBody()) }),
+    { params: Promise.resolve({ persona: ["workspace", workspaceId, "chat"] }) } as never);
+  const remove = await fixture.handler(request(["threads", "thread_fixture"], { method: "DELETE" }),
+    { params: Promise.resolve({ persona: ["workspace", workspaceId, "threads", "thread_fixture"] }) } as never);
+  assert.equal(chat.status, 404);
+  assert.equal(remove.status, 404);
+  assert.deepEqual(fixture.runtimeCalls, []);
+});
+
+test("a thread for a different Persona agent cannot be read, renamed, or used", async () => {
+  const fixture = setup({ threadAgent: "other-agent" });
+  for (const [path, init] of [
+    [["threads", "thread_fixture"], {}],
+    [["threads", "thread_fixture", "messages"], {}],
+    [["threads", "thread_fixture"], { method: "PATCH", body: JSON.stringify({ title: "Rename" }) }],
+    [["chat"], { method: "POST", body: JSON.stringify(chatBody()) }],
+  ] as [string[], RequestInit][]) {
+    const response = await fixture.handler(request(path, init), { params: { persona: ["workspace", workspaceId, ...path] } } as never);
+    assert.equal(response.status, 404);
+  }
+  assert.deepEqual(fixture.runtimeCalls, []);
 });
 
 test("gateway authenticates every request before parsing and returns fixed validation errors", async () => {
@@ -151,7 +192,7 @@ test("gateway blocks unapproved Persona operations and makes fixed upstream erro
   } as never);
   assert.equal(foreignThread.status, 404);
   const foreignThreadBody = await foreignThread.json();
-  assert.deepEqual(foreignThreadBody, { error: "The assistant could not complete this request." });
+  assert.deepEqual(foreignThreadBody, { error: "Conversation unavailable." });
   assert.doesNotMatch(JSON.stringify(foreignThreadBody), /foreign thread/);
 
   const upstreamError = await fixture.handler(request(["chat"], {
@@ -198,9 +239,10 @@ test("API authorization failures and unavailable Persona config never call the a
 test("stream cancellation and request deadlines propagate without leaking upstream details", async () => {
   let upstreamCancelled = false;
   const fixture = setup({
-    runtimeResponse: async () => new Response(new ReadableStream({
-      cancel() { upstreamCancelled = true; },
-    })),
+    runtimeResponse: async () => new Response(
+      new ReadableStream({ cancel() { upstreamCancelled = true; } }),
+      { headers: { "content-type": "text/event-stream" } },
+    ),
   });
   const response = await fixture.handler(request(["chat"], {
     method: "POST",
@@ -238,6 +280,7 @@ test("Persona identity is isolated by both CloudPilot user and workspace", () =>
 test("per-workspace rate limit bounds hosted agent calls", async () => {
   const rateUserId = randomUUID();
   const fixture = setup({
+    ownerUser: rateUserId,
     fetch: async (input) => {
       const url = new URL(String(input));
       fixture.apiCalls.push(url.pathname + url.search);

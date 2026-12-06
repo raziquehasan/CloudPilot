@@ -7,6 +7,8 @@ import {
   redactAssistantText,
   workspaceIdPattern,
 } from "./assistant-policy";
+import { approvedPersona, type ApprovedPersona } from "./persona/release-policy";
+import { assistantStream } from "./persona/assistant-stream";
 
 const API = (process.env.API_INTERNAL_URL || process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/+$/, "");
 const scope = new AsyncLocalStorage<{ identity: string; signal: AbortSignal }>();
@@ -19,7 +21,7 @@ export type AssistantGatewayOverrides = {
   apiBaseUrl?: string;
   fetch?: typeof fetch;
   runtime?: PersonaRuntime | null;
-  agentId?: string;
+  approval?: () => ApprovedPersona | null;
   requestDeadlineMs?: number;
   authorizationDeadlineMs?: number;
   bodyDeadlineMs?: number;
@@ -37,6 +39,20 @@ function fail(status: number, error: string): Response {
   return Response.json({ error }, { status, headers: privateHeaders });
 }
 
+function approvedThread(thread: unknown, identity: string, agentId: string) {
+  if (!thread || typeof thread !== "object") return false;
+  const entry = thread as { subjectType?: unknown; externalUserId?: unknown; agentId?: string | { _id?: string } };
+  return entry.subjectType === "ExternalUser" && entry.externalUserId === identity &&
+    (typeof entry.agentId === "string" ? entry.agentId : entry.agentId?._id) === agentId;
+}
+
+function textHistory(value: unknown) {
+  if (!value || typeof value !== "object") return null;
+  const { role, content } = value as Record<string, unknown>;
+  if ((role !== "user" && role !== "assistant") || typeof content !== "string") return null;
+  return { role, content: redactAssistantText(content) };
+}
+
 function allow(identity: string) {
   const now = Date.now();
   for (const [id, entry] of requests) if (entry.expires <= now) requests.delete(id);
@@ -48,15 +64,18 @@ function allow(identity: string) {
   return true;
 }
 
-let handler: ReturnType<typeof createPersonaHandler> | undefined;
-function persona() {
-  const baseUrl = process.env.PERSONA_BASE_URL;
-  const credential = process.env.PERSONA_CREDENTIAL;
-  if (!baseUrl || !credential || process.env.PERSONA_ASSISTANT_READ_ONLY !== "true") return null;
-  return handler ??= createPersonaHandler({
-    baseUrl, credential, defaultEnvironment: "production", allowClientVersionSelection: false,
+let handler: { approval: string; runtime: PersonaRuntime } | undefined;
+function persona(agent: ApprovedPersona) {
+  const approval = JSON.stringify(agent);
+  if (handler?.approval === approval) return handler.runtime;
+  const runtime = createPersonaHandler({
+    baseUrl: agent.baseUrl, credential: agent.credential, allowClientVersionSelection: false,
+    selectVersion: ({ agentId }) => {
+      if (agentId !== agent.agentId) throw new Error("Unapproved Persona agent");
+      return { agentVersion: agent.version };
+    },
     resolveUserFrom: () => scope.getStore()?.identity ?? null,
-    logLevel: "warn",
+    logLevel: "off",
     mode: "production",
     fetch: (input, init) => {
       const signal = scope.getStore()?.signal;
@@ -66,6 +85,8 @@ function persona() {
       });
     },
   });
+  handler = { approval, runtime };
+  return runtime;
 }
 
 async function boundedJson(req: Request, signal: AbortSignal) {
@@ -138,7 +159,8 @@ async function assistant(req: Request, ctx: NextRouteContext, overrides: Assista
   const [, workspaceId, ...path] = segments;
   if (!allowedAssistantPath(req.method, path)) return fail(404, "Assistant operation unavailable.");
   const origin = req.headers.get("origin");
-  if (req.method !== "GET" && origin && origin !== new URL(req.url).origin) return fail(403, "Cross-origin request refused.");
+  const expectedOrigin = process.env.NEXT_PUBLIC_EDGE === "true" ? "https://getcloudpilot.in" : new URL(req.url).origin;
+  if (req.method !== "GET" && origin !== expectedOrigin) return fail(403, "Cross-origin request refused.");
   if (req.headers.get("sec-fetch-site") === "cross-site") return fail(403, "Cross-site request refused.");
 
   const cookie = req.headers.get("cookie");
@@ -168,6 +190,9 @@ async function assistant(req: Request, ctx: NextRouteContext, overrides: Assista
     if ("error" in baseAuthorization) return baseAuthorization.error;
     const identity = assistantExternalIdentity(baseAuthorization.data.userId, workspaceId);
     if (!allow(identity)) return fail(429, "Too many assistant requests. Try again shortly.");
+    const approval = overrides.approval ? overrides.approval() : approvedPersona("dashboard");
+    if (!approval) return fail(503, "The read-only assistant is unavailable.");
+    const agentId = approval.agentId;
 
     const isChat = req.method === "POST" && path.length === 1 && path[0] === "chat";
     const input = req.method === "POST" || req.method === "PATCH"
@@ -182,10 +207,8 @@ async function assistant(req: Request, ctx: NextRouteContext, overrides: Assista
       if ("error" in selection) return selection.error;
       data = selection.data;
     }
-    const agentId = overrides.agentId ?? process.env.PERSONA_ASSISTANT_AGENT_ID;
-    const runtime = Object.hasOwn(overrides, "runtime") ? overrides.runtime ?? null : persona();
-    if (process.env.PERSONA_ASSISTANT_READ_ONLY !== "true" ||
-        !agentId || agentId === process.env.PERSONA_PUBLIC_AGENT_ID || !runtime) {
+    const runtime = Object.hasOwn(overrides, "runtime") ? overrides.runtime ?? null : persona(approval);
+    if (!runtime) {
       return fail(503, "The read-only assistant is unavailable.");
     }
 
@@ -222,13 +245,38 @@ async function assistant(req: Request, ctx: NextRouteContext, overrides: Assista
     });
     const method = req.method as "GET" | "POST" | "PATCH" | "DELETE";
     const requestScope = { identity, signal };
+    const threadId = turn?.threadId ?? (path[0] === "threads" && path.length > 1 ? path[1] : undefined);
+    if (threadId) {
+      const thread = await scope.run(requestScope, () => runtime.GET(
+        new Request(url, { signal }), { params: { persona: ["threads", threadId] } },
+      ));
+      if (!thread.ok) {
+        await thread.body?.cancel().catch(() => undefined);
+        return fail(thread.status >= 500 ? 503 : 404, "Conversation unavailable.");
+      }
+      const result = await thread.json();
+      if (!approvedThread(result, identity, agentId)) return fail(404, "Conversation unavailable.");
+      if (method === "GET" && path.length === 2) return Response.json(result, { headers: privateHeaders });
+    }
     const response = await scope.run(requestScope, () => runtime[method](outbound, { params: { persona: path } }));
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
       return fail(response.status, "The assistant could not complete this request.");
     }
-    const headers = new Headers(response.headers);
-    headers.set("Cache-Control", privateHeaders["Cache-Control"]);
+    if (method === "GET" && path.length === 1 && path[0] === "threads") {
+      const result = await response.json();
+      if (!Array.isArray(result?.items)) return fail(503, "Conversations unavailable.");
+      return Response.json({ ...result, items: result.items.filter((thread: unknown) => approvedThread(thread, identity, agentId)) },
+        { headers: privateHeaders });
+    }
+    if (method === "GET" && path[2] === "messages") {
+      const result = await response.json();
+      if (!Array.isArray(result?.messages)) return fail(503, "Conversation unavailable.");
+      return Response.json({ messages: result.messages.map(textHistory).filter(Boolean) }, { headers: privateHeaders });
+    }
+    if (isChat) return assistantStream(response, new Headers(privateHeaders), signal, reader => scope.run(requestScope, () => reader.read()));
+    const headers = new Headers(privateHeaders);
+    if (response.body) headers.set("Content-Type", "application/json");
     const reader = response.body?.getReader();
     if (!reader) return new Response(null, { status: response.status, headers });
     const abort = () => { void reader.cancel().catch(() => undefined); };

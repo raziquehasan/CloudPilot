@@ -1,39 +1,51 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { createContext, useContext, type ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { usePathname } from "next/navigation";
 import { PersonaProvider } from "@personaai/react";
 import { PersonaChatFab } from "@/components/persona/chat-sdk";
 import { useDashboard } from "./dashboard-provider";
 import { assistantPrompts } from "./assistant-workspace";
+import { discoverPersonaAgent } from "@/lib/persona/discover-agent";
 
-const DEFAULT_AGENT_ID = process.env.NEXT_PUBLIC_PERSONA_AGENT_ID;
+const AssistantAgent = createContext({ id: null as string | null, baseUrl: "", loading: false });
+
+export function useAssistantAgent() {
+  return useContext(AssistantAgent);
+}
 
 export function PersonaAssistantShell({ children }: { children: ReactNode }) {
   const { user, activeWorkspace, switchingWorkspace } = useDashboard();
   const pathname = usePathname();
-  if (!user || !activeWorkspace || switchingWorkspace) return children;
-  const workspaceId = activeWorkspace.id;
+  const workspaceId = activeWorkspace?.id;
+  const baseUrl = workspaceId ? `/api/persona/workspace/${encodeURIComponent(workspaceId)}` : "";
+  const canDiscover = Boolean(user && workspaceId && !switchingWorkspace);
+  const agent = useQuery({
+    queryKey: ["assistant-agent", user?.id, activeWorkspace?.id],
+    enabled: canDiscover,
+    queryFn: ({ signal }) => discoverPersonaAgent(baseUrl, signal),
+    staleTime: 30_000,
+    retry: false,
+  });
+  const agentId = canDiscover && agent.isSuccess ? agent.data : null;
 
   return (
-    <PersonaProvider
-      key={`${user.id}:${workspaceId}`}
-      baseUrl={`/api/persona/workspace/${encodeURIComponent(workspaceId)}`}
-      defaultAgentId={DEFAULT_AGENT_ID}
-      logLevel="warn"
-    >
+    <AssistantAgent.Provider value={{ id: agentId, baseUrl, loading: canDiscover && agent.isPending }}>
       {children}
-      {pathname !== "/dashboard/ai-assistant" && (
-        <PersonaChatFab
-          agentId={DEFAULT_AGENT_ID}
-          context={{ workspaceId }}
-          readOnlyAssistant
-          title="CloudPilot AI"
-          launcherLabel="Open CloudPilot AI assistant"
-          emptyTitle="How can I help with your infrastructure?"
-          starterPrompts={assistantPrompts}
-        />
+      {agentId && pathname !== "/dashboard/ai-assistant" && (
+        <PersonaProvider key={`${user?.id}:${workspaceId}:${agentId}`} baseUrl={baseUrl} defaultAgentId={agentId} logLevel="off">
+          <PersonaChatFab
+            agentId={agentId}
+            context={{ workspaceId }}
+            readOnlyAssistant
+            title="CloudPilot AI"
+            launcherLabel="Open CloudPilot AI assistant"
+            emptyTitle="How can I help with your infrastructure?"
+            starterPrompts={assistantPrompts}
+          />
+        </PersonaProvider>
       )}
-    </PersonaProvider>
+    </AssistantAgent.Provider>
   );
 }
