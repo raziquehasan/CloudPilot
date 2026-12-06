@@ -310,7 +310,7 @@ def persona_policy(directory, release, manifest, signer, signer_digest, approval
           and policy["format"] == "phase6.1-persona-v1" and policy["releaseId"] == release
           and policy["manifestSha256"] == manifest_digest, "persona-release-binding")
     identifiers = {"agentId", "versionId", "projectId", "credentialId"}
-    separate = {"agentId", "projectId", "credentialId", "reviewReference"}
+    separate = {"agentId", "credentialId", "reviewReference"}
     for entry_audience in ("dashboard", "public"):
         entry = policy[entry_audience]
         if entry is None:

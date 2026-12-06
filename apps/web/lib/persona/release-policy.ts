@@ -83,9 +83,9 @@ export function parsePersonaApproval(bytes: Buffer): PersonaApproval {
     }
   }
   const { dashboard, public: guest } = policy;
-  if (dashboard && guest && [dashboard.agentId === guest.agentId, dashboard.projectId === guest.projectId,
+  if (dashboard && guest && [dashboard.agentId === guest.agentId,
       dashboard.credentialId === guest.credentialId, dashboard.reviewReference === guest.reviewReference].some(Boolean)) {
-    throw new Error("Persona approvals must use separate agents, projects, credentials and reviews");
+    throw new Error("Persona approvals must use separate agents, credentials and reviews");
   }
   return policy;
 }

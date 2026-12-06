@@ -306,3 +306,91 @@ test("Redis URL requires dedicated isolated credentials", async () => {
     assert.equal(approvedRedisUrl(url), false);
   }
 });
+
+test("shared project permits distinct audience agents and credentials", () => {
+  const dashboard = reviewPersonaAgent(
+    plan, agent, version, deploy, scope, principal, auditor
+  );
+  const guest = {
+    ...dashboard,
+    agentId: "public-agent",
+    versionId: "public-version",
+    credentialId: "public-invocation-key",
+    reviewReference: "public.review",
+  };
+  const policy: PersonaApproval = {
+    format: "phase6.1-persona-v1",
+    releaseId,
+    manifestSha256: "b".repeat(64),
+    dashboard,
+    public: guest,
+  };
+  const parse = () =>
+    parsePersonaApproval(Buffer.from(JSON.stringify(policy)));
+
+  assert.deepEqual(parse(), policy);
+
+  for (const field of ["agentId", "credentialId"] as const) {
+    policy.public = { ...guest, [field]: dashboard[field] };
+    assert.throws(parse);
+  }
+});
+
+
+test("restricted DeepAgents chat accepts compatible deployed metadata", () => {
+  const compatible: Record<string, unknown> = {
+    ...snapshot,
+    harness: "deepagents",
+    harnessConfig: {},
+    voiceConfig: {
+      engine: "default",
+      voiceModel: "fixture",
+      voiceName: "fixture",
+      telephonyEnabled: false,
+    },
+    interruptOn: {
+      delete_file: true,
+      edit_file: true,
+      write_file: true,
+    },
+    builtinTools: [],
+    restApiTools: [],
+    storeMounts: [],
+  };
+
+  delete compatible.webSearchEnabled;
+
+  for (const audience of ["dashboard", "public"] as const) {
+    const reviewed = reviewPersonaAgent(
+      plan,
+      { ...agent, visibility: audience === "public" ? "public" : "private" },
+      { ...version, snapshot: compatible },
+      deploy, scope, principal, auditor, audience,
+    );
+    assert.match(reviewed.snapshotSha256, /^[a-f0-9]{64}$/);
+  }
+
+  for (const extra of [
+    { harness: "unknown" },
+    { harnessConfig: { tools: ["shell"] } },
+    { sandboxEnabled: true },
+    { webSearchEnabled: true },
+    { memoryEnabled: true },
+    { frontendToolsEnabled: true },
+    { imageInputEnabled: true },
+    { builtinTools: ["web_search"] },
+    { mcps: ["external-server"] },
+    { storeMounts: ["shared-storage"] },
+    { restApiTools: ["deployment-api"] },
+    { interruptOn: { write_file: false } },
+    { interruptOn: { command: true } },
+    { voiceConfig: { telephonyEnabled: true } },
+    { unexpectedCapability: true },
+  ]) {
+    assert.throws(() => reviewPersonaAgent(
+      plan, agent,
+      { ...version, snapshot: { ...compatible, ...extra } },
+      deploy, scope, principal, auditor,
+    ));
+  }
+});
