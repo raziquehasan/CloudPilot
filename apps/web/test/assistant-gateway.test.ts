@@ -15,7 +15,9 @@ const approved = {
   credential: "private-key.fixture", snapshotSha256: "f".repeat(64),
   baseUrl: "https://persona.example.test", reviewReference: "fixture-review",
 };
-const origin = "https://cloudpilot.test";
+const origin = process.env.NEXT_PUBLIC_EDGE === "true"
+  ? "https://getcloudpilot.in"
+  : "https://cloudpilot.test";
 const contextData = { workspaceId, userId, evidence: { deployments: [], logs: null } };
 
 function request(path: string[], init: RequestInit = {}) {
