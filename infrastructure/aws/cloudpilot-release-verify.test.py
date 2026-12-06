@@ -28,6 +28,121 @@ evidence = load("cloudpilot-release-evidence")
 
 
 class VerificationTests(unittest.TestCase):
+
+    @unittest.skipUnless(
+        getattr(os, "geteuid", lambda: -1)() == 0,
+        "requires disposable Linux root"
+    )
+    def test_persona_signed_policy_and_audience_isolation(self):
+        release = "a" * 40 + "-5-1"
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            directory = root / "approval"
+            directory.mkdir(mode=0o700)
+
+            manifest = root / "manifest.json"
+            manifest.write_text("{}")
+
+            key = root / "fixture.key"
+            pub = root / "fixture.pub"
+
+            verify.command([
+                "openssl", "genpkey", "-algorithm", "RSA",
+                "-out", str(key)
+            ])
+            verify.command([
+                "openssl", "pkey", "-in", str(key),
+                "-pubout", "-out", str(pub)
+            ])
+
+            signer_digest = hashlib.sha256(
+                pub.read_bytes()
+            ).hexdigest()
+
+            def agent(name):
+                return {
+                    "agentId": name + "-agent",
+                    "versionId": name + "-version",
+                    "projectId": name + "-project",
+                    "credentialId": name + "-credential",
+                    "version": 1,
+                    "snapshotSha256": "b" * 64,
+                    "baseUrl": "https://persona.example.test",
+                    "reviewReference": name + "-review",
+                }
+
+            policy = {
+                "format": "phase6.1-persona-v1",
+                "releaseId": release,
+                "manifestSha256": hashlib.sha256(
+                    manifest.read_bytes()
+                ).hexdigest(),
+                "dashboard": agent("dashboard"),
+                "public": agent("public"),
+            }
+
+            policy_file = directory / "policy.json"
+            signature = directory / "policy.sig"
+
+            def sign():
+                policy_file.write_text(json.dumps(policy))
+                policy_file.chmod(0o600)
+                verify.command([
+                    "openssl", "dgst", "-sha256",
+                    "-sign", str(key),
+                    "-out", str(signature),
+                    str(policy_file)
+                ])
+                signature.chmod(0o600)
+                return hashlib.sha256(
+                    policy_file.read_bytes()
+                ).hexdigest()
+
+            def approve(digest, audience="dashboard",
+                        signer=signer_digest, target=release):
+                return verify.persona_policy(
+                    directory, target, manifest, pub,
+                    signer, digest, audience
+                )
+
+            digest = sign()
+
+            self.assertEqual(
+                approve(digest)["audience"], "dashboard"
+            )
+            self.assertEqual(
+                approve(digest, "public")["audience"], "public"
+            )
+
+            with self.assertRaisesRegex(
+                verify.Refusal, "persona-approval-digest"
+            ):
+                approve("0" * 64)
+
+            with self.assertRaisesRegex(
+                verify.Refusal, "persona-policy-signature"
+            ):
+                approve(digest, signer="0" * 64)
+
+            with self.assertRaisesRegex(
+                verify.Refusal, "persona-release-binding"
+            ):
+                approve(digest, target="c" * 40 + "-5-1")
+
+            policy["public"] = dict(policy["dashboard"])
+            with self.assertRaisesRegex(
+                verify.Refusal, "persona-approval-isolation"
+            ):
+                approve(sign())
+
+            policy["public"] = None
+            with self.assertRaisesRegex(
+                verify.Refusal, "persona-audience-unapproved"
+            ):
+                approve(sign(), "public")
+
+
     def test_console_build_requires_the_explicit_commit_https_and_versioned_cdn(self):
         commit = "a" * 40
         release = f"{commit}-5-1"

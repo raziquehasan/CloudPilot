@@ -193,6 +193,110 @@ redis ACL SETUSER fixture_app on '>fixture-app' '~rehearsal:*' '+@all' >/dev/nul
 redis ACL SETUSER fixture_producer on '>fixture-producer' '~rehearsal:*' '+@all' >/dev/null
 redis ACL SETUSER fixture_observer on '>fixture-observer' '~rehearsal:*' \
   +auth +hello +ping +acl\|whoami +select +role +multi +exec +exists +llen +zcard >/dev/null
+
+# Public Persona Redis isolation (disposable rehearsal only).
+redis ACL SETUSER fixture_persona reset on \
+  '>fixture-persona' \
+  '~cloudpilot:persona:public:*' \
+  -@all +auth +hello +ping +info +select \
+  +client\|setinfo +client\|setname \
+  +get +set +incr +expire +eval >/dev/null
+
+persona_redis() {
+  REDISCLI_AUTH=fixture-persona redis-cli \
+    -p 56379 --user fixture_persona --raw "$@"
+}
+
+persona_rate="cloudpilot:persona:public:rate:fixture"
+persona_thread="cloudpilot:persona:public:thread:fixture"
+
+[[ $(persona_redis PING) == PONG ]]
+
+[[ $(persona_redis SET "$persona_thread" fixture EX 86400 NX) == OK ]]
+[[ $(persona_redis GET "$persona_thread") == fixture ]]
+
+persona_lua='local n=redis.call("INCR",KEYS[1]); if n==1 then redis.call("EXPIRE",KEYS[1],ARGV[1]) end; return n'
+
+for expected in $(seq 1 21); do
+  [[ $(persona_redis EVAL "$persona_lua" 1 "$persona_rate" 60) == "$expected" ]]
+done
+
+ttl=$(redis TTL "$persona_rate")
+[[ $ttl -gt 0 && $ttl -le 60 ]]
+
+# Refuse access to deployment queues and unrelated namespaces.
+[[ $(persona_redis GET rehearsal:private 2>&1) == *NOPERM* ]]
+[[ $(persona_redis SET rehearsal:private forbidden 2>&1) == *NOPERM* ]]
+[[ $(persona_redis EVAL 'return redis.call("GET",KEYS[1])' 1 rehearsal:private 2>&1) == *NOPERM* ]]
+
+# Refuse administrative and broad enumeration commands.
+[[ $(persona_redis KEYS '*' 2>&1) == *NOPERM* ]]
+[[ $(persona_redis FLUSHDB 2>&1) == *NOPERM* ]]
+[[ $(persona_redis CONFIG GET '*' 2>&1) == *NOPERM* ]]
+[[ $(persona_redis ACL LIST 2>&1) == *NOPERM* ]]
+
+
+# Verify the same ACL gate used by production activation.
+persona_acl_dir=$(mktemp -d)
+chmod 0700 "$persona_acl_dir"
+
+printf '%s\n' \
+  'redis://fixture_persona:fixture-persona@127.0.0.1:56379/0' \
+  >"$persona_acl_dir/public.redis"
+
+printf '%s\n' \
+  'redis://fixture_admin:fixture-redis-admin@127.0.0.1:56379/0' \
+  >"$persona_acl_dir/public.redis-admin"
+
+chmod 0600 "$persona_acl_dir/"*
+
+persona_acl_verifier="$(dirname "$(realpath "${BASH_SOURCE[0]}")")/cloudpilot-persona-redis-acl.py"
+
+verify_persona_acl() {
+  python3 -I "$persona_acl_verifier" \
+    "$persona_acl_dir/public.redis" \
+    "$persona_acl_dir/public.redis-admin"
+}
+
+# Expected restricted policy must pass.
+verify_persona_acl
+
+# Excessive command permissions must fail.
+redis ACL SETUSER fixture_persona +flushdb >/dev/null
+if verify_persona_acl; then
+  echo "FAIL: Excessive Redis permissions accepted" >&2
+  exit 1
+fi
+redis ACL SETUSER fixture_persona -flushdb >/dev/null
+
+# Unrelated key access must fail.
+redis ACL SETUSER fixture_persona '~rehearsal:*' >/dev/null
+if verify_persona_acl; then
+  echo "FAIL: Unrelated Redis namespace accepted" >&2
+  exit 1
+fi
+
+# Restore exact restricted fixture policy.
+redis ACL SETUSER fixture_persona reset on \
+  '>fixture-persona' \
+  '~cloudpilot:persona:public:*' \
+  -@all +auth +hello +ping +info +select \
+  +client\|setinfo +client\|setname \
+  +get +set +incr +expire +eval >/dev/null
+
+verify_persona_acl
+
+rm -f "$persona_acl_dir/public.redis" \
+      "$persona_acl_dir/public.redis-admin"
+rmdir "$persona_acl_dir"
+
+printf '%s\n' 'PASS: Persona ACL activation gate regression'
+
+redis DEL "$persona_rate" "$persona_thread" >/dev/null
+redis ACL DELUSER fixture_persona >/dev/null
+
+printf '%s\n' 'PASS: Public Persona Redis ACL isolation'
+
 for queue in deployment build runtime rollback diagnostic; do
   redis HSET "rehearsal:$queue:meta" opts.maxLenEvents 10000 >/dev/null
 done

@@ -8,11 +8,12 @@ import { DashboardTopbar } from "@/components/dashboard/topbar";
 import { AssistantFrame, AssistantWelcome, assistantPrompts } from "@/components/dashboard/assistant-workspace";
 import { PersonaChatView } from "@/components/persona/chat-sdk";
 import { apiFetch } from "@/lib/api";
+import { useAssistantAgent } from "@/components/dashboard/persona-assistant-shell";
+import { PersonaProvider } from "@personaai/react";
 
-const DEFAULT_AGENT_ID = process.env.NEXT_PUBLIC_PERSONA_AGENT_ID;
 const selectClass = "min-w-0 flex-1 bg-transparent py-1 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-blue-500 [&>option]:bg-background";
 
-function ScopedAssistant({ workspaceId, userId }: { workspaceId: string; userId: string }) {
+function ScopedAssistant({ workspaceId, userId, agentId }: { workspaceId: string; userId: string; agentId: string }) {
   const [projectId, setProjectId] = React.useState("");
   const [deploymentId, setDeploymentId] = React.useState("");
   const [includeInfrastructure, setIncludeInfrastructure] = React.useState(false);
@@ -93,7 +94,7 @@ function ScopedAssistant({ workspaceId, userId }: { workspaceId: string; userId:
       </div>
       <div className="min-h-0 flex-1">
         <PersonaChatView
-          agentId={DEFAULT_AGENT_ID}
+          agentId={agentId}
           title="Conversations"
           context={context}
           readOnlyAssistant
@@ -111,6 +112,7 @@ function ScopedAssistant({ workspaceId, userId }: { workspaceId: string; userId:
 
 export default function AiAssistantPage() {
   const { user, activeWorkspace, switchingWorkspace } = useDashboard();
+  const agent = useAssistantAgent();
   return (
     <>
       <DashboardTopbar breadcrumb="AI Assistant" />
@@ -120,8 +122,17 @@ export default function AiAssistantPage() {
             {switchingWorkspace ? "Switching workspaces…" : "Choose an active workspace to use the assistant."}
           </div>
         </AssistantFrame>
+      ) : !agent.id ? (
+        <AssistantFrame>
+          <div className="grid flex-1 place-content-center px-4 text-center text-sm text-muted-foreground" role="status">
+            {agent.loading ? "Checking assistant availability…" : "The AI assistant is unavailable for this release."}
+          </div>
+        </AssistantFrame>
       ) : (
-        <ScopedAssistant key={`${user.id}:${activeWorkspace.id}`} userId={user.id} workspaceId={activeWorkspace.id} />
+        <PersonaProvider key={`${user.id}:${activeWorkspace.id}:${agent.id}`}
+          baseUrl={agent.baseUrl} defaultAgentId={agent.id} logLevel="off">
+          <ScopedAssistant userId={user.id} workspaceId={activeWorkspace.id} agentId={agent.id} />
+        </PersonaProvider>
       )}
     </>
   );

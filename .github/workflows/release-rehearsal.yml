@@ -17,6 +17,19 @@ on:
       - infrastructure/aws/cloudpilot-release*
       - infrastructure/aws/workload-hosting/**
       - infrastructure/nginx/workload-site.conf.template
+      - infrastructure/nginx/*persona*
+      - infrastructure/aws/cloudpilot-persona-activation.sh
+      - infrastructure/aws/cloudpilot-persona-redis-acl.py
+      - infrastructure/nginx/access-restricted.conf
+      - infrastructure/nginx/test-routing.py
+      - apps/web/lib/assistant-gateway.ts
+      - apps/web/lib/assistant-policy.ts
+      - apps/web/test/*assistant*.test.ts
+      - apps/web/test/persona-release.test.ts
+      - apps/web/scripts/review-persona-agent.mts
+      - docs/ai-assistant.md
+      - apps/web/lib/persona/**
+      - apps/web/app/api/persona/**
 
 permissions:
   contents: read

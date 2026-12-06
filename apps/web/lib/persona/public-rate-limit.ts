@@ -1,30 +1,5 @@
-import Redis from "ioredis";
 import { createHash } from "node:crypto";
-
-let redis: Redis | undefined;
-
-function getRedis(): Redis {
-  const url = process.env.PERSONA_PUBLIC_REDIS_URL;
-
-  if (!url) {
-    throw new Error("Public chat Redis is not configured");
-  }
-
-  if (!redis) {
-    redis = new Redis(url, {
-      lazyConnect: true,
-      enableOfflineQueue: false,
-      maxRetriesPerRequest: 0,
-      connectTimeout: 2000,
-      commandTimeout: 2000,
-      retryStrategy: attempt => Math.min(attempt * 250, 3000),
-    });
-
-    redis.on("error", () => {});
-  }
-
-  return redis;
-}
+import { publicRedis } from "./public-redis";
 
 const RATE_LIMIT_SCRIPT = `
 local count = redis.call("INCR", KEYS[1])
@@ -35,18 +10,10 @@ return count
 `;
 
 export async function checkPublicRateLimit(
-  identity: string
+  url: string, identity: string
 ): Promise<"allowed" | "limited" | "unavailable"> {
   try {
-    const client = getRedis();
-
-    if (client.status === "wait") {
-      await client.connect();
-    }
-
-    if (client.status !== "ready") {
-      return "unavailable";
-    }
+    const client = await publicRedis(url);
 
     const hash = createHash("sha256")
       .update(identity)

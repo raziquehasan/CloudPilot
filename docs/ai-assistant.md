@@ -6,13 +6,83 @@ The dashboard assistant uses the existing Persona React SDK and streaming runtim
 
 From the repository root, run `npm ci` and `npm run dev -w web`. Open `/assistant-preview` on the local Next.js origin. The page uses sample evidence and a simulated stream, and is available only with the development server. It requires no Docker, PostgreSQL, Redis, AWS, or Persona connection. The dashboard still uses normal CloudPilot authentication.
 
-## Authenticated environment prerequisites
+## Production activation (Phase 6.1)
 
-- Set `PERSONA_BASE_URL` and `PERSONA_CREDENTIAL` as server-only configuration. Use a dedicated Persona production agent with every hosted tool, integration, shell, write action, and external connector disabled. Use a credential scoped to the assistant's Persona environment where supported.
-- Set the server-only `PERSONA_ASSISTANT_AGENT_ID` and the frontend build variable `NEXT_PUBLIC_PERSONA_AGENT_ID` to that dedicated agent. The public guest agent must use a different ID. The gateway reconstructs each outbound body with the server-selected ID. Set `PERSONA_ASSISTANT_READ_ONLY=true` after reviewing the dedicated agent's published configuration.
-- Set `API_INTERNAL_URL` to the trusted CloudPilot API origin. Existing authorized infrastructure inventory must be available for the optional health summary. The assistant works with project evidence when that inventory is disabled, unavailable, or outside the member's role.
-- **Deployment proof obligation:** the gateway cannot inspect or enforce hosted Persona tool configuration. An authorized operator must verify the published agent has no tools, integrations, shell, write action, or external connector before setting the server-side enable flag. The API allowlist rejects unsupported routes (including resume), and the chat body is rebuilt from bounded messages, the server-selected agent, and server-authorized evidence; this is not a substitute for verifying the hosted agent.
-- Verify with two sandbox workspace memberships and a dedicated Persona sandbox before enabling the feature. Confirm list, direct thread lookup, messages, rename, delete, and chat reject a foreign thread ID across both users and workspaces. Confirm revoked and switched sessions fail and that the published agent cannot perform writes. An absent provider configuration keeps the authenticated assistant unavailable. No live Persona or AWS calls are made by the automated tests.
+Both dashboard and public assistants are disabled by default.
+
+Production activation requires:
+
+- An immutable, signed CloudPilot console release.
+- A signed Persona approval bound to the exact release ID and manifest digest.
+- A reviewed private Persona project agent with an exact production version.
+- A dedicated invocation-only credential.
+- No hosted tools, integrations, connectors, memory, sandbox or frontend tools.
+- Separate agents, projects, credentials and review references for dashboard and public audiences.
+- Root-owned protected policy and credential files.
+- Explicit operator approval before activation.
+
+The legacy PERSONA_ASSISTANT_READ_ONLY environment flag is not an activation mechanism.
+
+The activation toolkit verifies the running web release and signed policy before publishing an audience-specific receipt. The gateway checks this receipt on each request.
+
+## Public assistant isolation
+
+Public chat requires a separately reviewed agent, signed guest sessions and dedicated Redis access.
+
+Redis permissions must be restricted to the public assistant key namespace and required commands. Redis ACL isolation must be verified before public activation.
+
+The dedicated Redis account must:
+
+- Use a non-default username and password.
+- Access only `cloudpilot:persona:public:*` keys.
+- Use database zero.
+- Permit only required connection, thread storage and rate-limiting commands.
+- Deny deployment queue access and unrelated key namespaces.
+- Deny administrative, destructive and broad enumeration commands.
+
+An authorized Redis administrator must inspect the complete account policy, including ACL selectors, and verify permissions using ACL DRYRUN before activation. Never grant administrative permissions to the Persona application account.
+
+Do not execute destructive commands against production Redis to test permissions. Repeat the review whenever the Redis endpoint, credentials or ACL policy changes.
+
+Public rate limiting uses atomic Redis operations. Storage failures deny requests rather than bypassing limits.
+
+## Redis activation verifier
+
+Public activation requires Redis 7 or later and a compatible redis-cli.
+
+The root-owned activation secrets directory must contain public.redis
+and public.redis-admin, both with mode 0600.
+
+The verifier currently supports numeric loopback Redis endpoints only.
+Both credentials must target the same endpoint using separate usernames.
+
+The administrator credential is never installed into the web runtime.
+Verification uses authentication, ACL GETUSER and ACL DRYRUN without
+modifying Redis data or configuration.
+
+Disable public activation before changing Redis credentials or ACL rules.
+Repeat verification before reactivation. Activation-time verification
+does not continuously detect subsequent ACL changes.
+
+## Rollback
+
+Use the approved release toolkit to disable the selected audience.
+
+Disabling removes its activation receipt and blocks new requests without restarting CloudPilot services.
+
+Already running requests may continue until completion or their request deadline. Credential revocation is a separate operator action.
+
+Do not modify signed release artifacts, database state, deployment admission or workload routing to activate Persona.
+
+Production activation remains prohibited until the release rehearsal and live agent review succeed.
+
+## Live dashboard verification
+
+Verify API_INTERNAL_URL points to the approved internal CloudPilot API.
+
+Before enabling the dashboard assistant for normal use, verify authenticated access, workspace membership enforcement, cross-workspace thread rejection and authorized deployment evidence using controlled test accounts.
+
+Local mocked tests do not replace live isolation verification.
 
 ## Evidence and limits
 

@@ -20,6 +20,13 @@ class Candidate(BaseHTTPRequestHandler):
         assert self.headers["X-Forwarded-Proto"] == "https"
         assert self.headers["X-Forwarded-For"] == "127.0.0.1"
         if self.server.server_port == 3101:
+            if path == "/api/persona/public/agents":
+                assert self.headers.get("Authorization") is None
+                assert self.headers.get("Cookie") == "cloudpilot_public_guest=fixture-guest"
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"public discovery")
+                return
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b"candidate web")
@@ -38,6 +45,15 @@ class Candidate(BaseHTTPRequestHandler):
             self.send_response(200)
             self.end_headers()
             self.wfile.write(self.path.encode("ascii"))
+
+    def do_POST(self):
+        assert self.server.server_port == 3101 and self.path in ("/api/persona/public/chat", "/api/persona/public/threads")
+        assert self.headers.get("Cookie") == "cloudpilot_public_guest=fixture-guest"
+        assert self.headers.get("Authorization") is None
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(b"data: fixture\n\n")
 
     def log_message(self, *_args):
         pass
@@ -68,22 +84,24 @@ def main(archive_path):
             return (templates / name).read_text().replace("/etc/nginx/cloudpilot/landing-headers.conf", str(site / "landing-headers.conf")) \
                 .replace("/etc/nginx/cloudpilot/", f"{root}/")
 
-        for name in ("access-closed.conf", "access-restricted.conf", "console-proxy.conf", "console-allowlist.conf"):
+        for name in ("access-closed.conf", "access-restricted.conf", "console-proxy.conf", "console-allowlist.conf",
+                     "persona-public-proxy.conf"):
             (root / name).write_text(read_template(name))
         vhost = (read_template("cloudpilot-site.conf").replace("listen 443 ssl", f"listen 127.0.0.1:{port} ssl")
                  .replace("/srv/cloudpilot/landing/current", str(site))
                  .replace("/etc/letsencrypt/live/getcloudpilot.in/fullchain.pem", str(root / "cert.pem"))
                  .replace("/etc/letsencrypt/live/getcloudpilot.in/privkey.pem", str(root / "key.pem")))
 
-        def request(path, status, **headers):
+        def request(path, status, method="GET", **headers):
             with closing(HTTPSConnection("getcloudpilot.in", port, context=tls, timeout=5)) as conn:
                 conn._create_connection = lambda _address, *args: socket.create_connection(("127.0.0.1", port), *args)
-                conn.request("GET", path, headers={"Host": "getcloudpilot.in", **headers})
+                conn.request(method, path, headers={"Host": "getcloudpilot.in", **headers})
                 response = conn.getresponse()
                 assert response.status == status, (path, response.status, status)
                 return response.headers, response.read()
 
-        blocked = ("/api/persona/public", "/api/persona/public/chat", "/health", "/metrics", "/api/v1/health/ready")
+        blocked = ("/api/persona/public", "/api/persona/public/chat", "/api/persona/public/threads/other",
+                   "/api/persona/agents", "/api/persona/architect", "/health", "/metrics", "/api/v1/health/ready")
         for mode in ("closed", "restricted", "denied"):
             include = "closed" if mode == "closed" else "restricted"
             if mode == "denied":
@@ -103,15 +121,22 @@ def main(archive_path):
                         except OSError:
                             assert nginx.poll() is None
                             time.sleep(0.1)
-                    assert "'sha256-" in request("/", 200)[0]["Content-Security-Policy"]
+                    csp = request("/", 200)[0]["Content-Security-Policy"]
+                    assert "'sha256-" in csp and "connect-src 'self';" in csp
                     for path in blocked:
                         request(path, 404)
+                    workspace_path = "/api/persona/workspace/fixture/agents"
                     if mode == "closed":
+                        request("/api/persona/public/agents", 404)
+                        request("/api/persona/public/chat", 404, method="POST")
+                        request(workspace_path, 404)
                         for path in ("/login", "/signup"):
                             request(path, 503)
                         for path in ("/dashboard", "/api/v1/auth/github/start", "/socket.io/"):
                             request(path, 404)
                     elif mode == "restricted":
+                        request(workspace_path, 401)
+                        request(workspace_path, 200, Cookie="__Host-cloudpilot_session=fixture")
                         assert request("/dashboard", 302)[0]["Location"].endswith("/login")
                         assert request("/dashboard/projects", 200, Cookie="__Host-cloudpilot_session=fixture")[1] == b"candidate web"
                         request("/dashboard/projects", 429, Cookie="__Host-cloudpilot_session=throttled")
@@ -124,8 +149,18 @@ def main(archive_path):
                             assert request(path, 200)[1] == path.encode("ascii")
                         request("/socket.io/", 101, Upgrade="websocket", Connection="Upgrade")
                     else:
+                        request(workspace_path, 403)
                         for path in ("/login", "/dashboard", "/api/v1/auth/github/start", "/socket.io/"):
                             request(path, 403)
+                    if mode != "closed":
+                        guest = {"Cookie": "__Host-cloudpilot_session=fixture; cloudpilot_public_guest=fixture-guest",
+                                 "Authorization": "Bearer dashboard-fixture"}
+                        headers, body = request("/api/persona/public/agents", 200, **guest)
+                        assert headers["Cache-Control"] == "no-store" and body == b"public discovery"
+                        for path in ("/api/persona/public/chat", "/api/persona/public/threads"):
+                            headers, body = request(path, 200, method="POST", **guest)
+                            assert headers["Content-Type"] == "text/event-stream" and b"data: fixture" in body
+                            request(path + "/", 404, method="POST", **guest)
                 finally:
                     nginx.terminate()
                     nginx.wait(timeout=5)

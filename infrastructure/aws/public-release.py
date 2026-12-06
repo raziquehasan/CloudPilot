@@ -108,7 +108,7 @@ def landing_policy(index, assets, release):
     require(landing.hashes, "Missing inline script hashes for the landing")
     policy = (f"default-src 'none'; script-src {CDN} {' '.join(sorted(landing.hashes))}; "
               f"style-src {CDN} 'unsafe-inline'; img-src 'self' {CDN} data:; font-src {CDN}; "
-              "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+              "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
     return f'add_header Content-Security-Policy "{policy}" always;'
 
 

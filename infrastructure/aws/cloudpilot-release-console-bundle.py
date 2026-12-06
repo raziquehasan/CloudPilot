@@ -25,6 +25,7 @@ TOOLKIT = (
     "infrastructure/nginx/access-restricted.conf",
     "infrastructure/nginx/console-proxy.conf",
     "infrastructure/nginx/console-allowlist.conf",
+    "infrastructure/nginx/persona-public-proxy.conf",
     "infrastructure/aws/startup-readiness/readiness.mjs",
     "infrastructure/aws/workload-security/apply-metadata-firewall.sh",
     "infrastructure/aws/workload-security/cloudpilot-metadata-early.service",
@@ -38,6 +39,9 @@ PHASE6_TOOLKIT = (
     "infrastructure/nginx/workload-site.conf.template",
     "docs/phase-6-workload-release.md",
     "docs/phase-6-migration-recovery.md",
+    "infrastructure/aws/cloudpilot-persona-activation.sh",
+    "infrastructure/aws/cloudpilot-persona-redis-acl.py",
+    "docs/ai-assistant.md",
 )
 ARCHIVES = ("application.tar.gz", "toolkit.tar.gz", "landing-assets.tar.gz")
 MEMBERS = {*ARCHIVES, "receipt.json", "provenance.json", "manifest.json"}
