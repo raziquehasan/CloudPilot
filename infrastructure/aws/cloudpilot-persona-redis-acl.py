@@ -41,7 +41,7 @@ def secret(path):
     return path.read_text(encoding="ascii").strip()
 
 
-def connection(value):
+def connection(value, *, allow_default=False):
     url = urlsplit(value)
 
     require(
@@ -49,7 +49,7 @@ def connection(value):
         and url.hostname in {"127.0.0.1", "::1"}
         and url.username
         and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", url.username)
-        and url.username.lower() != "default"
+        and (allow_default or url.username.lower() != "default")
         and url.password
         and url.path in {"", "/", "/0"}
         and "?" not in value
@@ -156,7 +156,7 @@ def main():
     require(len(sys.argv) == 3)
 
     application = connection(secret(sys.argv[1]))
-    administrator = connection(secret(sys.argv[2]))
+    administrator = connection(secret(sys.argv[2]), allow_default=True)
 
     verify_acl(application, administrator)
 
