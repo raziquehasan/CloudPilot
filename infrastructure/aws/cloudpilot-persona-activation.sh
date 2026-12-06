@@ -64,7 +64,17 @@ done
 [[ $(<"$inputs/signing.sha256") == "$pin" && $(<"$inputs/console-release-id") == "$release" ]]
 
 step=running-web
-unit=cloudpilot-web.service
+unit="${CLOUDPILOT_PERSONA_WEB_UNIT:-cloudpilot-web.service}"
+
+case "$unit" in
+  cloudpilot-web.service|cloudpilot-web-candidate.service)
+    ;;
+  *)
+    false
+    ;;
+esac
+
+[[ $(systemctl show "$unit" -p ActiveState --value) == active ]]
 [[ $(systemctl show "$unit" -p User --value) == cloudpilot-web &&
    $(systemctl show "$unit" -p Group --value) == cloudpilot-web ]]
 pid=$(systemctl show "$unit" -p MainPID --value)
