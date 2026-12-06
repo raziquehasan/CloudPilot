@@ -130,9 +130,28 @@ class VerificationTests(unittest.TestCase):
             ):
                 approve(digest, target="c" * 40 + "-5-1")
 
+            # A copied approval has the wrong audience reference.
             policy["public"] = dict(policy["dashboard"])
             with self.assertRaisesRegex(
-                verify.Refusal, "persona-approval-isolation"
+                verify.Refusal, "persona-agent-approval"
+            ):
+                approve(sign())
+
+            # Valid audience references must not bypass isolation.
+            for field in ("agentId", "projectId", "credentialId"):
+                with self.subTest(shared_field=field):
+                    policy["public"] = agent("public")
+                    policy["public"][field] = policy["dashboard"][field]
+                    with self.assertRaisesRegex(
+                        verify.Refusal, "persona-approval-isolation"
+                    ):
+                        approve(sign())
+
+            # Empty audience reference suffix must also be refused.
+            policy["public"] = agent("public")
+            policy["public"]["reviewReference"] = "public."
+            with self.assertRaisesRegex(
+                verify.Refusal, "persona-agent-approval"
             ):
                 approve(sign())
 
