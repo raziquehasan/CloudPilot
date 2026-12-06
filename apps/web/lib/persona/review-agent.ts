@@ -6,8 +6,47 @@ const attachments = ["builtinTools", "skills", "mcps", "restApiTools", "restApiT
   "knowledgeBases", "storeMounts", "tools", "subagents", "integrations", "connectors"];
 const reviewedFields = new Set([
   ...disabled, ...attachments, "interruptOn", "agentType", "name", "description",
-  "systemPrompt", "providerId", "modelName",
+  "systemPrompt", "providerId", "modelName", "harness", "harnessConfig", "voiceConfig",
 ]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function restrictedChatConfiguration(snapshot: Record<string, unknown>): boolean {
+  const deepAgents = snapshot.harness === "deepagents";
+
+  if ("harness" in snapshot && !deepAgents) return false;
+
+  if ("harnessConfig" in snapshot &&
+      (!deepAgents || !isRecord(snapshot.harnessConfig) ||
+       Object.keys(snapshot.harnessConfig).length !== 0)) return false;
+
+  if ("voiceConfig" in snapshot) {
+    if (!deepAgents || !isRecord(snapshot.voiceConfig)) return false;
+    const voiceFields = new Set([
+      "engine", "voiceModel", "voiceName", "temperature",
+      "turnDetection", "modalities", "telephonyEnabled",
+    ]);
+    if (Object.keys(snapshot.voiceConfig).some(key => !voiceFields.has(key))) return false;
+    if (snapshot.voiceConfig.telephonyEnabled !== undefined &&
+        snapshot.voiceConfig.telephonyEnabled !== false) return false;
+  }
+
+  if ("interruptOn" in snapshot) {
+    if (!isRecord(snapshot.interruptOn)) return false;
+    const allowed = new Set(["delete_file", "edit_file", "write_file"]);
+    if (Object.entries(snapshot.interruptOn).some(
+      ([key, value]) => !deepAgents || !allowed.has(key) || value !== true
+    )) return false;
+  }
+
+  return disabled.every(key =>
+    snapshot[key] === false ||
+    (deepAgents && key === "webSearchEnabled" &&
+     !Object.prototype.hasOwnProperty.call(snapshot, key))
+  );
+}
 
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
@@ -57,12 +96,10 @@ export function reviewPersonaAgent(
   }
   const snapshot = version.snapshot;
   if (!snapshot || snapshot.agentType !== "chat" ||
-      disabled.some(key => snapshot[key] !== false) ||
+      !restrictedChatConfiguration(snapshot) ||
       attachments.some(key => key in snapshot && (!Array.isArray(snapshot[key]) || snapshot[key].length !== 0)) ||
-      ("interruptOn" in snapshot && (!snapshot.interruptOn || typeof snapshot.interruptOn !== "object" || Array.isArray(snapshot.interruptOn) ||
-        Object.keys(snapshot.interruptOn).length !== 0)) ||
       Object.keys(snapshot).some(key => !reviewedFields.has(key))) {
-    throw new Error("Persona snapshot is not a verified tool-free chat agent");
+    throw new Error("Persona snapshot is outside the restricted chat configuration");
   }
   return { ...expected, reviewReference: `${audience}.${expected.reviewReference}`, snapshotSha256: createHash("sha256").update(canonical(snapshot)).digest("hex") };
 }

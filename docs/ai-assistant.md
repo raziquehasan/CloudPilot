@@ -99,3 +99,24 @@ The gateway applies a 96 KB request ceiling, a 12-message transcript window with
 ## Verification
 
 Run `npm test -w @cloudpilot/api` for API evidence and HTTP authorization tests, `npm run test:assistant -w web` for gateway allowlist/redaction/rate/deadline/stream tests, and `npm run typecheck -w @cloudpilot/api` plus `npm run typecheck -w web` for TypeScript validation. CI runs both test commands and the production frontend build.
+
+
+### Restricted DeepAgents compatibility
+
+The public and dashboard agents may share a Persona project as an
+explicitly accepted trust boundary. Agent IDs, invocation credentials
+and audience-bound approval references must remain distinct.
+
+DeepAgents chat snapshots may include empty harness configuration,
+known voice metadata with telephony disabled, and recognized file
+operation approval settings. Missing webSearchEnabled is accepted
+for DeepAgents snapshots, while explicit enablement is rejected.
+
+This is a restricted chat configuration, not proof of a completely
+tool-free runtime. Persona-managed internal tools and persistence
+remain provider-side trust assumptions. Project-scoped credentials
+do not provide independent agent-level credential isolation.
+
+External tool attachments, enabled sandbox, memory, frontend tools,
+image input and explicit web search remain prohibited by the review
+validator. Production activation still requires signed approvals.
