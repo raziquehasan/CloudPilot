@@ -117,7 +117,9 @@ def verify_acl(application, administrator):
         "keys", "channels", "selectors",
     })
 
-    require(set(policy["flags"]) == {"on"})
+    # Redis 7.4 includes sanitize-payload by default.
+    flags = set(policy["flags"])
+    require(flags in ({"on"}, {"on", "sanitize-payload"}))
 
     password_hash = hashlib.sha256(
         application[3].encode("utf-8")
