@@ -138,7 +138,7 @@ class VerificationTests(unittest.TestCase):
                 approve(sign())
 
             # Valid audience references must not bypass isolation.
-            for field in ("agentId", "projectId", "credentialId"):
+            for field in ("agentId", "credentialId"):
                 with self.subTest(shared_field=field):
                     policy["public"] = agent("public")
                     policy["public"][field] = policy["dashboard"][field]

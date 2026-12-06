@@ -306,3 +306,32 @@ test("Redis URL requires dedicated isolated credentials", async () => {
     assert.equal(approvedRedisUrl(url), false);
   }
 });
+
+test("shared project permits distinct audience agents and credentials", () => {
+  const dashboard = reviewPersonaAgent(
+    plan, agent, version, deploy, scope, principal, auditor
+  );
+  const guest = {
+    ...dashboard,
+    agentId: "public-agent",
+    versionId: "public-version",
+    credentialId: "public-invocation-key",
+    reviewReference: "public.review",
+  };
+  const policy: PersonaApproval = {
+    format: "phase6.1-persona-v1",
+    releaseId,
+    manifestSha256: "b".repeat(64),
+    dashboard,
+    public: guest,
+  };
+  const parse = () =>
+    parsePersonaApproval(Buffer.from(JSON.stringify(policy)));
+
+  assert.deepEqual(parse(), policy);
+
+  for (const field of ["agentId", "credentialId"] as const) {
+    policy.public = { ...guest, [field]: dashboard[field] };
+    assert.throws(parse);
+  }
+});
