@@ -382,7 +382,7 @@ test("restricted DeepAgents chat accepts compatible deployed metadata", () => {
     { mcps: ["external-server"] },
     { storeMounts: ["shared-storage"] },
     { restApiTools: ["deployment-api"] },
-    { interruptOn: { write_file: false } },
+    { interruptOn: { write_file: "invalid" } },
     { interruptOn: { command: true } },
     { voiceConfig: { telephonyEnabled: true } },
     { unexpectedCapability: true },
@@ -426,4 +426,39 @@ test("review binds public key ID to authenticated internal credential ID", () =>
     plan, agent, version, deploy, scope, principal,
     { ...auditor, credentialId: principal.credentialId },
   ));
+});
+
+test("review accepts empty DeepAgents metadata and boolean file interrupts", () => {
+  for (const harnessConfig of [null, {}]) {
+    const snapshot = {
+      ...version.snapshot,
+      harness: "deepagents",
+      harnessConfig,
+      voiceConfig: { telephonyEnabled: false },
+      interruptOn: {
+        delete_file: false,
+        edit_file: false,
+        write_file: false,
+      },
+    };
+
+    assert.doesNotThrow(() => reviewPersonaAgent(
+      plan, agent, { ...version, snapshot },
+      deploy, scope, principal, auditor,
+    ));
+
+    for (const invalid of [
+      { voiceConfig: { telephonyEnabled: true } },
+      { harnessConfig: { unexpected: true } },
+      { interruptOn: { execute: false } },
+      { sandboxEnabled: true },
+      { memoryEnabled: true },
+    ]) {
+      assert.throws(() => reviewPersonaAgent(
+        plan, agent,
+        { ...version, snapshot: { ...snapshot, ...invalid } },
+        deploy, scope, principal, auditor,
+      ));
+    }
+  }
 });

@@ -19,8 +19,7 @@ function restrictedChatConfiguration(snapshot: Record<string, unknown>): boolean
   if ("harness" in snapshot && !deepAgents) return false;
 
   if ("harnessConfig" in snapshot &&
-      (!deepAgents || !isRecord(snapshot.harnessConfig) ||
-       Object.keys(snapshot.harnessConfig).length !== 0)) return false;
+      (!deepAgents || (snapshot.harnessConfig != null && (!isRecord(snapshot.harnessConfig) || Object.keys(snapshot.harnessConfig).length !== 0)))) return false;
 
   if ("voiceConfig" in snapshot) {
     if (!deepAgents || !isRecord(snapshot.voiceConfig)) return false;
@@ -37,7 +36,7 @@ function restrictedChatConfiguration(snapshot: Record<string, unknown>): boolean
     if (!isRecord(snapshot.interruptOn)) return false;
     const allowed = new Set(["delete_file", "edit_file", "write_file"]);
     if (Object.entries(snapshot.interruptOn).some(
-      ([key, value]) => !deepAgents || !allowed.has(key) || value !== true
+      ([key, value]) => !deepAgents || !allowed.has(key) || typeof value !== "boolean"
     )) return false;
   }
 
