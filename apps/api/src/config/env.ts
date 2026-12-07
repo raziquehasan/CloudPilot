@@ -410,6 +410,10 @@ const envSchema = z.object({
 
   PUBLIC_EDGE_ENABLED: booleanEnv(false),
 
+  API_RUNTIME_PROFILE: z.enum(["primary", "alerts"]).default("primary"),
+
+  DEDICATED_ALERTS_API_ENABLED: booleanEnv(false),
+
   // ------------------------------------------------
   // Runtime trust (fixed host port authorization)
   // ------------------------------------------------
@@ -693,11 +697,47 @@ const envSchema = z.object({
 
 }).superRefine((values, context) => {
 
+  // Dedicated Alerts is an explicit production-only runtime.
+  // Legacy primary API behavior remains the default.
+  if (values.API_RUNTIME_PROFILE === "alerts") {
+    if (!values.PUBLIC_EDGE_ENABLED) {
+      context.addIssue({
+        code: "custom",
+        path: ["API_RUNTIME_PROFILE"],
+        message: "The Alerts runtime requires the public edge profile.",
+      });
+    }
+
+    if (!values.DEDICATED_ALERTS_API_ENABLED) {
+      context.addIssue({
+        code: "custom",
+        path: ["DEDICATED_ALERTS_API_ENABLED"],
+        message: "The dedicated Alerts runtime must be explicitly enabled.",
+      });
+    }
+
+    if (values.DEPLOYMENT_LOGS_ENABLED) {
+      context.addIssue({
+        code: "custom",
+        path: ["DEPLOYMENT_LOGS_ENABLED"],
+        message: "Deployment logging is forbidden in the Alerts runtime.",
+      });
+    }
+  }
+
+  if (values.DEDICATED_ALERTS_API_ENABLED && !values.PUBLIC_EDGE_ENABLED) {
+    context.addIssue({
+      code: "custom",
+      path: ["DEDICATED_ALERTS_API_ENABLED"],
+      message: "Dedicated Alerts routing requires the public edge profile.",
+    });
+  }
+
   if (values.PUBLIC_EDGE_ENABLED) {
     const origin = "https://getcloudpilot.in";
     const origins = parseCorsOrigins(values.CORS_ORIGIN);
-    if (values.NODE_ENV !== "production" || values.HOST !== "127.0.0.1" || values.PORT !== 8101 || values.API_VERSION !== "v1") {
-      context.addIssue({ code: "custom", path: ["PUBLIC_EDGE_ENABLED"], message: "The edge profile requires production and API v1 on 127.0.0.1:8101." });
+    if (values.NODE_ENV !== "production" || values.HOST !== "127.0.0.1" || values.PORT !== (values.API_RUNTIME_PROFILE === "alerts" ? 8102 : 8101) || values.API_VERSION !== "v1") {
+      context.addIssue({ code: "custom", path: ["PUBLIC_EDGE_ENABLED"], message: "The edge profile requires production and API v1 on loopback port 8101 (primary) or 8102 (alerts)." });
     }
     if (origins?.length !== 1 || origins[0] !== origin) {
       context.addIssue({ code: "custom", path: ["CORS_ORIGIN"], message: "The edge profile requires the canonical HTTPS site as its only origin." });

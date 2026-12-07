@@ -23,6 +23,12 @@ import { logger } from "./config/logger.js";
 // Application and HTTP server
 // --------------------------------------------------
 
+if (env.API_RUNTIME_PROFILE !== "primary") {
+  throw new Error(
+    "The primary API entrypoint cannot run the dedicated Alerts profile.",
+  );
+}
+
 const app = createApp();
 const httpServer: Server = createServer(app);
 let closeMetrics: (() => Promise<void>) | undefined;
