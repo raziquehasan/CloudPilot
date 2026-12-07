@@ -630,6 +630,22 @@ const envSchema = z.object({
     booleanEnv(false),
 
   // ------------------------------------------------
+  // Deployment admission quotas
+  // ------------------------------------------------
+  //
+  // Maximum number of non-terminal deployments a single
+  // workspace may hold at once. This bounds concurrent
+  // builds, runtime startups, and queued work per tenant
+  // so one workspace cannot exhaust platform capacity.
+  // ------------------------------------------------
+
+  DEPLOYMENT_MAX_ACTIVE_PER_WORKSPACE: integerEnv(
+    1,
+    10_000,
+    20,
+  ),
+
+  // ------------------------------------------------
   // Historical log pagination
   // ------------------------------------------------
 

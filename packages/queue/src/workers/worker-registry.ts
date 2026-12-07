@@ -94,6 +94,15 @@ const workerCapabilitiesSchema = z
 
     containerRuntime: z.boolean(),
 
+    // Isolated execution backends. Optional for backward
+    // compatibility with older workers; absence is treated
+    // as "unavailable" by readers. A worker must only report
+    // these as true after verifying the remote backend's
+    // advertised strong-isolation capabilities.
+    isolatedBuild: z.boolean().optional(),
+
+    isolatedRuntime: z.boolean().optional(),
+
     // Phase 5.7.8 reports whether this worker is actively
     // performing deployment health monitoring. Optional for
     // backward compatibility with older workers that do not

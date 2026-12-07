@@ -29,10 +29,31 @@ function subscribeToNavigationWidth(listener: () => void) {
 }
 
 interface DeploymentReadiness {
-  repository: { connected: boolean; trusted: boolean };
+  repository: {
+    connected: boolean;
+    authorized: boolean;
+    authorizationBlocker: string | null;
+    trustedLocalEligible: boolean;
+    isolatedExecutionEligible: boolean;
+  };
   buildConfiguration: { configured: boolean };
   execution: { available: boolean };
 }
+
+const AUTHORIZATION_BLOCKER_MESSAGES: Record<string, string> = {
+  REPOSITORY_NOT_CONNECTED: "Connect an authorized GitHub repository before deploying.",
+  INSTALLATION_UNAVAILABLE: "The GitHub App installation is not active. Reinstall or reconnect the GitHub App.",
+  INSTALLATION_SUSPENDED: "The GitHub App installation is suspended. Restore it in GitHub repository settings.",
+  INSTALLATION_REVOKED: "GitHub repository access was revoked. Re-authorize the repository in GitHub.",
+  REPOSITORY_ACCESS_DENIED: "GitHub denied access to this repository. Check the app's repository permissions.",
+  REPOSITORY_NOT_AUTHORIZED: "This repository is not authorized for the connected GitHub App installation.",
+  WORKSPACE_ACCESS_DENIED: "You no longer have access to this workspace.",
+  PROJECT_ACCESS_DENIED: "You no longer have access to this project.",
+  BRANCH_NOT_FOUND: "The selected branch is not available on the connected repository.",
+  GITHUB_RATE_LIMITED: "GitHub rate limit reached. Try again in a few minutes.",
+  GITHUB_UNAVAILABLE: "GitHub is temporarily unavailable. Try again shortly.",
+  AUTHORIZATION_STALE: "Repository authorization could not be verified. Try again.",
+};
 
 type DeployEnvironment = "DEVELOPMENT" | "STAGING" | "PRODUCTION" | "PREVIEW";
 
@@ -59,13 +80,14 @@ function DeployControl({ project, branch, canManage }: { project: Project; branc
   const configured = readiness?.buildConfiguration.configured ?? false;
   const executionAvailable = readiness?.execution.available ?? false;
   const repositoryConnected = readiness?.repository.connected ?? false;
-  const repositoryTrusted = readiness?.repository.trusted ?? false;
+  const repositoryAuthorized = readiness?.repository.authorized ?? false;
+  const authorizationBlocker = readiness?.repository.authorizationBlocker ?? null;
   const configSaved = build.isSuccess && build.data.saved && Boolean(build.data.configuration);
 
   // Eligible only when the project is manageable, the repository is
   // connected, a build configuration is saved, and the backend reports
   // execution readiness. The server re-validates all of these regardless.
-  const eligible = canManage && readinessQuery.isSuccess && repositoryConnected && repositoryTrusted
+  const eligible = canManage && readinessQuery.isSuccess && repositoryConnected && repositoryAuthorized
     && configured && configSaved && executionAvailable && Boolean(branch);
   const checking = readinessQuery.isPending || build.isPending;
 
@@ -77,11 +99,12 @@ function DeployControl({ project, branch, canManage }: { project: Project; branc
         ? "Deployment readiness could not be verified."
       : !repositoryConnected
         ? "Connect an authorized GitHub repository before deploying."
-        : !repositoryTrusted
-          ? "This repository is not authorized for local builds."
-        : !branch
-          ? "Select a branch before deploying."
-          : !configSaved || !configured
+        : !repositoryAuthorized
+          ? (authorizationBlocker ? AUTHORIZATION_BLOCKER_MESSAGES[authorizationBlocker] : undefined)
+            ?? "Repository access is not authorized. Reconnect the repository in GitHub."
+          : !branch
+            ? "Select a branch before deploying."
+            : !configSaved || !configured
             ? "Save a complete build configuration before deploying."
             : !executionAvailable
               ? "A deployment engine is not available right now."

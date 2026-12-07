@@ -70,7 +70,13 @@ function Timestamp({ value, relative = false }: { value: string; relative?: bool
 interface ProjectDeploymentReadiness {
   deploymentQueue: { available: boolean };
   workers: { deployment: { connected: boolean; available: boolean } };
-  repository: { connected: boolean };
+  repository: {
+    connected: boolean;
+    authorized: boolean;
+    authorizationBlocker: string | null;
+    trustedLocalEligible: boolean;
+    isolatedExecutionEligible: boolean;
+  };
   commitResolution: { available: boolean };
   sourceRetrieval: { available: boolean; workerCapable: boolean; workspaceStorage: boolean };
   workspaceStorage: { available: boolean };
@@ -96,6 +102,7 @@ function Readiness({ project, workspaceId, branch, branchStatus, framework, save
 
   const rows = [
     { label: "Repository connection", value: readinessLoading ? "Checking connection" : readiness?.repository.connected ? "Connected" : "Not connected", ready: readiness?.repository.connected ?? false },
+    { label: "Repository authorization", value: readinessLoading ? "Checking authorization" : readiness?.repository.authorized ? "Authorized" : readiness?.repository.authorizationBlocker === "INSTALLATION_SUSPENDED" ? "GitHub App installation suspended" : readiness?.repository.authorizationBlocker === "INSTALLATION_REVOKED" || readiness?.repository.authorizationBlocker === "REPOSITORY_ACCESS_DENIED" ? "GitHub access revoked" : readiness?.repository.authorizationBlocker === "BRANCH_NOT_FOUND" ? "Selected branch unavailable" : readiness?.repository.connected ? "Not authorized" : "Connect a repository first", ready: readiness?.repository.authorized ?? false },
     { label: "Selected branch", value: branchStatus === "success" ? branch : branchStatus === "error" ? "Repository access failed" : branchStatus === "missing" ? "No commit available on this branch" : branch ? "Checking access" : "Select a branch", ready: branchStatus === "success" },
     { label: "Framework", value: framework ?? "Detect or configure a framework", ready: Boolean(framework) },
     { label: "Build configuration", value: readinessLoading ? (configPending ? "Checking configuration" : "Checking readiness") : readiness?.buildConfiguration.configured ? "Configured" : saved ? "Saved but incomplete" : "Missing or incomplete", ready: readiness?.buildConfiguration.configured ?? false },
@@ -107,6 +114,7 @@ function Readiness({ project, workspaceId, branch, branchStatus, framework, save
     { label: "Workspace storage", value: readinessLoading ? "Checking storage" : readiness?.workspaceStorage.available ? "Available" : "Unavailable", ready: readiness?.workspaceStorage.available ?? false },
     { label: "Deployment engine", value: readinessLoading ? "Checking capabilities" : readiness?.execution.capabilitiesAvailable ? "Configured" : "Not configured", ready: readiness?.execution.capabilitiesAvailable ?? false },
     { label: "Execution capability", value: readinessLoading ? "Checking availability" : readiness?.execution.available ? "Available" : "Unavailable (build/runtime disabled)", ready: readiness?.execution.available ?? false },
+    { label: "Isolated execution", value: readinessLoading ? "Checking backend" : readiness?.repository.isolatedExecutionEligible ? "Verified isolated backend available" : readiness?.repository.trustedLocalEligible ? "Trusted-local only" : "No verified execution backend", ready: readiness?.repository.isolatedExecutionEligible ?? false },
   ];
   return <Card size="sm">
     <CardHeader className="border-b"><CardTitle className="text-sm">Deployment readiness</CardTitle></CardHeader>

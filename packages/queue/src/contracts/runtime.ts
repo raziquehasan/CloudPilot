@@ -35,6 +35,7 @@ export const runtimeFailureCodes = Object.freeze([
   "CONTAINER_EXECUTION_FAILED",
   "RUNTIME_CANCELLED",
   "RUNTIME_LEASE_LOST",
+  "RUNTIME_ACCESS_DENIED",
   "UNEXPECTED_RUNTIME_FAILURE",
 ] as const);
 
@@ -224,6 +225,9 @@ const failureMessages: Readonly<
 
   RUNTIME_LEASE_LOST:
     "Deployment execution ownership was lost.",
+
+  RUNTIME_ACCESS_DENIED:
+    "Repository access authorization was denied or revoked.",
 
   UNEXPECTED_RUNTIME_FAILURE:
     "The deployment failed unexpectedly.",
