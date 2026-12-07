@@ -796,9 +796,14 @@ install_candidate_override() {
 
   temporary="$path.cloudpilot-new"
 
-  [[ ! -e $temporary && ! -L $temporary ]] || fail
+  # Resume an interrupted atomic override installation.
+  if [[ -e $temporary || -L $temporary ]]; then
+    [[ -f $temporary && ! -L $temporary &&
+       $temporary -ef $expected ]] || fail
+  else
+    ln -T -- "$expected" "$temporary"
+  fi
 
-  ln -T -- "$expected" "$temporary"
   mv -Tf -- "$temporary" "$path"
   sync -f "${path%/*}"
 }
@@ -822,9 +827,14 @@ restore_previous_override() {
 
     temporary="$path.cloudpilot-restore"
 
-    [[ ! -e $temporary && ! -L $temporary ]] || fail
+    # Resume an interrupted atomic override restoration.
+    if [[ -e $temporary || -L $temporary ]]; then
+      [[ -f $temporary && ! -L $temporary &&
+         $temporary -ef $previous ]] || fail
+    else
+      ln -T -- "$previous" "$temporary"
+    fi
 
-    ln -T -- "$previous" "$temporary"
     mv -Tf -- "$temporary" "$path"
   else
     rm -- "$path"
