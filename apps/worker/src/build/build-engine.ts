@@ -140,6 +140,14 @@ export interface BuildEngineInput {
   policy?: BuildPolicy;
 
   /**
+   * Trusted-local execution eligibility.
+   *
+   * This is separate from repository access authorization.
+   * GitHub authorization establishes whether the user may
+   * access and deploy the repository. This flag indicates
+   * whether the repository is eligible for trusted-local
+   * execution on the control-plane Docker daemon.
+   *
    * Must be established by the trusted orchestration
    * layer, never directly from user input.
    *
@@ -580,16 +588,21 @@ function assertBuilderAllowed(
   }
 
   /**
-   * Phase 5.4 intentionally supports trusted
-   * repositories only.
+   * Trusted-local repositories may build on the
+   * control-plane builder.
    *
-   * Capability flags alone do not establish
-   * sufficient isolation for untrusted builds.
+   * Untrusted repositories require a backend that has
+   * verified strong multi-tenant isolation. Capability
+   * flags alone on a shared local driver do not
+   * establish that boundary.
    */
-  if (!trustedRepository) {
+  if (
+    trustedRepository !== true &&
+    capabilities.supportsStrongIsolation !== true
+  ) {
     throw new BuildError(
       "BUILD_POLICY_VIOLATION",
-      "Untrusted repository builds are disabled.",
+      "Untrusted repository builds require a verified isolated execution backend.",
     );
   }
 }
@@ -901,16 +914,14 @@ export async function runBuild(
     // ==========================================
     // 1. Authorize repository execution
     // ==========================================
-
-    if (input.trustedRepository !== true) {
-      throw new BuildError(
-        "BUILD_POLICY_VIOLATION",
-        "Untrusted repository builds are disabled.",
-      );
-    }
+    //
+    // Trusted-local eligibility is enforced again
+    // after the builder probe below: untrusted
+    // repositories may only proceed when the executor
+    // advertises verified strong isolation.
 
     logSystem(
-      "Build execution authorized.",
+      "Build execution authorized for evaluation.",
     );
 
     remainingTime(deadline, signal);

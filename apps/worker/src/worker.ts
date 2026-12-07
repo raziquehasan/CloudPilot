@@ -45,8 +45,16 @@ import {
 } from "./build/buildkit-client.js";
 
 import {
+  IsolatedBuildExecutor,
+} from "./build/isolated-build-executor.js";
+
+import {
   DockerRuntimeExecutor,
 } from "./runtime/docker-runtime-client.js";
+
+import {
+  IsolatedRuntimeExecutor,
+} from "./runtime/isolated-runtime-executor.js";
 
 import {
   RuntimeLogCollectorManager,
@@ -251,7 +259,9 @@ const buildQueueManager = workerEnv.BUILD_ENABLED
   : null;
 
 const buildExecutor = workerEnv.BUILD_ENABLED
-  ? new BuildKitExecutor()
+  ? workerEnv.BUILD_EXECUTOR === "isolated"
+    ? new IsolatedBuildExecutor()
+    : new BuildKitExecutor()
   : null;
 
 // ==================================================
@@ -306,7 +316,9 @@ const runtimeQueueManager = workerEnv.RUNTIME_ENABLED
   : null;
 
 const runtimeExecutor = workerEnv.RUNTIME_ENABLED
-  ? new DockerRuntimeExecutor()
+  ? workerEnv.RUNTIME_EXECUTOR === "isolated"
+    ? new IsolatedRuntimeExecutor()
+    : new DockerRuntimeExecutor()
   : null;
 let healthMonitor: ReturnType<typeof startDeploymentHealthMonitor> = null;
 let hostingGateway: Awaited<ReturnType<typeof startHostingGateway>> | null = null;
@@ -1225,6 +1237,44 @@ async function publishHeartbeat(
     workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY &&
     healthMonitor !== null;
 
+  // Isolated execution capabilities are only reported
+  // after the configured executor verifies the remote
+  // backend's strong-isolation guarantees. Probes are
+  // cached by the backend client.
+  let isolatedBuild = false;
+  let isolatedRuntime = false;
+
+  if (isDeploymentWorker) {
+    if (
+      buildExecutor &&
+      workerEnv.BUILD_EXECUTOR === "isolated"
+    ) {
+      try {
+        const capabilities = await buildExecutor.probe();
+        isolatedBuild =
+          capabilities.available &&
+          capabilities.supportsStrongIsolation === true;
+      } catch {
+        isolatedBuild = false;
+      }
+    }
+
+    if (
+      runtimeExecutor &&
+      workerEnv.RUNTIME_EXECUTOR === "isolated"
+    ) {
+      try {
+        const capabilities =
+          await runtimeExecutor.probe();
+        isolatedRuntime =
+          capabilities.available &&
+          capabilities.supportsStrongIsolation === true;
+      } catch {
+        isolatedRuntime = false;
+      }
+    }
+  }
+
   try {
     await publishWorkerHeartbeat(
       workerConnection,
@@ -1270,6 +1320,12 @@ async function publishHeartbeat(
           containerRuntime:
             isDeploymentWorker &&
             isRuntimeAvailable(),
+
+          isolatedBuild:
+            isDeploymentWorker && isolatedBuild,
+
+          isolatedRuntime:
+            isDeploymentWorker && isolatedRuntime,
 
           // Phase 5.7.8 health-monitoring observability.
           healthMonitoring,
@@ -1830,7 +1886,8 @@ async function start(): Promise<void> {
 
   const hostingConfig = readHostingConfig(process.env);
   if (hostingConfig && !shuttingDown) {
-    if (!runtimeExecutor || !runtimeWorker || !workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY ||
+    if (!runtimeExecutor || !(runtimeExecutor instanceof DockerRuntimeExecutor) ||
+        !runtimeWorker || !workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY ||
         !workerEnv.BUILD_TRUSTED_LOCAL_ONLY ||
         [...hostingConfig.approvals.values()].some(({ repository }) =>
           !workerEnv.BUILD_TRUSTED_REPOSITORIES.some(value => value.toLowerCase() === repository))) {

@@ -28,6 +28,10 @@ import {
 } from "../services/deployment-readiness.service.js";
 
 import {
+  authorizeRepositoryAccess,
+} from "../services/repository-authorization.service.js";
+
+import {
   createDeploymentWithOutbox,
 } from "../services/deployment-outbox.service.js";
 
@@ -60,6 +64,23 @@ import { logger } from "../config/logger.js";
 // ==================================================
 
 const COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/u;
+
+// Deployment statuses that consume workspace capacity.
+// Terminal statuses (SUCCEEDED, FAILED, CANCELLED, STOPPED,
+// ROLLED_BACK) do not count against the active quota.
+const ACTIVE_DEPLOYMENT_STATUSES = [
+  "QUEUED",
+  "PENDING",
+  "PREPARING",
+  "SOURCE_PREPARED",
+  "CLONING",
+  "BUILDING",
+  "BUILD_SUCCEEDED",
+  "DEPLOYING",
+  "HEALTH_CHECKING",
+  "RUNNING",
+  "CANCELLING",
+] as const;
 
 const REPOSITORY_OWNER_PATTERN =
   /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/u;
@@ -565,6 +586,7 @@ async function createDeployment(
       where: repositoryScope,
 
       select: {
+        id: true,
         fullName: true,
         selectedBranch: true,
 
@@ -684,6 +706,52 @@ async function createDeployment(
       "BRANCH_REQUIRED",
       "Select a branch or commit to deploy.",
     );
+
+    return;
+  }
+
+  // ================================================
+  // Centralized repository authorization
+  // ================================================
+  //
+  // Admission enforces the same authorization policy
+  // reported by deployment readiness: an active GitHub
+  // App installation, workspace membership, project
+  // access, and a resolvable branch. Execution-trust
+  // eligibility remains a separate worker-enforced
+  // concern.
+  // ================================================
+
+  const authorization =
+    await authorizeRepositoryAccess({
+      workspaceId: scope.workspaceId,
+
+      projectId: scope.projectId,
+
+      repositoryId: repository.id,
+
+      userId: actorId,
+
+      requestedBranch: branch,
+    });
+
+  if (!authorization.authorized) {
+    const blocker =
+      authorization.blocker ?? "REPOSITORY_ACCESS_DENIED";
+
+    const status =
+      blocker === "REPOSITORY_NOT_CONNECTED"
+        ? 409
+        : blocker === "BRANCH_NOT_FOUND"
+          ? 400
+          : blocker === "GITHUB_RATE_LIMITED"
+            ? 429
+            : blocker === "GITHUB_UNAVAILABLE" ||
+                blocker === "AUTHORIZATION_STALE"
+              ? 503
+              : 403;
+
+    sendError(res, status, blocker, authorization.message);
 
     return;
   }
@@ -900,6 +968,36 @@ async function createDeployment(
           };
         }
 
+        // ==============================================
+        // Tenant quota: non-terminal deployments
+        // ==============================================
+        //
+        // Bounds concurrent builds, runtime startups,
+        // and queued work per workspace. Counted inside
+        // the admission transaction so concurrent
+        // requests cannot race past the limit.
+        // ==============================================
+
+        const activeDeploymentCount =
+          await tx.deployment.count({
+            where: {
+              workspaceId: scope.workspaceId,
+
+              status: {
+                in: [...ACTIVE_DEPLOYMENT_STATUSES],
+              },
+            },
+          });
+
+        if (
+          activeDeploymentCount >=
+          env.DEPLOYMENT_MAX_ACTIVE_PER_WORKSPACE
+        ) {
+          return {
+            kind: "quota_exceeded" as const,
+          };
+        }
+
         const deployment =
           await createDeploymentWithOutbox(
             tx,
@@ -964,6 +1062,17 @@ async function createDeployment(
         409,
         "REPOSITORY_CONFIGURATION_CHANGED",
         "Repository configuration changed during commit resolution. Please retry.",
+      );
+
+      return;
+    }
+
+    if (result.kind === "quota_exceeded") {
+      sendError(
+        res,
+        429,
+        "DEPLOYMENT_QUOTA_EXCEEDED",
+        "This workspace has reached its active deployment limit. Wait for a deployment to finish or cancel one before deploying again.",
       );
 
       return;
@@ -1117,6 +1226,7 @@ async function getReadiness(
       await getDeploymentReadiness(
         scope.workspaceId,
         scope.projectId,
+        req.userId,
       );
 
     res.json({
@@ -1902,7 +2012,7 @@ async function runtimeLifecycle(
     const existing = await prisma.runtimeLifecycleIntent.findFirst({ where: intentKey });
     let intent = existing;
     if (!intent) {
-      const readiness = await getDeploymentReadiness(scope.workspaceId, scope.projectId);
+      const readiness = await getDeploymentReadiness(scope.workspaceId, scope.projectId, req.userId);
       if (!readiness.runtime.available) {
         sendError(res, 503, "RUNTIME_DISABLED", "Container execution is disabled or unavailable.");
         return;

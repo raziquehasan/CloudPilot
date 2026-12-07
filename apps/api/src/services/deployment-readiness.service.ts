@@ -5,13 +5,16 @@ import {
   type WorkerHeartbeat,
 } from "@cloudpilot/queue";
 import { prisma } from "@cloudpilot/database";
-import { access, constants } from "node:fs/promises";
-import { resolve } from "node:path";
 import { env } from "../config/env.js";
 import { logger } from "../config/logger.js";
 import { deploymentOutboxRuntime } from "./deployment-outbox-runtime.js";
 import { queueEnv, queueManager, redisProducerConnection } from "./queue-producer.js";
 import { deriveMonitoringReport } from "./monitoring-observability.js";
+import {
+  authorizeRepositoryAccess,
+  isTrustedLocalEligible,
+  type RepositoryAuthorizationBlocker,
+} from "./repository-authorization.service.js";
 
 function workerSummary(workers: WorkerHeartbeat[]) {
   const availableWorkers = workers.filter((worker) => worker.available && !worker.draining);
@@ -27,6 +30,8 @@ function workerSummary(workers: WorkerHeartbeat[]) {
       dockerBuild: availableWorkers.some((worker) => worker.capabilities.dockerBuild),
       containerExecution: availableWorkers.some((worker) => worker.capabilities.containerExecution),
       containerRuntime: availableWorkers.some((worker) => worker.capabilities.containerRuntime),
+      isolatedBuild: availableWorkers.some((worker) => worker.capabilities.isolatedBuild === true),
+      isolatedRuntime: availableWorkers.some((worker) => worker.capabilities.isolatedRuntime === true),
     },
     lastHeartbeatAt: workers
       .map((worker) => worker.lastHeartbeatAt)
@@ -49,16 +54,7 @@ export async function hasAvailableDeploymentWorker(): Promise<boolean> {
   }
 }
 
-export async function checkWorkspaceStorage(): Promise<boolean> {
-  try {
-    await access(resolve(env.SOURCE_WORKSPACE_ROOT), constants.W_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export async function getDeploymentReadiness(workspaceId: string, projectId: string) {
+export async function getDeploymentReadiness(workspaceId: string, projectId: string, userId?: string) {
   let [database, redis] = await Promise.all([
     checkDatabaseHealth(),
     checkRedisHealth(redisProducerConnection),
@@ -94,7 +90,7 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
   }
 
   let project: {
-    repository: { fullName: string | null; selectedBranch: string | null; installation: { status: string } | null } | null;
+    repository: { fullName: string | null; selectedBranch: string | null; installation: { status: string } | null; id: string } | null;
     buildConfiguration: { framework: string | null; runtime: string | null; buildCommand: string | null; dockerfilePath: string | null } | null;
   } | null = null;
   let outboxStats: Array<{ status: string; _count: { _all: number } }> = [];
@@ -108,6 +104,7 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
               fullName: true,
               selectedBranch: true,
               installation: { select: { status: true } },
+              id: true,
             },
           },
           buildConfiguration: {
@@ -139,15 +136,74 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
       && project.repository.installation?.status === "ACTIVE",
   );
   const repositoryFullName = project?.repository?.fullName?.toLowerCase();
-  const repositoryTrusted = Boolean(repositoryFullName && process.env.BUILD_TRUSTED_REPOSITORIES
-    ?.split(",")
-    .some((entry) => entry.trim().toLowerCase() === repositoryFullName));
+
+  // ================================================
+  // Repository authorization (GitHub-based)
+  // ================================================
+
+  let repositoryAuthorized = false;
+  let repositoryAuthorizationBlocker: RepositoryAuthorizationBlocker | null = null;
+
+  if (repositoryConnected && userId && project?.repository?.id) {
+    try {
+      const authResult = await authorizeRepositoryAccess({
+        workspaceId,
+        projectId,
+        repositoryId: project.repository.id,
+        userId,
+      });
+      repositoryAuthorized = authResult.authorized;
+      repositoryAuthorizationBlocker = authResult.blocker;
+    } catch (error) {
+      logger.warn(
+        { error: error instanceof Error ? error.message : "Unknown error" },
+        "Repository authorization check failed",
+      );
+      repositoryAuthorized = false;
+      repositoryAuthorizationBlocker = "AUTHORIZATION_STALE";
+    }
+  }
+
+  // ================================================
+  // Trusted-local execution eligibility
+  // ================================================
+
+  const trustedLocalEligible = Boolean(
+    repositoryFullName && isTrustedLocalEligible(repositoryFullName, env.BUILD_TRUSTED_REPOSITORIES),
+  );
+
+  // ================================================
+  // Isolated execution eligibility
+  // ================================================
+  //
+  // A repository is eligible for isolated execution only
+  // when an available, non-draining deployment worker has
+  // verified strong-isolation capabilities on BOTH the
+  // build and runtime backends. Workers only report these
+  // flags after probing the remote backend, so stale or
+  // unverified infrastructure fails closed.
+  // ================================================
+
+  const isolatedExecutionEligible = deploymentWorkers.some(
+    (worker) =>
+      worker.available &&
+      !worker.draining &&
+      worker.capabilities.deploymentQueue &&
+      worker.capabilities.isolatedBuild === true &&
+      worker.capabilities.isolatedRuntime === true,
+  );
+
+  // ================================================
+  // Build configuration
+  // ================================================
+
   const buildConfigured = Boolean(
     project?.buildConfiguration?.dockerfilePath
       || (project?.buildConfiguration?.framework
         && project.buildConfiguration.runtime
         && project.buildConfiguration.buildCommand),
   );
+
   const deploymentWorker = workerSummary(deploymentWorkers);
   const diagnosticWorker = workerSummary(diagnosticWorkers);
   const monitoring = deriveMonitoringReport({
@@ -167,11 +223,40 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
   const pendingOutboxEvents = outboxStats
     .filter((entry) => entry.status === "PENDING" || entry.status === "PUBLISHING")
     .reduce((count, entry) => count + entry._count._all, 0);
-  const workspaceStorageAvailable = await checkWorkspaceStorage();
+
+  // ================================================
+  // Workspace storage availability
+  // ================================================
+  // Use worker-reported capability instead of direct
+  // filesystem check. The worker owns private storage.
+  // ================================================
+
+  const workspaceStorageAvailable = deploymentWorker.capabilities.workspaceStorage;
+
   const sourceRetrievalAvailable = deploymentWorker.capabilities.sourceRetrieval;
   const dockerBuildAvailable = deploymentWorker.capabilities.dockerBuild;
   const containerExecutionAvailable = deploymentWorker.capabilities.containerExecution;
   const containerRuntimeAvailable = deploymentWorker.capabilities.containerRuntime;
+
+  // ================================================
+  // Execution availability
+  // ================================================
+  // Deployment is available when:
+  // - Infrastructure is healthy
+  // - Repository is authorized via GitHub
+  // - Either trusted-local OR isolated execution is available
+  // - Build configuration is complete
+  // ================================================
+
+  const executionAvailable = database.healthy
+    && redis.healthy
+    && queueAvailable
+    && outboxPublisherAvailable
+    && deploymentWorker.available
+    && executionCapabilitiesAvailable
+    && repositoryAuthorized
+    && (trustedLocalEligible || isolatedExecutionEligible)
+    && buildConfigured;
 
   return {
     postgres: { available: database.healthy },
@@ -189,7 +274,13 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
       deployment: deploymentWorker,
     },
     monitoring,
-    repository: { connected: repositoryConnected, trusted: repositoryTrusted },
+    repository: {
+      connected: repositoryConnected,
+      authorized: repositoryAuthorized,
+      authorizationBlocker: repositoryAuthorizationBlocker,
+      trustedLocalEligible,
+      isolatedExecutionEligible,
+    },
     commitResolution: { available: repositoryConnected && sourceRetrievalAvailable },
     sourceRetrieval: {
       available: sourceRetrievalAvailable && workspaceStorageAvailable,
@@ -223,15 +314,7 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
     },
     execution: {
       capabilitiesAvailable: executionCapabilitiesAvailable,
-      available: database.healthy
-        && redis.healthy
-        && queueAvailable
-        && outboxPublisherAvailable
-        && deploymentWorker.available
-        && executionCapabilitiesAvailable
-        && repositoryConnected
-        && repositoryTrusted
-        && buildConfigured,
+      available: executionAvailable,
     },
   };
 }

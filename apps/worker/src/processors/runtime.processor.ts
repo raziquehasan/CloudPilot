@@ -57,6 +57,11 @@ import {
 import { resolveRuntimeEnvironment } from "../runtime/runtime-env.js";
 
 import {
+  validateWorkerAuthorization,
+  isWorkerTrustedLocalEligible,
+} from "../authorization/repository-authorization.js";
+
+import {
   buildReadinessUrl,
   probeTcp,
 } from "../runtime/runtime-readiness.js";
@@ -936,7 +941,17 @@ export async function processRuntimeJob(
 
     const deployment = await prisma.deployment.findFirst({
       where: deploymentScope(runtimeScope(payload)),
-      select: { environment: true, project: { select: { repository: { select: { fullName: true } } } } },
+      select: {
+        environment: true,
+        commitSha: true,
+        project: {
+          select: {
+            repository: {
+              select: { id: true, fullName: true },
+            },
+          },
+        },
+      },
     });
 
     if (!deployment) {
@@ -946,18 +961,62 @@ export async function processRuntimeJob(
       );
     }
 
+    // ==============================================
+    // Revalidate repository authorization
+    // ==============================================
+    //
+    // Queue payloads are not proof of authorization.
+    // Re-check the repository -> installation ->
+    // workspace binding immediately before runtime
+    // creation so revoked access fails closed.
+    // ==============================================
+
+    const repository = deployment.project.repository;
+
+    if (!repository) {
+      throw new RuntimeDeploymentError(
+        "RUNTIME_ACCESS_DENIED",
+        "Deployment repository is unavailable.",
+      );
+    }
+
+    const authorization = await validateWorkerAuthorization({
+      workspaceId: payload.workspaceId,
+
+      projectId: payload.projectId,
+
+      repositoryId: repository.id,
+
+      resolvedCommitSha: deployment.commitSha ?? "",
+    });
+
+    if (!authorization.authorized) {
+      throw new RuntimeDeploymentError(
+        "RUNTIME_ACCESS_DENIED",
+        authorization.message,
+      );
+    }
+
+    const trustedLocalEligible = isWorkerTrustedLocalEligible(
+      repository.fullName ?? "",
+      workerEnv.BUILD_TRUSTED_REPOSITORIES,
+    );
+
+    if (!workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY) {
+      throw new RuntimeDeploymentError(
+        "INVALID_RUNTIME_CONFIGURATION",
+        "Unrestricted local runtime execution is not supported.",
+      );
+    }
+
     // Explicit host ports are honored only for authorized trusted
     // local deployments. Dynamic allocation (0) remains the default
     // and preserves existing behavior for every other deployment.
     assertValidRequestedHostPort(payload.requestedHostPort ?? 0);
-    const trustedRepositories = workerEnv.BUILD_TRUSTED_REPOSITORIES.map(
-      (name) => name.trim().toLowerCase(),
-    );
-    const repositoryName = deployment.project.repository?.fullName?.toLowerCase();
+    const repositoryName = repository.fullName?.toLowerCase();
     const trustedLocal =
-      workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY &&
-      !!repositoryName &&
-      trustedRepositories.includes(repositoryName);
+      trustedLocalEligible &&
+      !!repositoryName;
     const requestedHostPort = trustedLocal
       ? payload.requestedHostPort ?? 0
       : 0;
@@ -997,13 +1056,33 @@ export async function processRuntimeJob(
     // Verify runtime capabilities
     // ==============================================
 
-    stage = "Docker capability probe";
+    stage = "runtime capability probe";
     const capabilities = await options.executor.probe();
 
     if (!capabilities.available) {
       throw new RuntimeDeploymentError(
         "RUNTIME_UNAVAILABLE",
         "No compatible container runtime is available.",
+      );
+    }
+
+    // ==============================================
+    // Execution eligibility
+    // ==============================================
+    //
+    // Repository access authorization is distinct from
+    // execution trust. Repositories outside the
+    // trusted-local allowlist may only run on a backend
+    // with verified strong multi-tenant isolation.
+    // ==============================================
+
+    if (
+      !trustedLocalEligible &&
+      capabilities.supportsStrongIsolation !== true
+    ) {
+      throw new RuntimeDeploymentError(
+        "RUNTIME_UNAVAILABLE",
+        "Repository is authorized but no verified isolated runtime backend is available.",
       );
     }
 

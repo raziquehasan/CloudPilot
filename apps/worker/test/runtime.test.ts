@@ -225,6 +225,7 @@ test("a container that exits during startup settles the runtime and deployment a
     LOG_RUNTIME_COLLECTION_ENABLED: "false",
     ENVIRONMENT_VARIABLE_ENCRYPTION_KEY: "",
     AUTO_RECOVERY_ENABLED: "false",
+    BUILD_TRUSTED_REPOSITORIES: "o/r",
   });
   t.after(() => {
     for (const key of Object.keys(process.env)) {
@@ -264,7 +265,15 @@ test("a container that exits during startup settles the runtime and deployment a
     deploymentOutboxEvent: { findFirst: async () => ({ jobId }) },
     deploymentBuild: { findFirst: async () => ({ id: payload.buildId, imageId, imageTag: null }) },
     deployment: { findFirst: async () => ({
-      status: "BUILD_SUCCEEDED", environment: "test", project: { repository: null },
+      status: "BUILD_SUCCEEDED", environment: "test", commitSha: null,
+      project: { repository: { id: "repo-1", fullName: "o/r" } },
+    }) },
+    repository: { findFirst: async () => ({
+      id: "repo-1", externalId: 1n, fullName: "o/r",
+      installation: {
+        id: "inst-1", installationId: 1n,
+        status: "ACTIVE", repositorySelection: "ALL",
+      },
     }) },
     deploymentRuntimeInstance: { updateMany: identity },
     $transaction: async (fn: (transaction: typeof tx) => Promise<unknown>) => fn(tx),

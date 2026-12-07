@@ -192,6 +192,45 @@ function optionalString() {
   );
 }
 
+function isValidHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+
+    return (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      url.hostname.length > 0 &&
+      url.hash === "" &&
+      url.username === "" &&
+      url.password === ""
+    );
+  } catch {
+    return false;
+  }
+}
+
+function optionalUrl() {
+  return z.preprocess(
+    (value) => {
+      if (typeof value !== "string") {
+        return value;
+      }
+
+      const normalized = value.trim();
+
+      return normalized.length > 0
+        ? normalized
+        : undefined;
+    },
+
+    z
+      .string()
+      .min(1)
+      .max(2048)
+      .refine(isValidHttpUrl, "Must be a valid http(s) URL.")
+      .optional(),
+  );
+}
+
 function resolveProjectPath(value: string): string {
   return isAbsolute(value)
     ? resolve(value)
@@ -546,7 +585,7 @@ const envSchema = z
     BUILD_ENABLED: booleanEnv(false),
 
     BUILD_EXECUTOR: z
-      .enum(["buildkit"])
+      .enum(["buildkit", "isolated"])
       .default("buildkit"),
 
     BUILD_TRUSTED_LOCAL_ONLY: booleanEnv(true),
@@ -607,6 +646,11 @@ const envSchema = z
     // ==============================================
 
     RUNTIME_ENABLED: booleanEnv(false),
+
+    RUNTIME_EXECUTOR: z
+      .enum(["docker", "isolated"])
+      .default("docker"),
+
     HEALTH_PERSISTENCE_ENABLED: booleanEnv(false),
     HEALTH_MONITORING_ENABLED: booleanEnv(false),
     MANUAL_RECOVERY_ENABLED: booleanEnv(false),
@@ -672,6 +716,44 @@ const envSchema = z
         "Must be a valid network name prefix.",
       )
       .default("cloudpilot"),
+
+    // ==============================================
+    // Isolated execution backend configuration
+    // ==============================================
+    //
+    // Isolated build/runtime execution is disabled by
+    // default. Selecting an isolated executor without a
+    // reachable, verified backend fails closed: the
+    // worker reports the capability as unavailable and
+    // untrusted workloads are rejected.
+    //
+    // The backend is an external, strongly isolated
+    // execution service. It must enforce tenant
+    // isolation, resource limits, network egress
+    // restrictions and artifact integrity; the control
+    // plane never executes repository-controlled code
+    // for these workloads.
+    // ==============================================
+
+    ISOLATED_BUILD_BACKEND_URL: optionalUrl(),
+
+    ISOLATED_BUILD_BACKEND_TOKEN: optionalString(),
+
+    ISOLATED_RUNTIME_BACKEND_URL: optionalUrl(),
+
+    ISOLATED_RUNTIME_BACKEND_TOKEN: optionalString(),
+
+    ISOLATED_BACKEND_TIMEOUT_MS: integerEnv(
+      SECOND,
+      10 * MINUTE,
+      30 * SECOND,
+    ),
+
+    ISOLATED_BACKEND_PROBE_TTL_MS: integerEnv(
+      SECOND,
+      5 * MINUTE,
+      15 * SECOND,
+    ),
 
     // ==============================================
     // Real-time deployment logging (Phase 5.6)
@@ -1228,6 +1310,72 @@ const envSchema = z
 
         message:
           "Collector renew interval must not exceed one-third of the lock TTL.",
+      });
+    }
+
+    // ==============================================
+    // Isolated execution backend consistency
+    // ==============================================
+    //
+    // Selecting an isolated executor without a backend
+    // endpoint is a configuration error. The worker
+    // must fail at startup rather than discover the
+    // misconfiguration at deployment time.
+    // ==============================================
+
+    if (
+      value.BUILD_EXECUTOR === "isolated" &&
+      value.ISOLATED_BUILD_BACKEND_URL === undefined
+    ) {
+      context.addIssue({
+        code: "custom",
+
+        path: ["ISOLATED_BUILD_BACKEND_URL"],
+
+        message:
+          "An isolated build backend URL is required when BUILD_EXECUTOR=isolated.",
+      });
+    }
+
+    if (
+      value.BUILD_EXECUTOR === "isolated" &&
+      value.ISOLATED_BUILD_BACKEND_TOKEN === undefined
+    ) {
+      context.addIssue({
+        code: "custom",
+
+        path: ["ISOLATED_BUILD_BACKEND_TOKEN"],
+
+        message:
+          "An isolated build backend token is required when BUILD_EXECUTOR=isolated.",
+      });
+    }
+
+    if (
+      value.RUNTIME_EXECUTOR === "isolated" &&
+      value.ISOLATED_RUNTIME_BACKEND_URL === undefined
+    ) {
+      context.addIssue({
+        code: "custom",
+
+        path: ["ISOLATED_RUNTIME_BACKEND_URL"],
+
+        message:
+          "An isolated runtime backend URL is required when RUNTIME_EXECUTOR=isolated.",
+      });
+    }
+
+    if (
+      value.RUNTIME_EXECUTOR === "isolated" &&
+      value.ISOLATED_RUNTIME_BACKEND_TOKEN === undefined
+    ) {
+      context.addIssue({
+        code: "custom",
+
+        path: ["ISOLATED_RUNTIME_BACKEND_TOKEN"],
+
+        message:
+          "An isolated runtime backend token is required when RUNTIME_EXECUTOR=isolated.",
       });
     }
   });

@@ -15,6 +15,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { join, resolve, sep } from "node:path";
 
 import { prisma } from "@cloudpilot/database";
 
@@ -39,6 +40,19 @@ import { workerEnv } from "../config/env.js";
 import { workerLogger } from "../config/logger.js";
 
 import { WorkspaceManager } from "../source/workspace.js";
+
+import {
+  validateWorkerAuthorization,
+  isWorkerTrustedLocalEligible,
+} from "../authorization/repository-authorization.js";
+
+import { detectFramework } from "../detection/framework-detector.js";
+
+import {
+  BuildPlanError,
+  generateBuildPlan,
+  writeGeneratedBuildPlan,
+} from "../detection/build-config-generator.js";
 
 import {
   BuildEngineError,
@@ -983,6 +997,7 @@ function createBuildMonitor(
 async function resolveBuildSource(
   payload: BuildJob,
   workspace: WorkspaceManager,
+  executor: BuildExecutor,
 ): Promise<BuildSourceContext> {
   const deployment =
     await prisma.deployment.findFirst({
@@ -1040,8 +1055,34 @@ async function resolveBuildSource(
     );
   }
 
-  const repositoryFullName =
-    deployment.project.repository?.fullName;
+  // ================================================
+  // Validate repository authorization
+  // ================================================
+
+  // Fetch repository ID and fullName from database (not in queue payload)
+  const project = await prisma.project.findFirst({
+    where: {
+      id: payload.projectId,
+      workspaceId: payload.workspaceId,
+    },
+    select: {
+      repository: {
+        select: {
+          id: true,
+          fullName: true,
+        },
+      },
+    },
+  });
+
+  if (!project?.repository) {
+    throw new BuildError(
+      "SOURCE_WORKSPACE_UNAVAILABLE",
+      "Deployment repository is unavailable.",
+    );
+  }
+
+  const repositoryFullName = project.repository.fullName;
 
   if (
     !repositoryFullName ||
@@ -1052,6 +1093,42 @@ async function resolveBuildSource(
       "Deployment repository is unavailable.",
     );
   }
+
+  const authResult = await validateWorkerAuthorization({
+    workspaceId: payload.workspaceId,
+
+    projectId: payload.projectId,
+
+    repositoryId: project.repository.id,
+
+    resolvedCommitSha: payload.resolvedCommitSha,
+  });
+
+  if (!authResult.authorized) {
+    // Map worker authorization blocker to build error code
+    const buildErrorCode = authResult.blocker === "REPOSITORY_ACCESS_DENIED"
+      ? "BUILD_POLICY_VIOLATION"
+      : "BUILDER_UNAVAILABLE";
+
+    throw new BuildError(
+      buildErrorCode,
+      authResult.message,
+    );
+  }
+
+  // ================================================
+  // Validate execution eligibility
+  // ================================================
+  //
+  // Separate repository authorization from execution trust.
+  // GitHub authorization establishes whether the user may
+  // access and deploy the repository. It does NOT establish
+  // whether repository-controlled code is safe to execute
+  // on the CloudPilot control-plane host.
+  //
+  // Trusted-local execution requires explicit allowlist.
+  // Isolated execution requires a verified backend.
+  // ================================================
 
   /**
    * Local Docker is not a strong multi-tenant
@@ -1069,18 +1146,40 @@ async function resolveBuildSource(
     );
   }
 
-  const trustedRepository =
-    workerEnv.BUILD_TRUSTED_REPOSITORIES.some(
-      (entry) =>
-        entry.trim().toLowerCase() ===
-        repositoryFullName.toLowerCase(),
-    );
+  const trustedLocalEligible = isWorkerTrustedLocalEligible(
+    repositoryFullName,
+    workerEnv.BUILD_TRUSTED_REPOSITORIES,
+  );
 
-  if (!trustedRepository) {
-    throw new BuildError(
-      "BUILD_POLICY_VIOLATION",
-      "Repository is not authorized for local builds.",
-    );
+  /**
+   * Execution path selection.
+   *
+   * Trusted-local repositories build on the
+   * control-plane builder. GitHub-authorized but
+   * untrusted repositories may only proceed when the
+   * configured executor advertises verified strong
+   * multi-tenant isolation. Anything else fails closed.
+   */
+  if (!trustedLocalEligible) {
+    let capabilities;
+    try {
+      capabilities = await executor.probe();
+    } catch {
+      throw new BuildError(
+        "BUILDER_UNAVAILABLE",
+        "The isolated build backend could not be verified.",
+      );
+    }
+
+    if (
+      !capabilities.available ||
+      capabilities.supportsStrongIsolation !== true
+    ) {
+      throw new BuildError(
+        "BUILD_POLICY_VIOLATION",
+        "Repository is authorized but no verified isolated build backend is available.",
+      );
+    }
   }
 
   const preparation =
@@ -1144,20 +1243,116 @@ async function resolveBuildSource(
     );
   }
 
+  const buildConfiguration =
+    deployment.project.buildConfiguration;
+
+  let dockerfilePath =
+    buildConfiguration?.dockerfilePath ?? null;
+
+  let buildContextPath =
+    buildConfiguration?.rootDirectory ?? null;
+
+  /**
+   * Framework detection and platform-managed build
+   * plans.
+   *
+   * Detection only inspects file names and manifest
+   * contents; it never executes repository-controlled
+   * code. It runs when the project has not supplied an
+   * explicit Dockerfile path.
+   */
+  if (!dockerfilePath) {
+    try {
+      const detection =
+        await detectFramework(sourceDir);
+
+      const appRoot =
+        detection.applicationRoot === "."
+          ? sourceDir
+          : resolve(
+              sourceDir,
+              detection.applicationRoot,
+            );
+
+      const contained =
+        appRoot === sourceDir ||
+        appRoot.startsWith(sourceDir + sep);
+
+      if (contained) {
+        if (detection.framework === "dockerfile") {
+          buildContextPath =
+            detection.applicationRoot === "."
+              ? buildContextPath
+              : detection.applicationRoot;
+          dockerfilePath =
+            detection.dockerfilePath ?? "Dockerfile";
+        } else if (detection.framework !== "unknown") {
+          const plan = await generateBuildPlan(
+            detection,
+            appRoot,
+            workerEnv.RUNTIME_CONTAINER_PORT,
+          );
+
+          if (plan) {
+            dockerfilePath =
+              await writeGeneratedBuildPlan(
+                plan,
+                appRoot,
+              );
+            buildContextPath =
+              detection.applicationRoot === "."
+                ? buildContextPath
+                : detection.applicationRoot;
+          } else {
+            throw new BuildError(
+              "DOCKERFILE_NOT_FOUND",
+              `Detected ${detection.framework} but no verified build plan exists for it.`,
+            );
+          }
+        } else {
+          throw new BuildError(
+            "DOCKERFILE_NOT_FOUND",
+            "No Dockerfile or supported application manifest was found in the repository.",
+          );
+        }
+      }
+    } catch (error) {
+      if (
+        error instanceof BuildError ||
+        error instanceof BuildPlanError
+      ) {
+        throw error instanceof BuildError
+          ? error
+          : new BuildError(
+              "DOCKERFILE_NOT_FOUND",
+              error.message,
+            );
+      }
+
+      workerLogger.warn(
+        {
+          deploymentId: payload.deploymentId,
+          projectId: payload.projectId,
+          error:
+            error instanceof Error
+              ? error.message
+              : String(error),
+        },
+        "Framework detection failed; continuing with default Dockerfile resolution.",
+      );
+    }
+  }
+
   return {
     sourceDir,
 
-    dockerfilePath:
-      deployment.project.buildConfiguration
-        ?.dockerfilePath ?? null,
+    dockerfilePath,
 
-    buildContextPath:
-      deployment.project.buildConfiguration
-        ?.rootDirectory ?? null,
+    buildContextPath,
 
     repositoryFullName,
 
-    trustedRepository,
+    trustedRepository: trustedLocalEligible,
   };
 }
 
@@ -1993,6 +2188,8 @@ export async function processBuildJob(
           payload,
 
           options.workspace,
+
+          options.executor,
         );
 
       if (monitor.signal.aborted) {
