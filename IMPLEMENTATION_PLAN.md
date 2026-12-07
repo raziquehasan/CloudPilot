@@ -230,3 +230,29 @@ For isolated execution backend:
   authorization eligibility. Live multi-repo deployment validation
   requires the isolated backend infrastructure (see docs).
 - Stage I: `docs/dynamic-repository-authorization.md` added.
+
+## Phase 7 addendum (feat/isolated-execution-infrastructure)
+
+- Independent audit of PR #46 completed; findings and resolutions in
+  `docs/security-audit-phase7.md`.
+- Isolated backend service implemented (`apps/isolated-backend`) with the
+  full build/runtime/image/network/container contract, defensive tar
+  extraction, scoped bearer auth, resource limits and fail-closed
+  capability advertisement. Verified end-to-end against a local Docker
+  daemon (contract + generated-plan viability only — NOT production
+  isolation).
+- Terraform definitions for a dedicated backend host added under
+  `infrastructure/terraform/aws/isolated-execution/` — NOT applied
+  (zero-spend constraint; see `docs/isolated-execution.md`).
+- Pre-deployment framework detection endpoint
+  (`POST /projects/:id/detect-framework`) resolves the Dockerfile-less
+  deadlock; readiness reports `autoConfigurable` and the UI no longer
+  permanently blocks supported Dockerfile-less repositories.
+- Generated nginx plans now run under the enforced read-only rootfs
+  (tmpfs temp paths, `USER nginx`, `/run`+`/var/tmp` tmpfs mounts).
+- Context tar packing hardened (secret/cache pruning, spec-compliant
+  archive) and backend client hardened (no redirects, bounded responses,
+  backend identity pinning via `ISOLATED_BACKEND_ID`).
+- Status: PARTIAL — real strong isolation requires the dedicated backend
+  host; arbitrary-repository execution stays gated until provisioned and
+  verified in staging.

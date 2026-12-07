@@ -58,6 +58,7 @@ import {
   IsolatedBackendError,
   isolatedBackendRequest,
   probeIsolatedBackend,
+  readBoundedText,
 } from "../execution/isolated-backend.js";
 
 // ==================================================
@@ -165,7 +166,11 @@ async function parseJson<T>(
   schema: z.ZodType<T>,
 ): Promise<T | null> {
   try {
-    const parsed = schema.safeParse(await response.json());
+    const body = await readBoundedText(response);
+    if (body === null) {
+      return null;
+    }
+    const parsed = schema.safeParse(JSON.parse(body));
     return parsed.success ? parsed.data : null;
   } catch {
     return null;

@@ -743,6 +743,12 @@ const envSchema = z
 
     ISOLATED_RUNTIME_BACKEND_TOKEN: optionalString(),
 
+    // Expected backend instance identity. When set, the
+    // worker only trusts a backend whose health endpoint
+    // reports this exact ID, preventing a substituted or
+    // rogue endpoint from claiming isolation capabilities.
+    ISOLATED_BACKEND_ID: optionalString(),
+
     ISOLATED_BACKEND_TIMEOUT_MS: integerEnv(
       SECOND,
       10 * MINUTE,

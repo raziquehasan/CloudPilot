@@ -50,6 +50,7 @@ export interface IsolatedBackendCapabilities {
 const backendHealthSchema = z
   .object({
     status: z.literal("ok"),
+    backendId: z.string().trim().min(1).max(128).optional(),
     capabilities: z
       .object({
         strongIsolation: z.boolean(),
@@ -60,6 +61,13 @@ const backendHealthSchema = z
       .strict(),
   })
   .strict();
+
+/**
+ * Maximum accepted JSON response size. Capability and
+ * inspection payloads are small; anything larger is
+ * treated as a protocol violation.
+ */
+const MAX_JSON_RESPONSE_BYTES = 256 * 1024;
 
 // ==================================================
 // Configuration
@@ -130,7 +138,11 @@ export async function probeIsolatedBackend(
     return cached.capabilities;
   }
 
-  const capabilities = await requestCapabilities(config, options?.signal);
+  const capabilities = await requestCapabilities(
+    config,
+    kind,
+    options?.signal,
+  );
 
   probeCache.set(kind, { capabilities, checkedAt: Date.now() });
 
@@ -139,6 +151,7 @@ export async function probeIsolatedBackend(
 
 async function requestCapabilities(
   config: IsolatedBackendConfig,
+  kind: IsolatedBackendKind,
   signal?: AbortSignal,
 ): Promise<IsolatedBackendCapabilities | null> {
   const timeout = AbortSignal.timeout(config.timeoutMs);
@@ -153,8 +166,19 @@ async function requestCapabilities(
         authorization: `Bearer ${config.token}`,
         accept: "application/json",
       },
+      // Never follow redirects: the bearer token must not
+      // be forwarded to an unintended origin.
+      redirect: "manual",
       signal: combined,
     });
+
+    if (response.status >= 300 && response.status < 400) {
+      workerLogger.warn(
+        { kind: "backend", status: response.status },
+        "Isolated backend attempted a redirect",
+      );
+      return null;
+    }
 
     if (!response.ok) {
       workerLogger.warn(
@@ -164,14 +188,51 @@ async function requestCapabilities(
       return null;
     }
 
-    const parsed = backendHealthSchema.safeParse(
-      await response.json(),
-    );
+    const body = await readBoundedText(response);
+
+    if (body === null) {
+      workerLogger.warn(
+        { kind: "backend" },
+        "Isolated backend health response is oversized",
+      );
+      return null;
+    }
+
+    let json: unknown;
+    try {
+      json = JSON.parse(body);
+    } catch {
+      workerLogger.warn(
+        { kind: "backend" },
+        "Isolated backend health response is invalid",
+      );
+      return null;
+    }
+
+    const parsed = backendHealthSchema.safeParse(json);
 
     if (!parsed.success) {
       workerLogger.warn(
         { kind: "backend" },
         "Isolated backend health response is invalid",
+      );
+      return null;
+    }
+
+    // When an expected backend identity is configured,
+    // the backend must prove it is that exact instance.
+    // Self-asserted capabilities alone are not proof of
+    // isolation; identity binding prevents a rogue or
+    // substituted endpoint from claiming the contract.
+    const expectedId = workerEnv.ISOLATED_BACKEND_ID;
+
+    if (
+      expectedId !== undefined &&
+      parsed.data.backendId !== expectedId
+    ) {
+      workerLogger.warn(
+        { kind: "backend" },
+        "Isolated backend identity mismatch",
       );
       return null;
     }
@@ -201,6 +262,57 @@ export class IsolatedBackendError extends Error {
     this.name = "IsolatedBackendError";
     this.status = status;
   }
+}
+
+/**
+ * Read a response body as text with a hard size bound.
+ * Returns null when the body exceeds the limit.
+ */
+export async function readBoundedText(
+  response: Response,
+  maxBytes = MAX_JSON_RESPONSE_BYTES,
+): Promise<string | null> {
+  const declared = Number(response.headers.get("content-length") ?? "0");
+
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    return null;
+  }
+
+  if (!response.body) {
+    return "";
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return new TextDecoder().decode(merged);
 }
 
 /**
@@ -242,8 +354,18 @@ export async function isolatedBackendRequest(
       ...options?.headers,
     },
     body: options?.body ?? null,
+    // Never follow redirects: the bearer token must not
+    // be forwarded to an unintended origin.
+    redirect: "manual",
     signal,
   });
+
+  if (response.status >= 300 && response.status < 400) {
+    throw new IsolatedBackendError(
+      response.status,
+      "Isolated backend attempted a redirect.",
+    );
+  }
 
   if (!response.ok) {
     // Do not read or log the response body; it may

@@ -973,10 +973,13 @@ async function createDeployment(
         // ==============================================
         //
         // Bounds concurrent builds, runtime startups,
-        // and queued work per workspace. Counted inside
-        // the admission transaction so concurrent
-        // requests cannot race past the limit.
+        // and queued work per workspace. A transaction-
+        // scoped advisory lock serializes concurrent
+        // admissions for the same workspace so the count
+        // cannot be raced past the limit.
         // ==============================================
+
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`deployment-quota:${scope.workspaceId}`}))`;
 
         const activeDeploymentCount =
           await tx.deployment.count({

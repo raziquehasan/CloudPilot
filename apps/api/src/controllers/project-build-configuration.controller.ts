@@ -3,6 +3,12 @@ import type { Request, Response } from "express";
 import { Prisma, prisma } from "@cloudpilot/database";
 import { requireAuth, requireCsrf } from "../middlewares/auth.middleware.js";
 import { projectIdSchema, buildConfigurationSchema } from "../validators/project-intelligence.validator.js";
+import { authorizeRepositoryAccess } from "../services/repository-authorization.service.js";
+import {
+  detectProjectFramework,
+  FrameworkDetectionError,
+} from "../services/framework-detection.service.js";
+import { logger } from "../config/logger.js";
 
 export const canManage = (role: string) => role === "OWNER" || role === "ADMIN";
 const configSelect = {
@@ -127,8 +133,191 @@ async function resetConfiguration(req: Request, res: Response): Promise<void> {
   }
 }
 
+// ==================================================
+// Pre-deployment framework detection
+// ==================================================
+//
+// Detects the deployable framework for the connected
+// repository using GitHub metadata APIs only — no
+// repository-controlled code is executed. The result is
+// persisted into the build configuration ONLY for fields
+// the user has not explicitly set, so saved overrides
+// are always preserved. The worker re-runs deterministic
+// detection against the immutable deployment commit at
+// build time; this endpoint exists to unblock
+// Dockerfile-less repositories before admission and to
+// show users what will be built.
+// ==================================================
+
+const FULL_NAME_PATTERN =
+  /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/u;
+
+async function detectFramework(req: Request, res: Response): Promise<void> {
+  const scope = await resolveProject(req, res);
+  if (!scope) return;
+
+  const repository = await prisma.repository.findFirst({
+    where: { workspaceId: scope.workspaceId, projectId: scope.projectId },
+    select: {
+      id: true,
+      fullName: true,
+      selectedBranch: true,
+      installation: {
+        select: { installationId: true, status: true },
+      },
+    },
+  });
+
+  if (
+    !repository?.fullName ||
+    !repository.installation?.installationId ||
+    repository.installation.status !== "ACTIVE" ||
+    !FULL_NAME_PATTERN.test(repository.fullName)
+  ) {
+    sendError(
+      res,
+      409,
+      "REPOSITORY_NOT_CONNECTED",
+      "Connect an authorized GitHub repository before detecting the framework.",
+    );
+    return;
+  }
+
+  const branch = repository.selectedBranch;
+  if (!branch) {
+    sendError(
+      res,
+      409,
+      "BRANCH_REQUIRED",
+      "Select a repository branch before detecting the framework.",
+    );
+    return;
+  }
+
+  const authorization = await authorizeRepositoryAccess({
+    workspaceId: scope.workspaceId,
+    projectId: scope.projectId,
+    repositoryId: repository.id,
+    userId: req.userId!,
+    requestedBranch: branch,
+  });
+
+  if (!authorization.authorized) {
+    sendError(
+      res,
+      403,
+      authorization.blocker ?? "REPOSITORY_ACCESS_DENIED",
+      authorization.message ?? "Repository access could not be verified.",
+    );
+    return;
+  }
+
+  const [owner, repo] = repository.fullName.split("/");
+
+  try {
+    const detection = await detectProjectFramework({
+      installationId: repository.installation.installationId,
+      owner: owner!,
+      repo: repo!,
+      branch,
+    });
+
+    // Persist detected values only into unset fields.
+    // Explicit user configuration always wins.
+    const existing = await prisma.projectBuildConfiguration.findUnique({
+      where: {
+        workspaceId_projectId: {
+          workspaceId: scope.workspaceId,
+          projectId: scope.projectId,
+        },
+      },
+      select: configSelect,
+    });
+
+    const detectedValues: Record<string, string | number | null> = {};
+
+    if (detection.framework !== "unknown" && !existing?.framework) {
+      detectedValues.framework = detection.framework;
+    }
+    if (detection.applicationRoot !== "." && !existing?.rootDirectory) {
+      detectedValues.rootDirectory = detection.applicationRoot;
+    }
+    if (detection.packageManager && !existing?.packageManager) {
+      detectedValues.packageManager = detection.packageManager;
+    }
+    if (!existing?.dockerfilePath && detection.dockerfilePath) {
+      detectedValues.dockerfilePath = detection.dockerfilePath;
+    }
+
+    if (Object.keys(detectedValues).length > 0) {
+      await prisma.projectBuildConfiguration.upsert({
+        where: {
+          workspaceId_projectId: {
+            workspaceId: scope.workspaceId,
+            projectId: scope.projectId,
+          },
+        },
+        create: {
+          workspaceId: scope.workspaceId,
+          projectId: scope.projectId,
+          ...detectedValues,
+        } as Prisma.ProjectBuildConfigurationUncheckedCreateInput,
+        update: detectedValues as Prisma.ProjectBuildConfigurationUncheckedUpdateInput,
+        select: configSelect,
+      });
+    }
+
+    res.json({
+      success: true,
+      data: {
+        detection: {
+          framework: detection.framework,
+          applicationRoot: detection.applicationRoot,
+          dockerfilePath: detection.dockerfilePath,
+          packageManager: detection.packageManager,
+          lockfile: detection.lockfile,
+          confidence: detection.confidence,
+          detectedFiles: detection.detectedFiles,
+          commitSha: detection.commitSha,
+        },
+        configuration: {
+          ...existing,
+          ...Object.fromEntries(
+            Object.entries(detectedValues).map(([k, v]) => [
+              k,
+              v ?? existing?.[k as keyof typeof existing] ?? null,
+            ]),
+          ),
+        },
+      },
+    });
+  } catch (error) {
+    if (error instanceof FrameworkDetectionError) {
+      const status =
+        error.code === "GITHUB_RATE_LIMITED"
+          ? 429
+          : error.code === "GITHUB_UNAVAILABLE"
+            ? 503
+            : 502;
+      sendError(res, status, error.code, error.message);
+      return;
+    }
+    logger.error(
+      { error: error instanceof Error ? error.message : "unknown" },
+      "Framework detection failed",
+    );
+    sendError(
+      res,
+      502,
+      "DETECTION_FAILED",
+      "Framework detection could not be completed.",
+    );
+  }
+}
+
 export const projectBuildConfigurationRouter = Router();
 projectBuildConfigurationRouter.use(requireAuth);
 projectBuildConfigurationRouter.get("/:projectId/build-config", getConfiguration);
 projectBuildConfigurationRouter.put("/:projectId/build-config", requireCsrf, saveConfiguration);
 projectBuildConfigurationRouter.delete("/:projectId/build-config", requireCsrf, resetConfiguration);
+projectBuildConfigurationRouter.post("/:projectId/detect-framework", requireCsrf, detectFramework);

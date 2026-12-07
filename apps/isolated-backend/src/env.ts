@@ -1,0 +1,139 @@
+/**
+ * CloudPilot — Isolated Backend Environment
+ *
+ * Configuration for the dedicated isolated execution
+ * backend. This service is intended to run on a
+ * separate host/VM from the CloudPilot control plane.
+ * It is the ONLY component permitted to execute
+ * untrusted repository build and runtime workloads.
+ */
+
+import { z } from "zod";
+
+const optionalString = () =>
+  z.preprocess((value) => {
+    if (typeof value !== "string") {
+      return value;
+    }
+    const normalized = value.trim();
+    return normalized.length > 0 ? normalized : undefined;
+  }, z.string().min(1).optional());
+
+const port = z.coerce.number().int().min(1).max(65_535);
+
+const envSchema = z.object({
+  NODE_ENV: z
+    .enum(["development", "test", "production"])
+    .default("production"),
+
+  PORT: port.default(8090),
+
+  /**
+   * Stable identity reported by /healthz. The control
+   * plane pins ISOLATED_BACKEND_ID to this value so a
+   * substituted endpoint cannot impersonate the backend.
+   */
+  BACKEND_ID: z.string().trim().min(1).max(128),
+
+  /**
+   * Docker Engine socket. On the dedicated backend host
+   * this is the ONLY Docker daemon the service can
+   * reach — never the control-plane daemon.
+   */
+  DOCKER_SOCKET: z.string().trim().min(1).default("/var/run/docker.sock"),
+
+  /**
+   * Bearer tokens scoped by role. The build executor
+   * and runtime executor use separate credentials so a
+   * leaked build token cannot manage tenant containers.
+   */
+  BUILD_TOKEN: z.string().trim().min(16).max(512),
+  RUNTIME_TOKEN: z.string().trim().min(16).max(512),
+
+  /** Directory for per-build extraction workspaces. */
+  WORK_ROOT: z.string().trim().min(1).default("/var/lib/cloudpilot-isolated/work"),
+
+  /** Docker network prefix for tenant runtime networks. */
+  NETWORK_PREFIX: z.string().trim().min(1).max(64).default("cp-tenant-"),
+
+  /**
+   * Address tenant container ports bind to on this host.
+   * Loopback is wrong for a remote backend — the
+   * control-plane ingress must reach the port, so the
+   * default is all interfaces and host firewall rules
+   * (see infrastructure) restrict source addresses.
+   */
+  HOST_BIND_ADDRESS: z.string().trim().min(1).max(64).default("0.0.0.0"),
+
+  /** Maximum accepted build context archive size. */
+  MAX_CONTEXT_BYTES: z.coerce
+    .number()
+    .int()
+    .min(1024)
+    .max(2 * 1024 * 1024 * 1024)
+    .default(512 * 1024 * 1024),
+
+  /** Maximum files extracted from a build context. */
+  MAX_CONTEXT_FILES: z.coerce
+    .number()
+    .int()
+    .min(16)
+    .max(1_000_000)
+    .default(50_000),
+
+  /** Build execution timeout in milliseconds. */
+  BUILD_TIMEOUT_MS: z.coerce
+    .number()
+    .int()
+    .min(10_000)
+    .max(3_600_000)
+    .default(900_000),
+
+  /** Runtime container startup timeout in milliseconds. */
+  CONTAINER_START_TIMEOUT_MS: z.coerce
+    .number()
+    .int()
+    .min(1_000)
+    .max(300_000)
+    .default(60_000),
+
+  /**
+   * Operator attestation that the host enforces network
+   * egress restriction (firewall/security group blocking
+   * link-local metadata and RFC1918 control-plane
+   * ranges). The backend refuses to advertise
+   * networkIsolation without this flag.
+   */
+  EGRESS_RESTRICTED: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+
+  /**
+   * Operator attestation that this process runs on a
+   * dedicated host/VM with no control-plane credentials,
+   * databases, or workloads. Advertised as
+   * strongIsolation.
+   */
+  DEDICATED_HOST: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+
+  LOG_LEVEL: optionalString(),
+});
+
+export type BackendEnv = z.infer<typeof envSchema>;
+
+export function loadEnv(): BackendEnv {
+  const parsed = envSchema.safeParse(process.env);
+
+  if (!parsed.success) {
+    const issues = parsed.error.issues
+      .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
+      .join("; ");
+    throw new Error(`Invalid isolated-backend environment: ${issues}`);
+  }
+
+  return parsed.data;
+}

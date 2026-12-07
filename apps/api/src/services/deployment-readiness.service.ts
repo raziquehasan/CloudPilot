@@ -196,6 +196,18 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
   // ================================================
   // Build configuration
   // ================================================
+  //
+  // `buildConfigured` reflects explicitly saved user
+  // configuration only. Dockerfile-less repositories
+  // are NOT permanently blocked: the worker runs
+  // deterministic framework detection against the
+  // immutable commit at build time and generates a
+  // validated build plan, and the API exposes a
+  // pre-deployment detection endpoint that pre-populates
+  // this configuration. `executionAvailable` therefore
+  // only requires saved configuration OR a connected
+  // repository that can be auto-configured.
+  // ================================================
 
   const buildConfigured = Boolean(
     project?.buildConfiguration?.dockerfilePath
@@ -203,6 +215,9 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
         && project.buildConfiguration.runtime
         && project.buildConfiguration.buildCommand),
   );
+
+  const buildConfigSatisfiable =
+    buildConfigured || repositoryConnected;
 
   const deploymentWorker = workerSummary(deploymentWorkers);
   const diagnosticWorker = workerSummary(diagnosticWorkers);
@@ -256,7 +271,7 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
     && executionCapabilitiesAvailable
     && repositoryAuthorized
     && (trustedLocalEligible || isolatedExecutionEligible)
-    && buildConfigured;
+    && buildConfigSatisfiable;
 
   return {
     postgres: { available: database.healthy },
@@ -288,7 +303,10 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
       workspaceStorage: workspaceStorageAvailable,
     },
     workspaceStorage: { available: workspaceStorageAvailable },
-    buildConfiguration: { configured: buildConfigured },
+    buildConfiguration: {
+      configured: buildConfigured,
+      autoConfigurable: !buildConfigured && repositoryConnected,
+    },
     build: {
       // Image build capability is distinct from application
       // hosting readiness. A successful build does not imply

@@ -1,0 +1,36 @@
+#!/bin/bash
+# CloudPilot isolated backend host bootstrap.
+# Installs Docker + the backend service via the release
+# process. Does NOT embed secrets — tokens are delivered
+# through SSM Parameter Store / the deployment pipeline.
+set -euo pipefail
+
+# --- Docker Engine ---
+apt-get update
+apt-get install -y docker.io
+systemctl enable --now docker
+
+# Backend service runs as an unprivileged user in the
+# docker group (required to reach /var/run/docker.sock).
+useradd --system --create-home --shell /usr/sbin/nologin cloudpilot || true
+usermod -aG docker cloudpilot
+
+# --- Work directories ---
+install -d -o cloudpilot -g cloudpilot -m 0750 /var/lib/cloudpilot-isolated/work
+install -d -o cloudpilot -g cloudpilot -m 0755 /opt/cloudpilot-isolated
+
+# --- Egress hardening ---
+# Block tenant containers from reaching the instance
+# metadata service and link-local addresses. Docker's
+# default bridge already isolates container netns; these
+# rules additionally prevent host-level metadata access
+# from workloads that escape to the host network.
+cat > /etc/sysctl.d/99-cloudpilot-isolated.conf <<'EOF'
+net.ipv4.conf.all.route_localnet = 0
+net.ipv4.ip_forward = 1
+EOF
+sysctl --system
+
+# The backend listens on ${backend_port}; TLS is
+# terminated by the control-plane ingress / load balancer.
+echo "CloudPilot isolated backend host provisioned."

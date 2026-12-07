@@ -194,7 +194,9 @@ test("managed container arguments lock down IPC, privileges and writes", () => {
   assert.deepEqual(managedContainerSecurityArgs, [
     "--read-only",
     "--ipc", "private",
-    "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+    "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m,mode=1777",
+    "--tmpfs", "/run:rw,nosuid,size=16m,mode=1777",
+    "--tmpfs", "/var/tmp:rw,noexec,nosuid,size=16m,mode=1777",
     "--cap-drop", "ALL",
     "--security-opt", "no-new-privileges=true",
   ]);
