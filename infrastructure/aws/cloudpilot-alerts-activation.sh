@@ -143,6 +143,12 @@ prop() {
 }
 
 
+verify_port_free() {
+    local listeners
+    listeners=$(ss -Hlnpt 'sport = :8102') || return 1
+    [[ -z $listeners ]]
+}
+
 verify_listener() {
     local pid=$1 listeners
 
@@ -215,7 +221,60 @@ for key, expected in (
     ]
     if matches != [expected]:
         sys.exit(1)
-' "$pid"
+' "$pid" || return 1
+
+    local status
+
+    status=$(curl --noproxy '*' -sS --max-time 5 \
+        -o /dev/null -w '%{http_code}' \
+        http://127.0.0.1:8101/api/v1/alerts/overview) ||
+        return 1
+
+    [[ $status == 404 ]] || return 1
+
+    [[ $(ctl show "$primary" -p MainPID --value) == "$pid" ]] ||
+        return 1
+
+    return 0
+}
+
+verify_primary_recovered() {
+    local primary=cloudpilot-api.service pid status
+
+    [[ $(ctl show "$primary" -p ActiveState --value) == active ]] ||
+        return 1
+
+    pid=$(ctl show "$primary" -p MainPID --value) || return 1
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+
+    python3 -I -c '
+import sys
+from pathlib import Path
+
+values = Path("/proc", sys.argv[1], "environ").read_bytes().split(b"\0")
+
+for key, allowed in (
+    (b"API_RUNTIME_PROFILE", [b"primary"]),
+    (b"DEDICATED_ALERTS_API_ENABLED", [b"false"]),
+):
+    matches = [
+        value.split(b"=", 1)[1]
+        for value in values
+        if value.startswith(key + b"=")
+    ]
+    if matches and matches != allowed:
+        sys.exit(1)
+' "$pid" || return 1
+
+    status=$(curl --noproxy '*' -sS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8101/api/v1/alerts/overview) ||
+        return 1
+
+    [[ $status == 401 ]] || return 1
+
+    [[ $(ctl show "$primary" -p MainPID --value) == "$pid" ]] ||
+        return 1
+
+    return 0
 }
 
 routing=/etc/nginx/cloudpilot/access-closed.conf
@@ -232,24 +291,36 @@ publish_routing() {
     local candidate=$1 temporary
 
     routing_file_safe || return 1
+    [[ -f $candidate && ! -L $candidate ]] || return 1
+
+    timeout 15s systemctl is-active --quiet nginx || return 1
 
     temporary=$(mktemp "${routing%/*}/.alerts-routing.XXXXXXXX") ||
         return 1
 
-    install -o root -g root -m 0644 "$candidate" "$temporary" ||
+    if ! install -o root -g root -m 0644 "$candidate" "$temporary" ||
+       ! sync -f "$temporary" ||
+       ! mv -Tf -- "$temporary" "$routing"; then
+        rm -f -- "$temporary"
         return 1
-    sync -f "$temporary" || return 1
-    mv -Tf -- "$temporary" "$routing" || return 1
+    fi
+
     sync -f "${routing%/*}" || return 1
 
     timeout 15s nginx -t || return 1
     timeout 30s systemctl reload nginx || return 1
+    timeout 15s systemctl is-active --quiet nginx || return 1
+    cmp -s "$routing" "$candidate" || return 1
+
+    return 0
 }
 
+
 verify_activation_state() {
-    private_directory "$state"
-    private_file "$state/release-id"
-    [[ $(<"$state/release-id") == "$release" ]]
+    private_directory "$state" || return 1
+    private_file "$state/release-id" || return 1
+    [[ $(<"$state/release-id") == "$release" ]] || return 1
+    return 0
 }
 
 if [[ $mode == cutover ]]; then
@@ -264,8 +335,8 @@ if [[ $mode == cutover ]]; then
     [[ ! -e $state/routing.previous &&
        ! -L $state/routing.previous ]]
 
-    cmp -s "$routing" "$closed" ||
-        cmp -s "$routing" "$legacy"
+    # Alerts cutover must not reopen closed ingress.
+    cmp -s "$routing" "$legacy"
 
     ready
     verify_primary
@@ -281,14 +352,20 @@ if [[ $mode == cutover ]]; then
     step=publish-dedicated-routing
 
     if ! publish_routing "$dedicated"; then
-        publish_routing "$closed"
-        printf 'NO-GO: Cutover failed; closed routing restored.\n' >&2
+        if ! publish_routing "$closed"; then
+            printf 'CRITICAL: Ingress closure failed; operator recovery required.\n' >&2
+            exit 1
+        fi
+        printf 'NO-GO: Cutover failed; closed configuration published.\n' >&2
         exit 1
     fi
 
     if ! ready || ! verify_primary; then
-        publish_routing "$closed"
-        printf 'NO-GO: Post-cutover checks failed; ingress closed.\n' >&2
+        if ! publish_routing "$closed"; then
+            printf 'CRITICAL: Ingress closure failed; operator recovery required.\n' >&2
+            exit 1
+        fi
+        printf 'NO-GO: Post-cutover checks failed; closed configuration published.\n' >&2
         exit 1
     fi
 
@@ -308,8 +385,10 @@ if [[ $mode == restore ]]; then
     root_directory /etc/nginx/cloudpilot
     routing_file_safe
 
+    # Recovery also covers interruption before routing publication.
     cmp -s "$routing" "$dedicated" ||
-        cmp -s "$routing" "$closed"
+        cmp -s "$routing" "$closed" ||
+        cmp -s "$routing" "$legacy"
 
     step=authorize-restore
     confirm "RESTORE-ALERTS-$release"
@@ -340,7 +419,7 @@ if [[ $mode == start ]]; then
     [[ ! -e $state && ! -L $state ]]
     [[ ! -e $unit_path && ! -L $unit_path ]]
     [[ $(prop LoadState) == not-found ]]
-    [[ -z $(ss -Hlnpt 'sport = :8102') ]]
+    verify_port_free
 
     step=authorize-start
     confirm "START-ALERTS-$release"
@@ -440,20 +519,25 @@ else
 
     [[ $(prop LoadState) == not-found ]]
 
+    step=verify-service-stopped
+
+    verify_port_free
+
     touch "$state/service-stopped"
     sync -f "$state"
 
     printf 'PASS [alerts-service-stopped]\n'
-    step=archive-activation-state
+    step=retain-activation-state
 
-    [[ -z $(ss -Hlnpt 'sport = :8102') ]]
+    # Preserve the release interlock until primary recovery is verified.
+    printf 'PASS [alerts-service-stopped-state-retained]\n'
+    if verify_primary_recovered; then
+        printf 'PASS [alerts-primary-recovery-preliminary]\n'
+        printf 'Authenticated recovery verification remains required.\n'
+    else
+        printf 'PENDING [alerts-primary-recovery]\n'
+    fi
 
-    archive="/var/lib/cloudpilot-alerts-retired-$release-$(date -u +%Y%m%dT%H%M%SZ)"
-
-    [[ ! -e $archive && ! -L $archive ]]
-
-    mv -T -- "$state" "$archive"
-    sync -f /var/lib
-
-    printf 'PASS [alerts-state-archived]\n'
+    printf 'Activation record retained; interlock remains enforced.\n'
+    exit 0
 fi
