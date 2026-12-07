@@ -16,7 +16,7 @@
     }
   },
   "scripts": {
-    "build": "npm run db:generate && npm run db:build && npm run queue:build && npm run build:runtime-packages && npm run worker:build && npm run build -w @cloudpilot/api && npm run build -w web",
+    "build": "npm run db:generate && npm run db:build && npm run queue:build && npm run build:runtime-packages && npm run worker:build && npm run build -w @cloudpilot/isolated-backend && npm run build -w @cloudpilot/api && npm run build -w web",
     "build:runtime-packages": "npm run build -w @cloudpilot/alerting && npm run metrics:build && npm run check:runtime-build",
     "check:runtime-build": "node scripts/check-runtime-build.mjs",
     "infra:up": "docker compose up -d",
