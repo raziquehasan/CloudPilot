@@ -33,6 +33,15 @@ TOOLKIT = (
     "infrastructure/aws/ConsoleRelease.ps1",
 )
 PHASE6_TOOLKIT = (
+    "infrastructure/aws/cloudpilot-alerts-activation.sh",
+    "infrastructure/aws/dedicated-alerts/cloudpilot-alerts.service.template",
+    "infrastructure/aws/dedicated-alerts/alerts.env.example",
+    "infrastructure/aws/dedicated-alerts/database-role.sql",
+    "infrastructure/aws/dedicated-alerts/database-verify.sql",
+    "infrastructure/aws/dedicated-alerts/database-grants.sql",
+    "infrastructure/aws/dedicated-alerts/database-locking.sql",
+    "infrastructure/nginx/alerts-dedicated.conf",
+    "infrastructure/nginx/access-restricted-alerts.conf",
     "infrastructure/aws/cloudpilot-release-phase6.py",
     "infrastructure/aws/cloudpilot-release-hosting-schema.json",
     "infrastructure/aws/workload-hosting",
@@ -85,6 +94,11 @@ def pack(app, toolkit, certificate, destination, release, phase6_commit=None):
         run("python3", "-I", str(toolkit / TOOLKIT[5]), "verify", release, str(work / "assets"), cwd=app)
         require((app / "apps/api/dist/server.js").is_file() and (app / "apps/worker/dist/worker.js").is_file()
                 and (app / "node_modules/prisma/build/index.js").is_file(), "incomplete built application")
+        if phase6_commit:
+            require(
+                (app / "apps/api/dist/alerts-server.js").is_file(),
+                "missing dedicated Alerts API artifact",
+            )
         # Keep the exact shallow Git checkout and Linux modes for offline verification.
         run("tar", "--hard-dereference", "--exclude=./apps/web/.next/cache", "--exclude=./apps/web/.next/dev",
             "-I", "gzip -1", "-cf", str(work / "application.tar.gz"), "-C", str(app), ".")

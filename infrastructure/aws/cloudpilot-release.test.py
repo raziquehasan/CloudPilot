@@ -59,7 +59,20 @@ property() {
   case $2 in
     InvocationID) printf '%032d\n' 1 ;;
     ActiveState)
-      if [[ -e "$sandbox/$1.stopped" ]]; then printf 'inactive\n'; else printf 'active\n'; fi ;;
+      if [[ $1 == cloudpilot-alerts.service ]]; then
+        case "$fault" in
+          alerts-active) printf 'active\n' ;;
+          alerts-activating) printf 'activating\n' ;;
+          alerts-deactivating) printf 'deactivating\n' ;;
+          alerts-unknown) printf 'unknown\n' ;;
+          alerts-query-failed) return 1 ;;
+          *) printf 'inactive\n' ;;
+        esac
+      elif [[ -e "$sandbox/$1.stopped" ]]; then
+        printf 'inactive\n'
+      else
+        printf 'active\n'
+      fi ;;
     MainPID) printf '0\n' ;;
     LoadState) printf 'loaded\n' ;;
     NeedDaemonReload) printf 'no\n' ;;
@@ -248,6 +261,36 @@ class ReleaseTests(unittest.TestCase):
         for before, after in replacements.items():
             script = script.replace(before, after)
         self.script.write_text(script)
+
+    def test_dedicated_alerts_interlock_blocks_unsafe_states(self):
+        for fault in (
+            "alerts-active",
+            "alerts-activating",
+            "alerts-deactivating",
+            "alerts-unknown",
+            "alerts-query-failed",
+        ):
+            with self.subTest(fault=fault):
+                self.release(
+                    "deploy",
+                    fault,
+                    "dedicated-alerts-interlock",
+                )
+                self.assertFalse(self.state.exists())
+                self.assertFalse((self.root / "log").exists())
+
+    def test_dedicated_alerts_interlock_blocks_activation_record(self):
+        activation = self.root / "cloudpilot-alerts-activation"
+        activation.mkdir(mode=0o700)
+
+        self.release(
+            "deploy",
+            failure="dedicated-alerts-interlock",
+        )
+
+        self.assertTrue(activation.is_dir())
+        self.assertFalse(self.state.exists())
+        self.assertFalse((self.root / "log").exists())
 
     def override(self, unit):
         return self.root / unit / ("zz-cloudpilot-phase6.conf" if self.phase6 else "99-cloudpilot-release.conf")

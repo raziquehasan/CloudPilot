@@ -1,0 +1,46 @@
+[Unit]
+Description=CloudPilot Dedicated Alerts API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cloudpilot-alerts
+Group=cloudpilot-alerts
+
+WorkingDirectory=@RELEASE_ROOT@
+EnvironmentFile=@ALERTS_ENV_FILE@
+
+ExecStart=/usr/bin/node apps/api/dist/alerts-server.js
+
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=30s
+TimeoutStopSec=20s
+KillMode=control-group
+
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -360,7 +360,12 @@ input_fingerprints() {
   local -a names=(manifest.json manifest.sig signing.pub signing.sha256 frontend-origin migration.json)
   [[ -d $inputs && ! -L $inputs && $(stat -c '%u:%a' "$inputs") == 0:700 ]] || return 1
   if [[ $console == yes ]]; then names+=(console-release-id api.env web.env); fi
-  if [[ $phase6 == yes ]]; then names+=(baseline.json worker.env); fi
+  if [[ $phase6 == yes ]]; then
+    names+=(baseline.json worker.env)
+    if [[ -e $inputs/alerts.env || -L $inputs/alerts.env ]]; then
+      names+=(alerts.env)
+    fi
+  fi
   for name in "${names[@]}"; do
     private_input "$inputs/$name" || return 1
     sha256sum -- "$inputs/$name" || return 1
@@ -382,6 +387,18 @@ verify_artifacts() {
     profile=(--console-release-id "$console_id")
     if [[ $phase6 == yes ]]; then config_profile=("$new_sha"); fi
     bounded 8s python3 -I "$toolkit/cloudpilot-release-console-config.py" "$inputs" "${config_profile[@]}" || fail
+    if [[ $phase6 == yes &&
+          ( -e $inputs/alerts.env || -L $inputs/alerts.env ) ]]; then
+      step=dedicated-alerts-configuration
+      bounded 8s python3 -I -c '
+import runpy
+import sys
+from pathlib import Path
+
+policy = runpy.run_path(sys.argv[1])
+policy["validate_alerts"](Path(sys.argv[2]))
+' "$toolkit/cloudpilot-release-console-config.py" "$inputs" || fail
+    fi
   fi
   bounded 180s python3 -I "$toolkit/cloudpilot-release-verify.py" verify "$new" "$inputs/manifest.json" "$inputs/manifest.sig" "$inputs/signing.pub" "$digest" --immutable --frontend-origin "$origin" "${profile[@]}" >/dev/null || fail
 }
@@ -510,6 +527,25 @@ check_stage() {
   for file in apps/api/dist/server.js apps/worker/dist/worker.js apps/web/.next/BUILD_ID; do
     [[ -f $new/$file && -s $new/$file ]] || fail
   done
+  if [[ $phase6 == yes ]]; then
+    step=dedicated-alerts-artifact
+    [[ -f $new/apps/api/dist/alerts-server.js &&
+       -s $new/apps/api/dist/alerts-server.js &&
+       ! -L $new/apps/api/dist/alerts-server.js ]] || fail
+    step=dedicated-alerts-infrastructure
+    for file in infrastructure/aws/cloudpilot-alerts-activation.sh \
+      infrastructure/aws/dedicated-alerts/cloudpilot-alerts.service.template \
+      infrastructure/aws/dedicated-alerts/alerts.env.example \
+      infrastructure/aws/dedicated-alerts/database-role.sql \
+      infrastructure/aws/dedicated-alerts/database-grants.sql \
+      infrastructure/aws/dedicated-alerts/database-locking.sql \
+      infrastructure/aws/dedicated-alerts/database-verify.sql \
+      infrastructure/nginx/access-restricted-alerts.conf \
+      infrastructure/nginx/alerts-dedicated.conf; do
+      [[ -f $new/$file && -s $new/$file &&
+         ! -L $new/$file ]] || fail
+    done
+  fi
   [[ -f /usr/local/libexec/cloudpilot/readiness.mjs ]] || fail
   if [[ $phase6 == yes && $old_api_port == 8101 ]]; then
     verify_console_listener cloudpilot-api.service || fail
@@ -688,6 +724,115 @@ render_dropin() {
   fi
 }
 
+
+previous_override() {
+  printf '%s/%s.previous.conf' "$state" "$1"
+}
+
+approved_previous_override() {
+  local unit=$1 path=$2 previous_state expected
+
+  [[ $phase6 == yes && $old_sha =~ ^[a-f0-9]{40}$ ]] ||
+    return 1
+
+  [[ $old == "/home/ubuntu/cloudpilot-releases/$old_sha" ]] ||
+    return 1
+
+  previous_state="/var/lib/cloudpilot-release-phase6-$old_sha"
+
+  [[ -d $previous_state && ! -L $previous_state &&
+     $(stat -c '%u:%a' "$previous_state") == 0:700 ]] ||
+    return 1
+
+  expected="$previous_state/$unit.conf"
+
+  [[ -f $expected && ! -L $expected &&
+     $(stat -c '%u:%a' "$expected") == 0:600 &&
+     -f $path && ! -L $path &&
+     $path -ef $expected ]] || return 1
+
+  grep -Fxq "WorkingDirectory=$old" "$expected"
+}
+
+record_previous_override() {
+  local unit=$1 path previous
+
+  path=$(override "$unit")
+  previous=$(previous_override "$unit")
+
+  if [[ -e $path || -L $path ]]; then
+    approved_previous_override "$unit" "$path" || fail
+    ln -T -- "$path" "$previous"
+  fi
+}
+
+original_override_matches() {
+  local unit=$1 path previous
+
+  path=$(override "$unit")
+  previous=$(previous_override "$unit")
+
+  if [[ -e $previous || -L $previous ]]; then
+    approved_previous_override "$unit" "$previous" ||
+      return 1
+
+    [[ -f $path && ! -L $path && $path -ef $previous ]]
+  else
+    [[ ! -e $path && ! -L $path ]]
+  fi
+}
+
+install_candidate_override() {
+  local unit=$1 path expected temporary
+
+  path=$(override "$unit")
+  expected=$(dropin_record "$unit")
+
+  if [[ -f $path && ! -L $path && $path -ef $expected ]]; then
+    return 0
+  fi
+
+  original_override_matches "$unit" || fail
+
+  temporary="$path.cloudpilot-new"
+
+  [[ ! -e $temporary && ! -L $temporary ]] || fail
+
+  ln -T -- "$expected" "$temporary"
+  mv -Tf -- "$temporary" "$path"
+  sync -f "${path%/*}"
+}
+
+restore_previous_override() {
+  local unit=$1 path previous expected temporary
+
+  path=$(override "$unit")
+  previous=$(previous_override "$unit")
+  expected=$(dropin_record "$unit")
+
+  if original_override_matches "$unit"; then
+    return 0
+  fi
+
+  [[ -f $path && ! -L $path && $path -ef $expected ]] ||
+    fail
+
+  if [[ -e $previous || -L $previous ]]; then
+    approved_previous_override "$unit" "$previous" || fail
+
+    temporary="$path.cloudpilot-restore"
+
+    [[ ! -e $temporary && ! -L $temporary ]] || fail
+
+    ln -T -- "$previous" "$temporary"
+    mv -Tf -- "$temporary" "$path"
+  else
+    rm -- "$path"
+  fi
+
+  sync -f "${path%/*}"
+}
+
 check_state() {
   step=verify-transaction
   local unit path expected
@@ -706,8 +851,13 @@ check_state() {
     [[ -f $state/$unit.settings ]] || fail
     if [[ $console == yes ]]; then private_input "$state/$unit.console-settings" || fail; fi
     safe_override_dir "${path%/*}" || fail
-    if [[ -e $path || -L $path ]]; then
-      [[ ! -L $path && $path -ef $expected ]] || fail
+    if [[ -e $(previous_override "$unit") ||
+          -L $(previous_override "$unit") ]]; then
+      approved_previous_override "$unit"         "$(previous_override "$unit")" || fail
+    fi
+    if ! original_override_matches "$unit"; then
+      [[ -f $path && ! -L $path && $path -ef $expected ]] ||
+        fail
     fi
   done
 }
@@ -763,7 +913,7 @@ verify_migration_recovery_state() {
   require_stopped_units
   for unit in "${units[@]}"; do
     path=$(override "$unit")
-    [[ ! -e $path && ! -L $path ]] || fail
+    original_override_matches "$unit" || fail
   done
   [[ $(git_read "$old" rev-parse --verify HEAD) == "$old_sha" ]] || fail
   verify_config "$old"
@@ -816,7 +966,7 @@ install_recovered_overrides() {
   done
   for unit in "${units[@]}"; do
     path=$(override "$unit")
-    if [[ ! -e $path && ! -L $path ]]; then ln -T -- "$(dropin_record "$unit")" "$path"; fi
+    install_candidate_override "$unit"
   done
   check_state
   step='resume-recovered-reload'
@@ -871,6 +1021,19 @@ esac
 exec 9</var/lib
 step='transaction-lock'
 flock -n 9 || fail
+
+# Dedicated Alerts must be deactivated before changing releases.
+step=dedicated-alerts-interlock
+alerts_state=/var/lib/cloudpilot-alerts-activation
+
+[[ ! -e $alerts_state && ! -L $alerts_state ]] || fail
+
+alerts_unit_state=$(property cloudpilot-alerts.service ActiveState)
+case "$alerts_unit_state" in
+  inactive|failed) ;;
+  *) fail ;;
+esac
+
 step=systemd-job-baseline
 wait_for_idle_systemd || fail
 step=dependency-baseline
@@ -941,7 +1104,9 @@ elif [[ $mode != rollback && $mode != resume ]]; then
   for unit in "${units[@]}"; do
     path=$(override "$unit")
     safe_override_dir "${path%/*}" || fail
-    [[ ! -e $path && ! -L $path ]] || fail
+    if [[ -e $path || -L $path ]]; then
+      approved_previous_override "$unit" "$path" || fail
+    fi
     live_unit "$unit" "$old" || fail
   done
   if [[ $mode == preflight ]]; then
@@ -965,6 +1130,7 @@ elif [[ $mode != rollback && $mode != resume ]]; then
   python3 -I -c 'import secrets; print(secrets.token_hex(32))' >"$state/fingerprint-key"
   for unit in "${units[@]}"; do
     step="record-settings $unit"
+    record_previous_override "$unit"
     render_dropin "$unit" >"$(dropin_record "$unit")"
     settings_fingerprints "$unit" yes >"$state/$unit.settings"
     if [[ $console == yes ]]; then settings_fingerprints "$unit" yes baseline >"$state/$unit.console-settings"; fi
@@ -1000,7 +1166,7 @@ elif [[ $mode != rollback && $mode != resume ]]; then
     step="install-override $unit"
     path=$(override "$unit")
     safe_override_dir "${path%/*}" || fail
-    ln -T -- "$(dropin_record "$unit")" "$path"
+    install_candidate_override "$unit"
   done
   check_state
   step=deploy-daemon-reload
@@ -1142,7 +1308,7 @@ else
     step=rollback-before-interruption
     for unit in "${units[@]}"; do
       path=$(override "$unit")
-      [[ ! -e $path && ! -L $path ]] || fail
+      original_override_matches "$unit" || fail
       live_unit "$unit" "$old" || fail
     done
     verify_config "$old"
@@ -1180,10 +1346,7 @@ else
   for unit in "${units[@]}"; do
     step="rollback-remove-override $unit"
     path=$(override "$unit")
-    if [[ -e $path || -L $path ]]; then
-      [[ ! -L $path && $path -ef $(dropin_record "$unit") ]] || fail
-      rm -- "$path"
-    fi
+    restore_previous_override "$unit"
   done
   step=rollback-daemon-reload
   ctl daemon-reload >/dev/null

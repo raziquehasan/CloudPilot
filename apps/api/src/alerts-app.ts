@@ -10,6 +10,7 @@ import { env } from "./config/env.js";
 import { logger } from "./config/logger.js";
 import { loadAlertConfig } from "./alerting/config.js";
 import { alertRouter } from "./controllers/alert.controller.js";
+import { alertsLiveness, alertsReadiness } from "./controllers/alerts-health.controller.js";
 
 import { errorMiddleware } from "./middlewares/error.middleware.js";
 import { notFoundMiddleware } from "./middlewares/not-found.middleware.js";
@@ -177,6 +178,9 @@ export function createAlertsApp(): express.Express {
 
   app.use(cookieParser());
   app.use(compression());
+  app.get("/internal/health/live", alertsLiveness);
+  app.get("/internal/health/ready", alertsReadiness);
+
   app.use(apiRateLimiter);
 
   // Only the existing Alerts HTTP contract is mounted.
