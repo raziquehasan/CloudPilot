@@ -362,7 +362,7 @@ def verify_recovery_toolkit(root, application_commit, public_key, key_digest):
     return hashlib.sha256(raw).hexdigest()
 
 
-def private_snapshot(directory, limits, *, exact=False, linkable=()):
+def private_snapshot(directory, limits, *, exact=False, linkable=(), optional=()):
     check(os.geteuid() == 0, "root-required")
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     fd = open_root(directory, flags)
@@ -373,7 +373,13 @@ def private_snapshot(directory, limits, *, exact=False, linkable=()):
             check(set(os.listdir(fd)) == set(limits), "unexpected-rotation-files")
         snapshot = {}
         for name, limit in limits.items():
-            with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as file:
+            try:
+                file_fd = os.open(name, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if name in optional:
+                    continue
+                raise
+            with os.fdopen(file_fd, "rb") as file:
                 metadata = os.fstat(file.fileno())
                 check(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == 0
                       and stat.S_IMODE(metadata.st_mode) == 0o600
@@ -389,9 +395,15 @@ def private_snapshot(directory, limits, *, exact=False, linkable=()):
 
 
 def rotation_context(state, inputs, application):
+    previous = {
+        f"cloudpilot-{role}.service.previous.conf"
+        for role in ("api", "web", "worker")
+    }
+    transaction_files = set(TRANSACTION_FILES) | previous
     files = private_snapshot(
-        state, {name: 65536 for name in TRANSACTION_FILES},
-        linkable={name for name in TRANSACTION_FILES if name.endswith(".conf")},
+        state, {name: 65536 for name in transaction_files},
+        linkable={name for name in transaction_files if name.endswith(".conf")},
+        optional=previous,
     )
     check(files["prepared"] == f"phase6-{application}-fingerprint-v2\n".encode("ascii")
           and re.fullmatch(rb"[a-f0-9]{64}\n", files["fingerprint-key"])
