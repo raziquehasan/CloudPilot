@@ -90,6 +90,71 @@ class MigrationGateTests(unittest.TestCase):
                 self.run_phase(action, rows, True)
         self.assertEqual(self.run_phase("settled", expected + ["closed|3", *after[24:]], True), 0)
 
+    def test_phase6_upgrade_without_migration_replay(self):
+        self.target.update(
+            admission_epoch=2,
+            api_db_role="api",
+            worker_db_role="worker"
+        )
+
+        expected = migrate.expected_ledger(ROOT, phase6=True)
+        reconciled = expected[-1].replace("|finished", "|rolled-back")
+
+        for ledger in (
+            expected,
+            expected[:-1] + [reconciled, expected[-1]],
+        ):
+            baseline = ledger + ["closed|2", "0", "0", "0", "f", "t", "t"]
+            closed = ledger + ["closed|2", "0", "0", "0", CATALOG, "2"]
+
+            for action in ("baseline", "deploy"):
+                with self.subTest(action=action):
+                    with (
+                        patch.object(migrate, "postgres", side_effect=[baseline, closed]),
+                        patch.object(migrate, "deploy") as deploy,
+                        patch.object(migrate, "grant_hosting_access") as grant
+                    ):
+                        migrate.run(action, ROOT, Path("fixture.json"), True)
+                        deploy.assert_not_called()
+                        grant.assert_not_called()
+
+            for invalid in (
+                closed[:-2] + ["{}", "2"],
+                closed[:-1] + ["1"],
+                ledger + ["closed|3", "0", "0", "0", CATALOG, "2"],
+                ledger + ["unsafe|2", "0", "0", "0", CATALOG, "2"],
+                ledger + ["closed|2", "1", "0", "0", CATALOG, "2"],
+                ledger[:-1] + ["closed|2", "0", "0", "0", CATALOG, "2"],
+            ):
+                with (
+                    patch.object(migrate, "postgres", side_effect=[baseline, invalid]),
+                    patch.object(migrate, "deploy") as deploy,
+                    patch.object(migrate, "grant_hosting_access") as grant
+                ):
+                    with self.assertRaises(migrate.Refusal):
+                        migrate.run("deploy", ROOT, Path("fixture.json"), True)
+                    deploy.assert_not_called()
+                    grant.assert_not_called()
+
+        for invalid_ledger in (
+            expected + [expected[-1]],
+            expected[:-1] + [reconciled],
+            expected[:-1] + [
+                expected[-1].split("|")[0] + "|" + "0" * 64 + "|finished"
+            ],
+        ):
+            with (
+                patch.object(migrate, "postgres", return_value=(
+                    invalid_ledger + ["closed|2", "0", "0", "0", "f", "t", "t"]
+                )),
+                patch.object(migrate, "deploy") as deploy,
+                patch.object(migrate, "grant_hosting_access") as grant
+            ):
+                with self.assertRaises(migrate.Refusal):
+                    migrate.run("deploy", ROOT, Path("fixture.json"), True)
+                deploy.assert_not_called()
+                grant.assert_not_called()
+
     def test_accepts_only_complete_matching_prisma_reconciliation(self):
         self.target.update(admission_epoch=2, api_db_role="api", worker_db_role="worker")
         expected = migrate.expected_ledger(ROOT, phase6=True)
