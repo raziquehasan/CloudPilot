@@ -1,0 +1,4 @@
+infrastructure/aws/*.sh text eol=lf
+infrastructure/aws/dedicated-alerts/* text eol=lf
+infrastructure/nginx/*.conf text eol=lf
+infrastructure/aws/*.py text eol=lf

@@ -10,6 +10,15 @@ export type AlertPrincipal = { userId: string; sessionId: string };
 export type AckRow = { id: string; state: AlertState; acknowledgedAt: Date | null; acknowledgedBy: string | null };
 
 export async function readAlertSession(db: AlertSql, principal: AlertPrincipal, lock: boolean) {
+  if (lock && process.env.API_RUNTIME_PROFILE === "alerts") {
+    const rows = await db.$queryRaw<{ activeWorkspaceId: string | null }[]>(sql`
+      SELECT "activeWorkspaceId"
+      FROM cloudpilot_alerts_private.lock_session(
+        ${principal.sessionId}::uuid,
+        ${principal.userId}::uuid
+      )`);
+    return rows[0];
+  }
   const rows = await db.$queryRaw<{ activeWorkspaceId: string | null }[]>(sql`
     SELECT "activeWorkspaceId" FROM sessions
     WHERE id = ${principal.sessionId}::uuid AND "userId" = ${principal.userId}::uuid
@@ -19,6 +28,15 @@ export async function readAlertSession(db: AlertSql, principal: AlertPrincipal, 
 }
 
 export async function readAlertMembership(db: AlertSql, principal: AlertPrincipal, workspaceId: string, lock: boolean) {
+  if (lock && process.env.API_RUNTIME_PROFILE === "alerts") {
+    const rows = await db.$queryRaw<{ role: string }[]>(sql`
+      SELECT role
+      FROM cloudpilot_alerts_private.lock_membership(
+        ${workspaceId}::uuid,
+        ${principal.userId}::uuid
+      )`);
+    return rows[0];
+  }
   const rows = await db.$queryRaw<{ role: string }[]>(sql`
     SELECT role FROM workspace_members WHERE "workspaceId" = ${workspaceId}::uuid AND "userId" = ${principal.userId}::uuid
     ${lock ? sql`FOR SHARE` : empty}`);

@@ -79,6 +79,21 @@ test("dedicated Alerts API with production edge authentication and mocked Prisma
         $executeRaw: async () => 0,
         $queryRaw: async ({ text, values }: { text: string; values: unknown[] }) => {
           statements.push(text);
+
+          if (text.includes("FROM cloudpilot_alerts_private.lock_session(")) {
+            assert.deepEqual(values, [sessionId, userId]);
+
+            return revokedAt || expiresAt <= new Date()
+              ? []
+              : [{ activeWorkspaceId: workspaceId }];
+          }
+
+          if (text.includes("FROM cloudpilot_alerts_private.lock_membership(")) {
+            assert.deepEqual(values, [workspaceId, userId]);
+
+            return role ? [{ role }] : [];
+          }
+
           if (text.includes("FROM sessions")) return revokedAt || expiresAt <= new Date() ? [] : [{ activeWorkspaceId: workspaceId }];
           if (text.includes("FROM workspace_members")) return role ? [{ role }] : [];
           if (text.includes("SELECT EXISTS")) return [{ allowed: values.includes(projectId) }];

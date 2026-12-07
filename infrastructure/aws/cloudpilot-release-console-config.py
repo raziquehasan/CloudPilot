@@ -58,6 +58,75 @@ def worker_values(directory):
     return workload
 
 
+ALERTS_FIXED = {
+    "NODE_ENV": "production",
+    "API_RUNTIME_PROFILE": "alerts",
+    "DEDICATED_ALERTS_API_ENABLED": "true",
+    "PUBLIC_EDGE_ENABLED": "true",
+    "HOST": "127.0.0.1",
+    "PORT": "8102",
+    "API_VERSION": "v1",
+    "CORS_ORIGIN": ORIGIN,
+    "ALERT_PERSISTENCE_ENABLED": "true",
+    "ALERT_API_ENABLED": "true",
+    "ALERT_EVALUATION_ENABLED": "false",
+    "DEPLOYMENT_LOGS_ENABLED": "false",
+    "AWS_INVENTORY_ENABLED": "false",
+    "AUTO_RECOVERY_ENABLED": "false",
+    "MANUAL_RECOVERY_ENABLED": "false",
+    "REDIS_URL": "redis://127.0.0.1:1",
+    "LOG_LEVEL": "info",
+}
+
+
+def validate_alerts(directory):
+    from urllib.parse import urlsplit, unquote
+
+    alerts = assignments(
+        read_private(directory / "alerts.env")
+    )
+
+    required = (
+        set(ALERTS_FIXED)
+        | set(RATE_LIMIT)
+        | {"DATABASE_URL", "AUTH_SECRET"}
+    )
+
+    if set(alerts) != required:
+        raise ValueError("unexpected Alerts environment keys")
+
+    if any(alerts[key] != value
+           for key, value in ALERTS_FIXED.items()):
+        raise ValueError("unsafe Alerts runtime configuration")
+
+    if any(
+        not re.fullmatch(r"[0-9]{1,10}", alerts[key])
+        or not low <= int(alerts[key]) <= high
+        for key, (low, high) in RATE_LIMIT.items()
+    ):
+        raise ValueError("invalid Alerts rate-limit configuration")
+
+    database = urlsplit(alerts["DATABASE_URL"])
+
+    if (
+        database.scheme not in ("postgresql", "postgres")
+        or database.hostname != "127.0.0.1"
+        or database.port != 5433
+        or database.username != "cloudpilot_alerts"
+        or not database.password
+        or database.path != "/cloudpilot"
+        or database.query
+        or database.fragment
+        or not unquote(database.password).strip()
+    ):
+        raise ValueError("unsafe Alerts database configuration")
+
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", alerts["AUTH_SECRET"]):
+        raise ValueError("invalid Alerts authentication secret")
+
+    return alerts
+
+
 def validate(directory, phase6_commit=None):
     release = read_private(directory / "console-release-id").strip()
     commit = phase6_commit or PIN
@@ -66,7 +135,28 @@ def validate(directory, phase6_commit=None):
     api = assignments(read_private(directory / "api.env"))
     workload = worker_values(directory) if phase6_commit else {}
     rate_keys = set(RATE_LIMIT) if phase6_commit else set()
-    if (set(api) != set(API) | GITHUB | set(workload) | rate_keys
+
+    isolation = {}
+
+    if phase6_commit:
+        isolation_keys = {
+            "API_RUNTIME_PROFILE",
+            "DEDICATED_ALERTS_API_ENABLED",
+        }
+
+        if isolation_keys & set(api):
+            isolation = {
+                "API_RUNTIME_PROFILE": "primary",
+                "DEDICATED_ALERTS_API_ENABLED": "true",
+            }
+
+            if any(api.get(key) != value
+                   for key, value in isolation.items()):
+                raise ValueError("unsafe primary API isolation")
+
+            validate_alerts(directory)
+
+    if (set(api) != set(API) | GITHUB | set(workload) | rate_keys | set(isolation)
             or any(api[key] != value for key, value in (API | workload).items())
             or any(not api[name] or api[name].startswith("replace-with-") for name in GITHUB)
             or not re.fullmatch(r"[1-9][0-9]{0,19}", api["GITHUB_APP_ID"])
