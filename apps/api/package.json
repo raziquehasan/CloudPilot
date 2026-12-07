@@ -8,6 +8,8 @@
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
     "start": "node dist/server.js",
+    "start:alerts": "node dist/alerts-server.js",
+    "test:alerts": "node --import tsx --test --test-concurrency=1 --test-timeout=90000 test/alert-http.test.ts test/alerting.test.ts test/dedicated-alerts-auth.test.ts test/dedicated-alerts-isolation.test.ts test/dedicated-alerts-dependencies.test.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test test/project-intelligence.test.ts test/aws-inventory.test.ts test/workspace-infrastructure.test.ts test/assistant-evidence.test.ts test/assistant-context-http.test.ts",
     "test:repository-live": "node test/live-repository-smoke.mjs"

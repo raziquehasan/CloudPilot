@@ -1,5 +1,6 @@
 import { assistantContextRouter } from "../controllers/assistant-context.controller.js";
 import { Router } from "express";
+import { notFoundMiddleware } from "../middlewares/not-found.middleware.js";
 import { metricsRoutePrefix } from "../metrics/http.js";
 import { env } from "../config/env.js";
 import { getHealth } from "../controllers/health.controller.js";
@@ -42,7 +43,18 @@ mount(`/api/${env.API_VERSION}/projects`, deploymentRecoveryRouter);
 mount(`/api/${env.API_VERSION}/projects`, projectDeploymentLogsRouter);
 mount(`/api/${env.API_VERSION}/projects`, deploymentMonitoringRouter);
 mount(`/api/${env.API_VERSION}/monitoring`, platformMonitoringRouter);
-mount(`/api/${env.API_VERSION}/alerts`, alertRouter);
+// Preserve legacy routing until the dedicated Alerts
+// service has been explicitly enabled.
+if (env.DEDICATED_ALERTS_API_ENABLED) {
+  // Terminate Alerts requests before they can fall through
+  // to the general workspace authentication router.
+  routes.use(
+    `/api/${env.API_VERSION}/alerts`,
+    notFoundMiddleware,
+  );
+} else {
+  mount(`/api/${env.API_VERSION}/alerts`, alertRouter);
+}
 mount(`/api/${env.API_VERSION}/infrastructure`, infrastructureRouter);
 mount(`/api/${env.API_VERSION}/assistant`, assistantContextRouter);
 mount(`/api/${env.API_VERSION}`, workspaceRouter);

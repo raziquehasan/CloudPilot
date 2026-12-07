@@ -16,6 +16,12 @@ import { routes } from "./routes/index.js";
 import { ApiError } from "./utils/api-error.js";
 
 export function createApp(): express.Express {
+  if (env.API_RUNTIME_PROFILE !== "primary") {
+    throw new Error(
+      "The primary API application requires the primary runtime profile.",
+    );
+  }
+
   const app = express();
   app.disable("x-powered-by");
   if (env.PUBLIC_EDGE_ENABLED) {
