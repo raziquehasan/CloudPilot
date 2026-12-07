@@ -80,7 +80,7 @@ interface ProjectDeploymentReadiness {
   commitResolution: { available: boolean };
   sourceRetrieval: { available: boolean; workerCapable: boolean; workspaceStorage: boolean };
   workspaceStorage: { available: boolean };
-  buildConfiguration: { configured: boolean };
+  buildConfiguration: { configured: boolean; autoConfigurable?: boolean };
   execution: { capabilitiesAvailable: boolean; available: boolean };
 }
 
@@ -105,7 +105,7 @@ function Readiness({ project, workspaceId, branch, branchStatus, framework, save
     { label: "Repository authorization", value: readinessLoading ? "Checking authorization" : readiness?.repository.authorized ? "Authorized" : readiness?.repository.authorizationBlocker === "INSTALLATION_SUSPENDED" ? "GitHub App installation suspended" : readiness?.repository.authorizationBlocker === "INSTALLATION_REVOKED" || readiness?.repository.authorizationBlocker === "REPOSITORY_ACCESS_DENIED" ? "GitHub access revoked" : readiness?.repository.authorizationBlocker === "BRANCH_NOT_FOUND" ? "Selected branch unavailable" : readiness?.repository.connected ? "Not authorized" : "Connect a repository first", ready: readiness?.repository.authorized ?? false },
     { label: "Selected branch", value: branchStatus === "success" ? branch : branchStatus === "error" ? "Repository access failed" : branchStatus === "missing" ? "No commit available on this branch" : branch ? "Checking access" : "Select a branch", ready: branchStatus === "success" },
     { label: "Framework", value: framework ?? "Detect or configure a framework", ready: Boolean(framework) },
-    { label: "Build configuration", value: readinessLoading ? (configPending ? "Checking configuration" : "Checking readiness") : readiness?.buildConfiguration.configured ? "Configured" : saved ? "Saved but incomplete" : "Missing or incomplete", ready: readiness?.buildConfiguration.configured ?? false },
+    { label: "Build configuration", value: readinessLoading ? (configPending ? "Checking configuration" : "Checking readiness") : readiness?.buildConfiguration.configured ? "Configured" : readiness?.buildConfiguration.autoConfigurable ? "Auto-detect on deploy" : saved ? "Saved but incomplete" : "Missing or incomplete", ready: (readiness?.buildConfiguration.configured ?? false) || (readiness?.buildConfiguration.autoConfigurable ?? false) },
     { label: "Environment variables", value: project._count.environmentVariables ? `${project._count.environmentVariables} configured · review application requirements` : "Configure only if your application requires them", ready: null },
     { label: "Deployment queue", value: readinessLoading ? "Checking availability" : readiness?.deploymentQueue.available ? "Available" : "Unavailable", ready: readiness?.deploymentQueue.available ?? false },
     { label: "Deployment worker", value: readinessLoading ? "Checking connection" : readiness?.workers.deployment.connected ? readiness.workers.deployment.available ? "Connected and available" : "Connected but unavailable" : "Disconnected", ready: readiness?.workers.deployment.available ?? false },

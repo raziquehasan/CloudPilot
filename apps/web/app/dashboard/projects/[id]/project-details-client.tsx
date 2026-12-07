@@ -36,7 +36,7 @@ interface DeploymentReadiness {
     trustedLocalEligible: boolean;
     isolatedExecutionEligible: boolean;
   };
-  buildConfiguration: { configured: boolean };
+  buildConfiguration: { configured: boolean; autoConfigurable?: boolean };
   execution: { available: boolean };
 }
 
@@ -78,17 +78,21 @@ function DeployControl({ project, branch, canManage }: { project: Project; branc
 
   const readiness = readinessQuery.data;
   const configured = readiness?.buildConfiguration.configured ?? false;
+  const autoConfigurable = readiness?.buildConfiguration.autoConfigurable ?? false;
   const executionAvailable = readiness?.execution.available ?? false;
   const repositoryConnected = readiness?.repository.connected ?? false;
   const repositoryAuthorized = readiness?.repository.authorized ?? false;
   const authorizationBlocker = readiness?.repository.authorizationBlocker ?? null;
   const configSaved = build.isSuccess && build.data.saved && Boolean(build.data.configuration);
 
-  // Eligible only when the project is manageable, the repository is
-  // connected, a build configuration is saved, and the backend reports
-  // execution readiness. The server re-validates all of these regardless.
+  // Eligible when the project is manageable, the repository is
+  // connected and authorized, a build configuration is saved OR the
+  // repository can be auto-configured by framework detection, and the
+  // backend reports execution readiness. The server re-validates all of
+  // these regardless.
+  const buildReady = configured ? configSaved : autoConfigurable;
   const eligible = canManage && readinessQuery.isSuccess && repositoryConnected && repositoryAuthorized
-    && configured && configSaved && executionAvailable && Boolean(branch);
+    && buildReady && executionAvailable && Boolean(branch);
   const checking = readinessQuery.isPending || build.isPending;
 
   const reason = !canManage
