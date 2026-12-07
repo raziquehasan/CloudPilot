@@ -56,6 +56,7 @@ import {
   IsolatedBackendError,
   isolatedBackendRequest,
   probeIsolatedBackend,
+  readBoundedText,
 } from "../execution/isolated-backend.js";
 import { workerEnv } from "../config/env.js";
 
@@ -406,11 +407,22 @@ export class IsolatedBuildExecutor implements BuildExecutor {
         `/v1/images/${encodeURIComponent(imageTag)}`,
       );
 
-      const parsed = imageInspectionSchema.safeParse(
-        await response.json(),
-      );
+      const body = await readBoundedText(response);
 
-      if (!parsed.success) {
+      const parsed =
+        body === null
+          ? null
+          : imageInspectionSchema.safeParse(
+              (() => {
+                try {
+                  return JSON.parse(body);
+                } catch {
+                  return null;
+                }
+              })(),
+            );
+
+      if (parsed === null || !parsed.success) {
         return {
           exists: false,
           imageId: null,

@@ -53,7 +53,11 @@ import { assertLoopbackBind, assertValidContainerPort } from "./runtime-config.j
 export const managedContainerSecurityArgs = Object.freeze([
   "--read-only",
   "--ipc", "private",
-  "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+  "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m,mode=1777",
+  // Pid files and secondary scratch space; world-writable
+  // because managed containers run as non-root users.
+  "--tmpfs", "/run:rw,nosuid,size=16m,mode=1777",
+  "--tmpfs", "/var/tmp:rw,noexec,nosuid,size=16m,mode=1777",
   "--cap-drop", "ALL",
   "--security-opt", "no-new-privileges=true",
 ]);

@@ -67,7 +67,7 @@ const WINDOWS_RESERVED_NAME =
 
 const UNSAFE_PATH_CHARACTERS =
   /[\u0000-\u001f\u007f-\u009f<>:"|?*]/u;
-const PRIVATE_ENTRY =
+export const PRIVATE_ENTRY =
   /^(?:\.env(?:$|\.)|\.ssh$|\.aws$|\.gnupg$|\.docker$|\.kube$|\.git$|\.npmrc$|\.netrc$|\.git-credentials$|credentials(?:\.json)?$|secrets?$|id_(?:rsa|dsa|ecdsa|ed25519)$)|\.(?:pem|key|p12|pfx|ppk)$/i;
 
 // ==================================================

@@ -1279,11 +1279,20 @@ async function resolveBuildSource(
         appRoot.startsWith(sourceDir + sep);
 
       if (contained) {
+        // The detected application root is authoritative
+        // for build context resolution whenever the user
+        // has not supplied an explicit Dockerfile path.
+        // Generated files are written inside that root,
+        // so the context must resolve to the same
+        // directory regardless of any stale
+        // rootDirectory setting.
+        const detectedContext =
+          detection.applicationRoot === "."
+            ? null
+            : detection.applicationRoot;
+
         if (detection.framework === "dockerfile") {
-          buildContextPath =
-            detection.applicationRoot === "."
-              ? buildContextPath
-              : detection.applicationRoot;
+          buildContextPath = detectedContext;
           dockerfilePath =
             detection.dockerfilePath ?? "Dockerfile";
         } else if (detection.framework !== "unknown") {
@@ -1299,10 +1308,7 @@ async function resolveBuildSource(
                 plan,
                 appRoot,
               );
-            buildContextPath =
-              detection.applicationRoot === "."
-                ? buildContextPath
-                : detection.applicationRoot;
+            buildContextPath = detectedContext;
           } else {
             throw new BuildError(
               "DOCKERFILE_NOT_FOUND",

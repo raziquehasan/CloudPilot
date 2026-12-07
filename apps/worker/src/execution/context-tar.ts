@@ -24,6 +24,19 @@ import { createReadStream } from "node:fs";
 import { readdir, lstat, readlink, realpath } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 
+import { PRIVATE_ENTRY } from "../build/build-context.js";
+
+// Dependency and interpreter caches are regenerated
+// inside the build container; shipping them wastes
+// transfer budget and can mask missing manifests.
+const HEAVY_CACHE_DIRECTORIES = new Set([
+  "node_modules",
+  "__pycache__",
+  ".venv",
+  "venv",
+  ".tox",
+]);
+
 // ==================================================
 // Errors
 // ==================================================
@@ -197,6 +210,17 @@ async function collectEntries(
     children.sort((a, b) => a.name.localeCompare(b.name));
 
     for (const child of children) {
+      // Mirror the buildkit context policy: never ship
+      // credential-shaped files or dependency caches to
+      // a remote isolated backend. Skipping a directory
+      // name prunes the whole subtree.
+      if (
+        PRIVATE_ENTRY.test(child.name) ||
+        HEAVY_CACHE_DIRECTORIES.has(child.name)
+      ) {
+        continue;
+      }
+
       const absolute = join(dir, child.name);
       const stats = await lstat(absolute);
 
@@ -288,7 +312,6 @@ export async function* packContextTar(
     typeflag: "5",
     mode: 0o755,
   });
-  yield Buffer.alloc(BLOCK);
 
   for (const entry of entries) {
     if (options.signal?.aborted) {
@@ -298,13 +321,15 @@ export async function* packContextTar(
     }
 
     if (entry.kind === "directory") {
+      // Size-0 entries carry no data blocks; emitting a
+      // padding block here would be misread as an early
+      // end-of-archive marker by strict tar readers.
       yield tarHeader({
         name: `${entry.name}/`,
         size: 0,
         typeflag: "5",
         mode: entry.mode,
       });
-      yield Buffer.alloc(BLOCK);
       continue;
     }
 
@@ -316,7 +341,6 @@ export async function* packContextTar(
         linkname: entry.linkname,
         mode: entry.mode,
       });
-      yield Buffer.alloc(BLOCK);
       continue;
     }
 

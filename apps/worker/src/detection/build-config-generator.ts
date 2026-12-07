@@ -111,12 +111,23 @@ function copySources(
   return sources.join(" ");
 }
 
+// CloudPilot runs managed containers with a read-only
+// root filesystem. nginx must write its temp paths and
+// pid somewhere writable, so generated configs redirect
+// them into tmpfs-backed directories.
+const NGINX_TEMP_PATHS = `    client_body_temp_path /tmp/nginx-client-body;
+    proxy_temp_path /tmp/nginx-proxy;
+    fastcgi_temp_path /tmp/nginx-fastcgi;
+    uwsgi_temp_path /tmp/nginx-uwsgi;
+    scgi_temp_path /tmp/nginx-scgi;
+`;
+
 const SPA_NGINX_CONF = `server {
     listen ${"__PORT__"};
     server_name _;
     root /usr/share/nginx/html;
     index index.html;
-
+${NGINX_TEMP_PATHS}
     location / {
         try_files $uri $uri/ /index.html;
     }
@@ -128,7 +139,7 @@ const STATIC_NGINX_CONF = `server {
     server_name _;
     root /usr/share/nginx/html;
     index index.html;
-
+${NGINX_TEMP_PATHS}
     location / {
         try_files $uri $uri/ =404;
     }
@@ -163,6 +174,7 @@ function staticPlan(
         `COPY ${confPath} /etc/nginx/conf.d/default.conf`,
         "COPY . /usr/share/nginx/html",
         `RUN rm -rf /usr/share/nginx/html/${GENERATED_DOCKERFILE_DIR}`,
+        "USER nginx",
         `EXPOSE ${port}`,
         "",
       ].join("\n"),
@@ -223,6 +235,7 @@ function spaPlan(
         `FROM ${NGINX_IMAGE}`,
         `COPY ${confPath} /etc/nginx/conf.d/default.conf`,
         `COPY --from=build /app/${outputDir} /usr/share/nginx/html`,
+        "USER nginx",
         `EXPOSE ${port}`,
         "",
       ].join("\n"),
