@@ -229,7 +229,20 @@ def run(action, root, config_path, phase6=False):
         baseline = expected[:-1] if phase6 else expected[:19]
         rows = postgres(target, LEDGER + (SETTLED + HOSTING_BASELINE if phase6 else ""))
         if phase6:
-            check_ledger(rows[:-7], baseline, "baseline-ledger-mismatch")
+            ledger = rows[:-7]
+
+            # Verify already-applied Phase 6 migrations without replay.
+            hosting_recorded = any(
+                row.split("|", 1)[0] == HOSTING_MIGRATION
+                for row in ledger
+            )
+
+            if hosting_recorded:
+                check_ledger(ledger, expected, "target-ledger-mismatch")
+                run("closed", root, config_path, phase6=True)
+                return
+
+            check_ledger(ledger, baseline, "baseline-ledger-mismatch")
             require(rows[-7:-2] == [f"closed|{target['admission_epoch']}", "0", "0", "0", "t"],
                     "baseline-state-mismatch")
             require(rows[-2] == "t", "migration-executor-does-not-own-github-installations")
