@@ -35,7 +35,12 @@ import express, { type Request, type Response, type NextFunction } from "express
 import { z } from "zod";
 
 import type { BackendEnv } from "./env.js";
-import { DockerClient, DockerApiError } from "./docker-client.js";
+import {
+  DockerClient,
+  DockerApiError,
+  type DockerResponse,
+} from "./docker-client.js";
+import { ImageRegistry, isImmutableImageId } from "./image-registry.js";
 import { extractTar, TarExtractionError } from "./tar-extract.js";
 import { logger } from "./log.js";
 
@@ -225,6 +230,46 @@ function containerNotFound(error: unknown): boolean {
   );
 }
 
+function imageNotFound(error: unknown): boolean {
+  return (
+    error instanceof DockerApiError &&
+    (error.status === 404 || /no such image/iu.test(error.message))
+  );
+}
+
+/**
+ * Structural subset of DockerClient used by the server.
+ * Tests inject a fake; production uses DockerClient over
+ * the local Unix socket.
+ */
+export interface DockerApi {
+  json<T = unknown>(
+    method: string,
+    apiPath: string,
+    options?: {
+      body?: NodeJS.ReadableStream | string | Buffer;
+      headers?: Record<string, string>;
+      query?: Record<string, string | number | boolean | undefined>;
+      timeoutMs?: number;
+    },
+  ): Promise<{ status: number; data: T | null }>;
+  request(
+    method: string,
+    apiPath: string,
+    options?: {
+      body?: NodeJS.ReadableStream | string | Buffer;
+      headers?: Record<string, string>;
+      query?: Record<string, string | number | boolean | undefined>;
+      timeoutMs?: number;
+    },
+  ): Promise<DockerResponse>;
+}
+
+export interface IsolatedBackendApp extends express.Express {
+  /** Await pending durable-state writes (shutdown/tests). */
+  flushState(): Promise<void>;
+}
+
 // ==================================================
 // Log demultiplexing (Docker non-TTY frames)
 // ==================================================
@@ -277,9 +322,94 @@ async function* demuxLogs(
 // Server factory
 // ==================================================
 
-export function createServer(env: BackendEnv): express.Express {
-  const app = express();
-  const docker = new DockerClient({ socketPath: env.DOCKER_SOCKET });
+export function createServer(
+  env: BackendEnv,
+  dockerClient?: DockerApi,
+): IsolatedBackendApp {
+  const app = express() as IsolatedBackendApp;
+  const docker: DockerApi =
+    dockerClient ?? new DockerClient({ socketPath: env.DOCKER_SOCKET });
+
+  /**
+   * Durable record of images this backend built. Image
+   * ownership is proven ONLY by this registry — never by
+   * tags, labels, Dockerfile metadata or caller claims.
+   */
+  const registry = new ImageRegistry(env.STATE_ROOT);
+
+  /**
+   * Per-image serialization for ownership-sensitive
+   * operations (build registration, container creation,
+   * image deletion). This prevents create/delete races
+   * inside the backend; mutations performed directly
+   * against the Docker socket outside this process are
+   * outside the trust boundary and cannot be excluded.
+   */
+  const imageLocks = new Map<string, Promise<void>>();
+
+  function withImageLock<T>(imageId: string, fn: () => Promise<T>): Promise<T> {
+    const tail = imageLocks.get(imageId) ?? Promise.resolve();
+    const result = tail.then(fn);
+    const marker = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    imageLocks.set(imageId, marker);
+    void marker.then(() => {
+      if (imageLocks.get(imageId) === marker) {
+        imageLocks.delete(imageId);
+      }
+    });
+    return result;
+  }
+
+  /**
+   * Resolve any image reference (tag, short ID, full ID)
+   * to its inspected record. Returns null when Docker
+   * reports the reference does not exist.
+   */
+  async function inspectImageRef(
+    ref: string,
+  ): Promise<DockerImageInspect | null> {
+    try {
+      const result = await docker.json<DockerImageInspect>(
+        "GET",
+        `/images/${encodeURIComponent(ref)}/json`,
+      );
+      return result.data?.Id ? result.data : null;
+    } catch (error) {
+      if (imageNotFound(error)) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /** Resolve a reference to its immutable image ID or null. */
+  async function resolveImageId(ref: string): Promise<string | null> {
+    const inspected = await inspectImageRef(ref);
+    const id = inspected?.Id;
+    return typeof id === "string" && isImmutableImageId(id) ? id : null;
+  }
+
+  /**
+   * Whether any container — running or stopped — uses the
+   * image. The daemon's `ancestor` filter matches the
+   * image ID and its descendants; any hit fails closed.
+   */
+  async function imageHasContainers(imageId: string): Promise<boolean> {
+    const result = await docker.json<unknown[]>(
+      "GET",
+      "/containers/json",
+      {
+        query: {
+          all: 1,
+          filters: JSON.stringify({ ancestor: [imageId] }),
+        },
+      },
+    );
+    return Array.isArray(result.data) && result.data.length > 0;
+  }
 
   app.disable("x-powered-by");
   app.set("trust proxy", false);
@@ -582,12 +712,54 @@ export function createServer(env: BackendEnv): express.Express {
         }
 
         // Resolve the verified artifact identity.
-        const inspected = await docker.json<DockerImageInspect>(
-          "GET",
-          `/images/${encodeURIComponent(metadata.imageTag)}/json`,
-        );
+        const image = await inspectImageRef(metadata.imageTag);
 
-        const image = inspected.data;
+        if (!image) {
+          emit({
+            type: "error",
+            code: "IMAGE_NOT_FOUND",
+            message: "The built image could not be inspected.",
+          });
+          res.end();
+          return;
+        }
+
+        /**
+         * Record trusted provenance: only images this
+         * backend built and resolved to an immutable ID
+         * become managed. Registration is serialized
+         * per image so a concurrent delete cannot
+         * interleave.
+         */
+        const imageId = image.Id;
+        if (typeof imageId !== "string" || !isImmutableImageId(imageId)) {
+          emit({
+            type: "error",
+            code: "IMAGE_NOT_FOUND",
+            message: "The built image has no immutable identity.",
+          });
+          res.end();
+          return;
+        }
+
+        try {
+          await withImageLock(imageId, async () => {
+            registry.register(imageId, metadata.imageTag);
+            await registry.flush();
+          });
+        } catch (error) {
+          logger.error(
+            { error: error instanceof Error ? error.message : "unknown" },
+            "Managed image registration failed",
+          );
+          emit({
+            type: "error",
+            code: "REGISTRATION_FAILED",
+            message: "The built image could not be registered.",
+          });
+          res.end();
+          return;
+        }
 
         emit({
           type: "result",
@@ -659,32 +831,36 @@ export function createServer(env: BackendEnv): express.Express {
       }
 
       try {
-        const result = await docker.json<DockerImageInspect>(
-          "GET",
-          `/images/${encodeURIComponent(parsed.data)}/json`,
-        );
+        const inspected = await inspectImageRef(parsed.data);
 
-        if (!result.data?.Id) {
+        /**
+         * The backend only exposes images it manages.
+         * Foreign images — including ones carrying
+         * spoofed CloudPilot labels — are
+         * indistinguishable from absent images.
+         */
+        if (
+          !inspected ||
+          typeof inspected.Id !== "string" ||
+          !isImmutableImageId(inspected.Id) ||
+          !registry.isManaged(inspected.Id)
+        ) {
           res.status(404).json({ error: "not_found" });
           return;
         }
 
         res.json({
           exists: true,
-          imageId: result.data.Id,
+          imageId: inspected.Id,
           imageSizeBytes:
-            typeof result.data.Size === "number"
-              ? result.data.Size
+            typeof inspected.Size === "number"
+              ? inspected.Size
               : null,
           digest:
-            result.data.RepoDigests?.find((d) => d.length > 0) ??
+            inspected.RepoDigests?.find((d) => d.length > 0) ??
             null,
         });
       } catch (error) {
-        if (error instanceof DockerApiError && error.status === 404) {
-          res.status(404).json({ error: "not_found" });
-          return;
-        }
         res.status(502).json({ error: "docker_unavailable" });
       }
     },
@@ -701,13 +877,67 @@ export function createServer(env: BackendEnv): express.Express {
       }
 
       try {
-        await docker.json(
-          "DELETE",
-          `/images/${encodeURIComponent(parsed.data)}?force=1&noprune=0`,
-        );
+        /**
+         * Resolve the reference to its immutable image ID
+         * and require trusted provenance. Foreign images
+         * — regardless of tags or labels — are reported
+         * as not found.
+         */
+        const imageId = await resolveImageId(parsed.data);
+
+        if (
+          imageId === null ||
+          !registry.isManaged(imageId)
+        ) {
+          res.status(404).json({ error: "not_found" });
+          return;
+        }
+
+        const outcome = await withImageLock(imageId, async () => {
+          // Re-check inside the lock: a concurrent
+          // registration state cannot change ownership,
+          // but the consumer check must be fresh.
+          if (!registry.isManaged(imageId)) {
+            return "not_found" as const;
+          }
+
+          if (await imageHasContainers(imageId)) {
+            return "in_use" as const;
+          }
+
+          // Non-forced delete pinned to the immutable ID;
+          // noprune prevents parent-image pruning. Docker
+          // itself also refuses deletion of images with
+          // containers as a second line of defense.
+          await docker.json(
+            "DELETE",
+            `/images/${encodeURIComponent(imageId)}`,
+            { query: { noprune: 1 } },
+          );
+
+          // Only forget the image if it is really gone —
+          // deleting one tag of a multi-tag image leaves
+          // the image (and its other tags) in place.
+          const stillThere = await inspectImageRef(imageId);
+          if (!stillThere) {
+            registry.unregister(imageId);
+            await registry.flush();
+          }
+
+          return "deleted" as const;
+        });
+
+        if (outcome === "not_found") {
+          res.status(404).json({ error: "not_found" });
+          return;
+        }
+        if (outcome === "in_use") {
+          res.status(409).json({ error: "image_in_use" });
+          return;
+        }
         res.status(204).end();
       } catch (error) {
-        if (error instanceof DockerApiError && error.status === 404) {
+        if (imageNotFound(error)) {
           res.status(404).json({ error: "not_found" });
           return;
         }
@@ -746,8 +976,10 @@ export function createServer(env: BackendEnv): express.Express {
             Name: name,
             Driver: "bridge",
             Labels: {
-              "cloudpilot.managed": "true",
+              // Backend-owned provenance keys cannot be
+              // overridden by caller-supplied labels.
               ...body.data.labels,
+              "cloudpilot.managed": "true",
             },
           }),
         });
@@ -829,19 +1061,24 @@ export function createServer(env: BackendEnv): express.Express {
         return;
       }
 
-      // Verify the image exists before creating — never
-      // pull tenant-influenced references implicitly.
-      const imageCheck = await docker.json<DockerImageInspect>(
-        "GET",
-        `/images/${encodeURIComponent(input.imageId)}/json`,
-      ).catch((error) => {
-        if (error instanceof DockerApiError && error.status === 404) {
-          return { status: 404, data: null };
-        }
-        throw error;
-      });
+      /**
+       * Resolve the caller-supplied reference (which may be
+       * a tag or partial ID) to the immutable image ID and
+       * require trusted provenance. Foreign images are
+       * indistinguishable from missing ones.
+       */
+      let resolvedImageId: string | null;
+      try {
+        resolvedImageId = await resolveImageId(input.imageId);
+      } catch {
+        res.status(502).json({ error: "docker_unavailable" });
+        return;
+      }
 
-      if (!imageCheck.data?.Id) {
+      if (
+        resolvedImageId === null ||
+        !registry.isManaged(resolvedImageId)
+      ) {
         res.status(404).json({ error: "image_not_found" });
         return;
       }
@@ -855,54 +1092,78 @@ export function createServer(env: BackendEnv): express.Express {
       );
 
       try {
-        const created = await docker.json<{ Id?: string }>(
-          "POST",
-          `/containers/create?name=${encodeURIComponent(input.name)}`,
-          {
-            body: JSON.stringify({
-              Image: input.imageId,
-              Env: envList,
-              Labels: {
-                "cloudpilot.managed": "true",
-                ...input.labels,
-              },
-              ExposedPorts: { [portKey]: {} },
-              HostConfig: {
-                NetworkMode: input.networkName,
-                PortBindings: {
-                  [portKey]: [
-                    { HostIp: env.HOST_BIND_ADDRESS, HostPort: hostPort },
-                  ],
+        const created = await withImageLock(resolvedImageId, async () => {
+          // Ownership and existence are re-verified inside
+          // the per-image lock so a concurrent delete cannot
+          // remove the image between check and create.
+          if (!registry.isManaged(resolvedImageId)) {
+            return null;
+          }
+          const stillThere = await inspectImageRef(resolvedImageId);
+          if (!stillThere || stillThere.Id !== resolvedImageId) {
+            return null;
+          }
+
+          return docker.json<{ Id?: string }>(
+            "POST",
+            `/containers/create?name=${encodeURIComponent(input.name)}`,
+            {
+              body: JSON.stringify({
+                // Pin creation to the verified immutable
+                // image ID — never the caller-supplied
+                // reference, which may be a mutable tag.
+                Image: resolvedImageId,
+                Env: envList,
+                Labels: {
+                  // Caller labels first: backend-owned
+                  // provenance keys cannot be overridden.
+                  ...input.labels,
+                  "cloudpilot.managed": "true",
+                  "cloudpilot.image-id": resolvedImageId,
                 },
-                NanoCpus: Math.round(input.cpuLimit * 1_000_000_000),
-                Memory: input.memoryLimitMb * 1024 * 1024,
-                MemorySwap: input.memoryLimitMb * 1024 * 1024,
-                PidsLimit: input.pidsLimit,
-                Privileged: false,
-                ReadonlyRootfs: true,
-                Tmpfs: {
-                  "/tmp": "rw,noexec,nosuid,size=64m,mode=1777",
-                  // /run holds pid files (e.g. nginx); it must
-                  // be world-writable-tmpfs because containers
-                  // run as non-root users.
-                  "/run": "rw,nosuid,size=16m,mode=1777",
-                  "/var/tmp": "rw,noexec,nosuid,size=16m,mode=1777",
-                },
-                IpcMode: "private",
-                CapDrop: ["ALL"],
-                SecurityOpt: ["no-new-privileges:true"],
-                LogConfig: {
-                  Type: "json-file",
-                  Config: {
-                    "max-size": "10m",
-                    "max-file": "3",
+                ExposedPorts: { [portKey]: {} },
+                HostConfig: {
+                  NetworkMode: input.networkName,
+                  PortBindings: {
+                    [portKey]: [
+                      { HostIp: env.HOST_BIND_ADDRESS, HostPort: hostPort },
+                    ],
                   },
+                  NanoCpus: Math.round(input.cpuLimit * 1_000_000_000),
+                  Memory: input.memoryLimitMb * 1024 * 1024,
+                  MemorySwap: input.memoryLimitMb * 1024 * 1024,
+                  PidsLimit: input.pidsLimit,
+                  Privileged: false,
+                  ReadonlyRootfs: true,
+                  Tmpfs: {
+                    "/tmp": "rw,noexec,nosuid,size=64m,mode=1777",
+                    // /run holds pid files (e.g. nginx); it must
+                    // be world-writable-tmpfs because containers
+                    // run as non-root users.
+                    "/run": "rw,nosuid,size=16m,mode=1777",
+                    "/var/tmp": "rw,noexec,nosuid,size=16m,mode=1777",
+                  },
+                  IpcMode: "private",
+                  CapDrop: ["ALL"],
+                  SecurityOpt: ["no-new-privileges:true"],
+                  LogConfig: {
+                    Type: "json-file",
+                    Config: {
+                      "max-size": "10m",
+                      "max-file": "3",
+                    },
+                  },
+                  RestartPolicy: { Name: "no" },
                 },
-                RestartPolicy: { Name: "no" },
-              },
-            }),
-          },
-        );
+              }),
+            },
+          );
+        });
+
+        if (created === null) {
+          res.status(404).json({ error: "image_not_found" });
+          return;
+        }
 
         if (!created.data?.Id) {
           res.status(502).json({ error: "create_failed" });
@@ -1197,6 +1458,8 @@ export function createServer(env: BackendEnv): express.Express {
       res.status(500).json({ error: "internal" });
     }
   });
+
+  app.flushState = () => registry.flush();
 
   return app;
 }

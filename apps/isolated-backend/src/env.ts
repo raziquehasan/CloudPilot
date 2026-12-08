@@ -53,6 +53,15 @@ const envSchema = z.object({
   /** Directory for per-build extraction workspaces. */
   WORK_ROOT: z.string().trim().min(1).default("/var/lib/cloudpilot-isolated/work"),
 
+  /**
+   * Directory for durable backend state — currently the
+   * managed-image ownership registry. Must be on
+   * persistent storage; losing it orphans managed images
+   * (they become unmanaged and cannot be deleted or used
+   * for new containers until rebuilt).
+   */
+  STATE_ROOT: z.string().trim().min(1).default("/var/lib/cloudpilot-isolated/state"),
+
   /** Docker network prefix for tenant runtime networks. */
   NETWORK_PREFIX: z.string().trim().min(1).max(64).default("cp-tenant-"),
 

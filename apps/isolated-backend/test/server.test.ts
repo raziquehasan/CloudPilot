@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 
@@ -14,6 +16,7 @@ function testEnv(overrides: Partial<BackendEnv> = {}): BackendEnv {
     BUILD_TOKEN: "build-token-0123456789abcdef",
     RUNTIME_TOKEN: "runtime-token-0123456789abcdef",
     WORK_ROOT: "/tmp/cp-isolated-test",
+    STATE_ROOT: join(tmpdir(), "cp-isolated-test-state"),
     NETWORK_PREFIX: "cp-tenant-",
     HOST_BIND_ADDRESS: "0.0.0.0",
     MAX_CONTEXT_BYTES: 1024 * 1024,

@@ -14,7 +14,9 @@ const server = app.listen(env.PORT, () => {
 
 function shutdown(signal: string): void {
   logger.info({ signal }, "Isolated backend shutting down");
-  server.close(() => process.exit(0));
+  server.close(() => {
+    void app.flushState().finally(() => process.exit(0));
+  });
   setTimeout(() => process.exit(1), 10_000).unref();
 }
 

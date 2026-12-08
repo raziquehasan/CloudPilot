@@ -16,6 +16,11 @@ COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/apps/isolated-backend ./apps/isolated-backend
 COPY --from=build /app/apps/isolated-backend/dist ./dist
 COPY --from=build /app/apps/isolated-backend/package.json ./package.json
+# Durable state (image ownership registry) and build
+# workspaces must exist and be writable by the service
+# user; deployments should mount persistent volumes here.
+RUN mkdir -p /var/lib/cloudpilot-isolated/state /var/lib/cloudpilot-isolated/work \
+    && chown -R node:node /var/lib/cloudpilot-isolated
 USER node
 EXPOSE 8090
 CMD ["node", "--enable-source-maps", "apps/isolated-backend/dist/index.js"]

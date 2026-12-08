@@ -65,8 +65,11 @@ POST /v1/builds                     (build token)
       "imageId","imageDigest","imageSizeBytes","platform"}
      {"type":"error","code","message"}
 
-GET    /v1/images/{ref}             (either token)
-DELETE /v1/images/{ref}             (build token)
+GET    /v1/images/{ref}             (either token; managed only)
+DELETE /v1/images/{ref}             (build token; managed only,
+                                     refused while any container —
+                                     running or stopped — uses the
+                                     image; non-forced, noprune=1)
 
 PUT  /v1/networks/{name}            (runtime token)
 POST /v1/containers                 (runtime token)
@@ -116,6 +119,68 @@ Containers:
   create.
 - Logs are demultiplexed and bounded; `follow` streams
   terminate on client disconnect.
+
+### Image ownership (Phase 5C.2C.3)
+
+The backend maintains a **managed-image registry** — a
+durable JSON document at `STATE_ROOT/images.json`
+(`cloudpilot-image-registry-v1`) recording every image ID
+this backend built. Ownership is proven **only** by this
+registry:
+
+- Registration happens atomically after a successful
+  build, keyed on the immutable `sha256:` image ID
+  resolved from the post-build inspect — never on tags,
+  labels, Dockerfile metadata, or caller claims.
+- The registry is written via temp-file + rename through
+  a serialized writer and survives backend restarts. A
+  corrupt file is quarantined (`images.json.corrupt-*`)
+  and the backend starts with an empty registry —
+  fail closed.
+- `GET /v1/images/{ref}` and `DELETE /v1/images/{ref}`
+  resolve any reference (tag, short/full ID) to its
+  immutable ID and return `404` unless that ID is
+  registered. Foreign images are indistinguishable from
+  absent ones; spoofed `cloudpilot.*` labels have no
+  effect.
+- `DELETE` runs without `force` and with `noprune=1`
+  (no parent-image pruning), pinned to the immutable
+  ID, and is refused with `409 image_in_use` while any
+  container — running **or stopped** — references the
+  image (daemon `ancestor` filter, which also covers
+  descendant images). Docker's own non-forced delete
+  refusal is a second line of defense.
+- `POST /v1/containers` resolves the caller-supplied
+  `imageId`/`imageTag` to the immutable ID, requires
+  registry membership, re-verifies inside a per-image
+  lock, and creates the container with `Image` pinned
+  to the resolved ID — mutable tags cannot be repointed
+  between verification and creation.
+- Backend-owned labels (`cloudpilot.managed`,
+  `cloudpilot.image-id`) are applied **after** caller
+  labels and cannot be overridden; the same ordering
+  applies to network labels.
+- Per-image async locks serialize build registration,
+  container creation and image deletion so check-then-act
+  sequences cannot interleave inside the backend.
+
+**Not tenant authorization.** The registry is a
+backend-internal provenance boundary between the
+build-scoped and runtime-scoped tokens and the Docker
+daemon. It does not authorize tenants; tenant-level
+authorization remains in the control plane (worker +
+API). Images present before this change (legacy) are
+**not auto-adopted** — they are unmanaged and must be
+rebuilt through `POST /v1/builds`.
+
+**External mutation limitation.** Anything with direct
+access to the host Docker socket (outside this process)
+can create, retag, or delete images and containers
+without updating the registry. The registry cannot
+detect such mutations; the socket's filesystem
+permissions are the boundary. On the dedicated host,
+only the backend service user and Docker administrators
+hold that access.
 
 ## 5. Infrastructure (Terraform, NOT applied)
 
@@ -190,7 +255,10 @@ viability**, not production isolation.
 2. Build & push the backend image to the ECR repo; deploy
    with `BACKEND_ID`, `BUILD_TOKEN`, `RUNTIME_TOKEN`,
    `DEDICATED_HOST=true`, `EGRESS_RESTRICTED=true` (after
-   host firewall blocks RFC1918/metadata egress).
+   host firewall blocks RFC1918/metadata egress). Mount
+   persistent storage at `STATE_ROOT` — the image
+   ownership registry must survive restarts and host
+   reboots.
 3. Point worker env: `BUILD_EXECUTOR=isolated`,
    `RUNTIME_EXECUTOR=isolated`, backend URLs (HTTPS via
    control-plane ingress or private VPC endpoint), tokens,
@@ -215,3 +283,18 @@ viability**, not production isolation.
 - The bundled `Dockerfile` for the backend image is
   provided but has not been built in CI; validate during
   staging.
+- **Migration:** on first boot with image ownership
+  enabled, all pre-existing Docker images are unmanaged.
+  In-flight deployments built before the upgrade cannot
+  create new containers from their images; they must be
+  rebuilt. **Rollback:** reverting to a pre-ownership
+  backend build restores the old (unrestricted) image
+  endpoints; the `images.json` registry is ignored by old
+  code and can be kept or removed. No database migration
+  is involved.
+- If `STATE_ROOT` is lost or corrupted, managed images
+  become unmanaged (fail closed): running containers are
+  unaffected, but new container creation and image
+  deletion for those images fail until the images are
+  rebuilt. The corrupt file is preserved as
+  `images.json.corrupt-<timestamp>` for forensics.
