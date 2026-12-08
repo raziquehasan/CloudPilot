@@ -927,6 +927,43 @@ test("secure build: BuildKit -> verified import -> registry -> lifecycle", async
   }, deps);
 });
 
+test("secure build accepts actual worker image tag format", async () => {
+  const { env, docker } = fixture();
+  env.VERIFIED_ARTIFACT_IMPORT_ENABLED = true;
+
+  await withServer(env, docker, async (base) => {
+    const res = await fetch(`${base}/v1/builds`, {
+      method: "POST",
+      headers: {
+        ...auth(BUILD_TOKEN),
+        "content-type": "application/x-tar",
+        "x-cloudpilot-build": JSON.stringify({
+          ...BUILD_METADATA,
+          imageTag: WORKER_IMAGE_TAG,
+        }),
+      },
+      body: tarWithFile("Dockerfile", "FROM scratch\n"),
+    });
+    assert.equal(res.status, 200);
+    const records = (await res.text())
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const result = records.find((r) => r.type === "result");
+    assert.ok(result, "expected a result record");
+    assert.equal(result.imageId, MANAGED_ID);
+
+    // Simulate the daemon-side load, then the tag must
+    // resolve through the managed registry.
+    docker.addImage(MANAGED_ID, [WORKER_IMAGE_TAG]);
+    const inspect = await fetch(
+      `${base}/v1/images/${encodeURIComponent(WORKER_IMAGE_TAG)}`,
+      { headers: auth(RUNTIME_TOKEN) },
+    );
+    assert.equal(inspect.status, 200);
+  }, secureBuildDeps());
+});
+
 test("build fails closed when verified import is disabled", async () => {
   const { env, docker } = fixture();
   env.VERIFIED_ARTIFACT_IMPORT_ENABLED = false;
@@ -1118,6 +1155,43 @@ test("build metadata rejects digest mismatch and foreign tag", () => {
     () => verifyBuildMetadata(buildkitMetadata("other:tag"), BUILD_METADATA.imageTag),
     /ARTIFACT_IMAGE_NAME_MISMATCH/,
   );
+});
+
+// Actual worker tag format (apps/worker image-artifact.ts):
+// cloudpilot/project-<uuid>:<commit40>-<uuid>-<attempt>
+const WORKER_IMAGE_TAG =
+  "cloudpilot/project-11111111-2222-4333-8444-555555555555:" +
+  `${"f".repeat(40)}-66666666-7777-4888-8999-000000000000-3`;
+
+test("build metadata accepts canonical namespaced worker tag", () => {
+  const verified = verifyBuildMetadata(
+    buildkitMetadata(WORKER_IMAGE_TAG),
+    WORKER_IMAGE_TAG,
+  );
+  assert.equal(verified.imageName, WORKER_IMAGE_TAG);
+});
+
+test("build metadata accepts docker.io-normalized namespaced name", () => {
+  const raw = buildkitMetadata(WORKER_IMAGE_TAG);
+  raw["image.name"] = `docker.io/${WORKER_IMAGE_TAG}`;
+  const verified = verifyBuildMetadata(raw, WORKER_IMAGE_TAG);
+  assert.equal(verified.imageName, `docker.io/${WORKER_IMAGE_TAG}`);
+});
+
+test("build metadata rejects namespace and registry substitutions", () => {
+  for (const foreign of [
+    `docker.io/library/${WORKER_IMAGE_TAG}`,
+    `evil.example.com/${WORKER_IMAGE_TAG}`,
+    WORKER_IMAGE_TAG.replace("project-11111111", "project-99999999"),
+    WORKER_IMAGE_TAG.slice(0, -1) + "9",
+    "cloudpilot/project-11111111-2222-4333-8444-555555555555",
+  ]) {
+    assert.throws(
+      () => verifyBuildMetadata(buildkitMetadata(foreign), WORKER_IMAGE_TAG),
+      /ARTIFACT_IMAGE_NAME_MISMATCH/,
+      foreign,
+    );
+  }
 });
 
 // ==================================================

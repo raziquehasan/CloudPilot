@@ -39,6 +39,46 @@ export interface VerifiedBuildMetadata {
   platform: "linux/amd64";
 }
 
+/**
+ * Canonical docker.io normalization of an image reference,
+ * mirroring the distribution/reference rules enforced by
+ * verify-image-archive.py:
+ *
+ *   no '/'                          -> docker.io/library/<repo>:<tag>
+ *   first component with '.' or 'localhost'
+ *                                   -> explicit registry, kept as-is
+ *   otherwise                       -> docker.io/<repo>:<tag>
+ *   single-component repo under docker.io
+ *                                   -> docker.io/library/<repo>:<tag>
+ *
+ * The reference grammar is already enforced upstream by
+ * createBuildKitArgs / the importer tag pattern; this
+ * function only performs the deterministic normalization.
+ */
+export function canonicalImageName(tag: string): string {
+  const separator = tag.lastIndexOf(":");
+  const repository = tag.slice(0, separator);
+  const tagPart = tag.slice(separator + 1);
+  const parts = repository.split("/");
+  const first = parts[0]!;
+
+  let domain: string;
+  let repoParts: string[];
+  if (first.includes(".") || first === "localhost") {
+    domain = first;
+    repoParts = parts.slice(1);
+  } else {
+    domain = "docker.io";
+    repoParts = parts;
+  }
+
+  if (domain === "docker.io" && repoParts.length === 1) {
+    repoParts = ["library", ...repoParts];
+  }
+
+  return `${[domain, ...repoParts].join("/")}:${tagPart}`;
+}
+
 export function verifyBuildMetadata(
   raw: unknown,
   expectedTag: string,
@@ -54,13 +94,10 @@ export function verifyBuildMetadata(
   }
 
   const name = metadata["image.name"];
-  const acceptedNames = new Set([
-    expectedTag,
-    `docker.io/${expectedTag}`,
-    ...(!expectedTag.includes("/")
-      ? [`docker.io/library/${expectedTag}`]
-      : []),
-  ]);
+  // Exact binding only: BuildKit may report either the
+  // requested reference or its canonical docker.io
+  // normalization — nothing else is accepted.
+  const acceptedNames = new Set([expectedTag, canonicalImageName(expectedTag)]);
   if (!acceptedNames.has(name)) {
     throw new Error("ARTIFACT_IMAGE_NAME_MISMATCH");
   }

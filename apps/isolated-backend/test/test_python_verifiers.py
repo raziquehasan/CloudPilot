@@ -37,6 +37,15 @@ STREAM = SRC / "verified-artifact-stream.py"
 TAG = "testimage:1"
 IMAGE_NAME = "docker.io/library/" + TAG
 
+# Actual worker-generated format (image-artifact.ts):
+# cloudpilot/project-<uuid>:<commit40>-<uuid>-<attempt>
+WORKER_TAG = (
+    "cloudpilot/project-11111111-2222-4333-8444-555555555555:"
+    + "f" * 40
+    + "-66666666-7777-4888-8999-000000000000-3"
+)
+WORKER_IMAGE_NAME = "docker.io/" + WORKER_TAG
+
 LAYER_TAR = (
     b"test layer payload\n" * 64
 )
@@ -286,6 +295,78 @@ class VerifyImageArchiveTest(unittest.TestCase):
         result = self.verify(tag="other:9")
         self.assertNotEqual(result.returncode, 0)
 
+    # ---- canonical image-name handling (namespaced tags)
+
+    def test_worker_namespaced_tag_verifies(self):
+        archive, metadata = build_fixture(
+            tag=WORKER_TAG, image_name=WORKER_IMAGE_NAME
+        )
+        result = self.verify(
+            archive=archive, metadata=metadata, tag=WORKER_TAG
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["imageTag"], WORKER_TAG)
+
+    def test_namespaced_tag_rejects_library_substitution(self):
+        archive, metadata = build_fixture(
+            tag=WORKER_TAG,
+            image_name="docker.io/library/" + WORKER_TAG,
+        )
+        result = self.verify(
+            archive=archive, metadata=metadata, tag=WORKER_TAG
+        )
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_namespaced_tag_rejects_unnormalized_name(self):
+        archive, metadata = build_fixture(
+            tag=WORKER_TAG, image_name=WORKER_TAG
+        )
+        result = self.verify(
+            archive=archive, metadata=metadata, tag=WORKER_TAG
+        )
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_namespaced_tag_rejects_foreign_registry(self):
+        archive, metadata = build_fixture(
+            tag=WORKER_TAG,
+            image_name="evil.example.com/" + WORKER_TAG,
+        )
+        result = self.verify(
+            archive=archive, metadata=metadata, tag=WORKER_TAG
+        )
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_namespaced_tag_rejects_tag_substitution(self):
+        archive, metadata = build_fixture(
+            tag=WORKER_TAG, image_name=WORKER_IMAGE_NAME
+        )
+        # Same repo, different tag -> RepoTags and imageTag
+        # binding must both fail.
+        result = self.verify(
+            archive=archive,
+            metadata=metadata,
+            tag=WORKER_TAG[:-1] + "9",
+        )
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_localhost_registry_tag_verifies(self):
+        tag = "localhost/team/app:1"
+        archive, metadata = build_fixture(
+            tag=tag, image_name=tag
+        )
+        result = self.verify(archive=archive, metadata=metadata, tag=tag)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+
+    def test_docker_io_explicit_single_component_normalizes(self):
+        # docker.io/x:1 canonicalizes to docker.io/library/x:1
+        tag = "docker.io/x:1"
+        archive, metadata = build_fixture(
+            tag=tag, image_name="docker.io/library/x:1"
+        )
+        result = self.verify(archive=archive, metadata=metadata, tag=tag)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+
     def test_metadata_digest_mismatch_fails(self):
         bad = dict(self.metadata)
         bad["containerimage.digest"] = "sha256:" + "0" * 64
@@ -391,6 +472,20 @@ class VerifiedArtifactStreamTest(unittest.TestCase):
         result = self.run_stream(tag="other:9")
         self.assertNotEqual(result.returncode, 0)
 
+    def test_namespaced_worker_tag_stream_verifies(self):
+        archive, metadata = build_fixture(
+            tag=WORKER_TAG, image_name=WORKER_IMAGE_NAME
+        )
+        result = self.run_stream(
+            archive=archive, metadata=metadata, tag=WORKER_TAG
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        control = json.loads(
+            result.stderr.decode().splitlines()[0]
+        )
+        self.assertEqual(control["metadata"]["imageTag"], WORKER_TAG)
+        self.assertEqual(result.stdout, archive)
+
 
 class SealedFdVerifyTest(unittest.TestCase):
     """Exercise the --sealed-fd path used by the stream helper."""
@@ -459,6 +554,121 @@ class SealedFdVerifyTest(unittest.TestCase):
         finally:
             os.close(fd)
         self.assertNotEqual(result.returncode, 0)
+
+
+class SealedArtifactTest(unittest.TestCase):
+    """Direct behavioral tests for sealed-artifact.py."""
+
+    PAYLOAD = b"sealed artifact payload\n" * 128
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+        self.path = os.path.join(self.dir, "artifact.bin")
+        with open(self.path, "wb") as stream:
+            stream.write(self.PAYLOAD)
+
+        import fcntl  # noqa: F401  (Linux-only; suite skips otherwise)
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "sealed_artifact", SRC / "sealed-artifact.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.module = module
+        self.sealed_artifact = module.sealed_artifact
+        self.max_sealed = module.MAX_SEALED_BYTES
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_snapshot_content_size_and_digest(self):
+        with self.sealed_artifact(self.path) as artifact:
+            self.assertEqual(artifact["size"], len(self.PAYLOAD))
+            self.assertEqual(
+                artifact["sha256"],
+                hashlib.sha256(self.PAYLOAD).hexdigest(),
+            )
+            self.assertEqual(
+                os.pread(artifact["fd"], artifact["size"], 0),
+                self.PAYLOAD,
+            )
+
+    def test_fd_is_fully_sealed_and_rejects_writes(self):
+        import fcntl
+
+        with self.sealed_artifact(self.path) as artifact:
+            seals = fcntl.fcntl(
+                artifact["fd"], fcntl.F_GET_SEALS
+            )
+            self.assertEqual(
+                seals & self.module.REQUIRED_SEALS,
+                self.module.REQUIRED_SEALS,
+            )
+            with self.assertRaises(OSError):
+                os.write(artifact["fd"], b"x")
+
+    def test_fd_closed_after_context_exit(self):
+        with self.sealed_artifact(self.path) as artifact:
+            fd = artifact["fd"]
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+
+    def test_relative_path_rejected(self):
+        with self.assertRaises(ValueError) as ctx:
+            with self.sealed_artifact("relative/artifact.bin"):
+                pass
+        self.assertIn("INVALID_ARTIFACT_PATH", str(ctx.exception))
+
+    def test_directory_rejected(self):
+        with self.assertRaises(ValueError) as ctx:
+            with self.sealed_artifact(self.dir):
+                pass
+        self.assertIn("NOT_REGULAR_FILE", str(ctx.exception))
+
+    def test_missing_file_rejected(self):
+        with self.assertRaises(OSError):
+            with self.sealed_artifact(
+                os.path.join(self.dir, "absent.bin")
+            ):
+                pass
+
+    def test_empty_file_rejected(self):
+        empty = os.path.join(self.dir, "empty.bin")
+        open(empty, "wb").close()
+        with self.assertRaises(ValueError) as ctx:
+            with self.sealed_artifact(empty):
+                pass
+        self.assertIn("INVALID_ARTIFACT_SIZE", str(ctx.exception))
+
+    def test_size_limit_enforced(self):
+        with self.assertRaises(ValueError) as ctx:
+            with self.sealed_artifact(self.path, max_bytes=16):
+                pass
+        self.assertIn("INVALID_ARTIFACT_SIZE", str(ctx.exception))
+
+    def test_invalid_max_bytes_rejected(self):
+        for bad in (0, -1, self.max_sealed + 1, "1024", None):
+            with self.assertRaises(ValueError) as ctx:
+                with self.sealed_artifact(self.path, max_bytes=bad):
+                    pass
+            self.assertIn("INVALID_ARTIFACT_LIMIT", str(ctx.exception))
+
+    def test_symlink_rejected(self):
+        link = os.path.join(self.dir, "link.bin")
+        os.symlink(self.path, link)
+        with self.assertRaises(OSError):
+            with self.sealed_artifact(link):
+                pass
+
+    def test_metadata_size_bound_accepted(self):
+        # The stream helper seals metadata with a 64 KiB cap.
+        small = os.path.join(self.dir, "metadata.json")
+        with open(small, "wb") as stream:
+            stream.write(b"{}")
+        with self.sealed_artifact(small, 64 * 1024) as artifact:
+            self.assertEqual(artifact["size"], 2)
 
 
 if __name__ == "__main__":

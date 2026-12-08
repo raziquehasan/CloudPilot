@@ -357,17 +357,19 @@ viability**, not production isolation.
   are separate acceptance requirements. Until
   `VERIFIED_ARTIFACT_IMPORT_ENABLED=true` and the
   toolchain is verified, builds fail closed.
-- **Tag-namespace constraint (verified-original behavior):**
-  `verify-image-archive.py` requires the BuildKit metadata
-  `image.name` to equal `docker.io/library/<imageTag>`
-  exactly. This only holds for single-component image
-  names; the worker's `cloudpilot/project-<uuid>:…` tags
-  are namespaced and normalize to `docker.io/cloudpilot/…`,
-  which the verifier rejects (`UNEXPECTED_METADATA_TAG`).
-  The verified script was ported byte-identical and was
-  NOT weakened; resolving this requires either an
-  operator-confirmed tag-format decision or new EC2
-  evidence — flagged as an open blocker.
+- **Tag binding (canonical):** `verify-image-archive.py`
+  validates the reference grammar, computes the canonical
+  docker.io normalization (single-component →
+  `docker.io/library/…`, namespaced → `docker.io/…`,
+  explicit registry preserved), and requires
+  `image.name` to equal it exactly — plus `RepoTags ==
+  [tag]` and the index annotation binding. This accepts
+  the worker's `cloudpilot/project-<uuid>:…` tags while
+  rejecting registry/namespace/tag substitutions. The
+  TypeScript layer (`buildkit-artifact.ts`) applies the
+  identical canonical rule. Whether real BuildKit v0.35.1
+  emits exactly these normalized names remains a **live
+  acceptance blocker** — verified only against fixtures.
 - Containers require a `runsc` (gVisor) runtime
   registered with the host Docker daemon; hosts without
   it cannot create tenant containers.
@@ -389,12 +391,13 @@ viability**, not production isolation.
   deletion for those images fail until the images are
   rebuilt. The corrupt file is preserved as
   `images.json.corrupt-<timestamp>` for forensics.
-- `sealed-artifact.py` is a **reconstruction** — the
-  EC2-verified `verified-artifact-stream.py` imports it
-  but it was absent from the evidence archive. It
-  implements the exact contract the verified callers
-  enforce (sealed memfd snapshot, size bound, SHA-256,
-  `{"fd","size","sha256"}` record) and passes the full
-  behavioral suite, but it is not byte-identical EC2
-  evidence and must be diffed against the original when
-  available.
+- `sealed-artifact.py` is now the **SHA256-verified EC2
+  original** (64dac914…) — sealed memfd snapshot with
+  `O_NOFOLLOW`/`O_CLOEXEC`/`MFD_CLOEXEC`, `ARTIFACT_GREW`/
+  `ARTIFACT_CHANGED` TOCTOU detection, mandatory seal
+  verification and a 128 MiB bound. `verify-image-archive.py`
+  carries one reviewed deviation from the transferred
+  original: the `docker.io/library/`-only tag check was
+  generalized to strict canonical-name handling so the
+  worker's namespaced tags verify; all other logic is
+  byte-identical.

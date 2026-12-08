@@ -17,9 +17,54 @@ MAX_TOTAL_UNCOMPRESSED = 2 * 1024 * 1024 * 1024
 
 DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
 
+# Same reference grammar the TypeScript layers enforce
+# (buildkit-args / artifact-importer IMAGE_TAG_PATTERN).
+IMAGE_TAG = re.compile(
+    r"[a-z0-9][a-z0-9._/-]*:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}"
+)
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def canonical_image_name(tag):
+    """Canonical docker.io normalization of an image
+    reference, mirroring distribution/reference rules:
+
+      * no '/'            -> docker.io/library/<repo>:<tag>
+      * first component with '.' or 'localhost'
+                          -> explicit registry, kept as-is
+      * otherwise         -> docker.io/<repo>:<tag>
+      * single-component repo under docker.io
+                          -> docker.io/library/<repo>:<tag>
+
+    Rejects anything outside the contract grammar — no
+    suffix matching, no permissive comparison.
+    """
+    require(
+        isinstance(tag, str)
+        and 0 < len(tag) <= 255
+        and IMAGE_TAG.fullmatch(tag) is not None,
+        "INVALID_IMAGE_TAG",
+    )
+
+    repository, _, tag_part = tag.rpartition(":")
+    parts = repository.split("/")
+    first = parts[0]
+
+    if "." in first or first == "localhost":
+        domain = first
+        repo_parts = parts[1:]
+    else:
+        domain = "docker.io"
+        repo_parts = parts
+
+    if domain == "docker.io" and len(repo_parts) == 1:
+        repo_parts = ["library"] + repo_parts
+
+    return "/".join([domain] + repo_parts) + ":" + tag_part
 
 def unique_object(pairs):
     result = {}
@@ -113,7 +158,7 @@ def verify(archive, metadata_path, tag):
     require(descriptor["digest"] == manifest_digest,
             "METADATA_MANIFEST_MISMATCH")
 
-    require(metadata["image.name"] == "docker.io/library/" + tag,
+    require(metadata["image.name"] == canonical_image_name(tag),
             "UNEXPECTED_METADATA_TAG")
 
     manifest_path = blob_path(manifest_digest)
