@@ -104,18 +104,24 @@ Builds:
   (absolute paths, `linux/amd64` platform pin, image-tag
   grammar, Dockerfile path containment, build-arg keys,
   target grammar) before spawn; there is no shell.
-- The build produces a docker-format archive plus a
-  BuildKit metadata file. The archive is then verified
-  twice — once by `verify-image-archive.py` (manifest /
-  config digests, layer diff_ids) and again while
-  streaming to `POST /images/load` through
-  `verified-artifact-stream.py`, which byte-counts and
-  SHA-256-checks the upload against its control record.
-  `artifact-importer.ts` parses the load response for
-  errors and requires the imported image's immutable ID,
-  OS/arch, tag and size to match the verified metadata
-  before reporting success. This whole stage is gated
-  by `VERIFIED_ARTIFACT_IMPORT_ENABLED` (default `false`
+- The build produces an OCI-layout docker-archive plus a
+  BuildKit metadata file. The archive is verified by the
+  **original EC2 Python verifier** (`verify-image-archive.py`,
+  SHA256-verified evidence): OCI manifest/config/layer
+  digest chain, diff_id verification with per-layer and
+  total decompression limits, entry allow-listing (no
+  symlinks/special files/duplicates/traversal), JSON
+  duplicate-key rejection, and full content-set equality.
+  `verified-artifact-stream.py` then re-verifies through a
+  **sealed memfd snapshot** (`sealed-artifact.py` —
+  reconstructed; see limitations) and streams the exact
+  verified bytes to `POST /images/load` while
+  `artifact-importer.ts` byte-counts/SHA-256-checks the
+  upload, parses the load response for errors, and
+  requires the imported image's immutable ID, OS/arch,
+  tag and size to match the verified metadata before
+  reporting success. This whole stage is gated by
+  `VERIFIED_ARTIFACT_IMPORT_ENABLED` (default `false`
   → builds fail closed with `ARTIFACT_IMPORT_NOT_READY`).
 - Build provenance is the verified manifest digest +
   immutable image ID, recorded in the managed-image
@@ -342,12 +348,26 @@ viability**, not production isolation.
   `/run/cloudpilot-buildkit-patched/buildkitd.sock`,
   `python3` for the archive verifiers, and
   `/etc/cloudpilot/runtime/resolv.conf` for the read-only
-  DNS mount. Binary provenance (checksum/signature) and
-  the buildkitd unit configuration are EC2 deployment
-  evidence outside this repository — they must be
-  captured during provisioning; they are intentionally
-  not invented here. Until `VERIFIED_ARTIFACT_IMPORT_ENABLED=true`
-  and the toolchain is verified, builds fail closed.
+  DNS mount. Observed binary SHA256 values (buildctl
+  `8dcabb46…`, buildkitd `56fc3527…`) are deployment
+  observations, **not** independently trusted upstream
+  release checksums — provenance must be established
+  during provisioning. Both BuildKit services are
+  transient; persistent provisioning and reboot recovery
+  are separate acceptance requirements. Until
+  `VERIFIED_ARTIFACT_IMPORT_ENABLED=true` and the
+  toolchain is verified, builds fail closed.
+- **Tag-namespace constraint (verified-original behavior):**
+  `verify-image-archive.py` requires the BuildKit metadata
+  `image.name` to equal `docker.io/library/<imageTag>`
+  exactly. This only holds for single-component image
+  names; the worker's `cloudpilot/project-<uuid>:…` tags
+  are namespaced and normalize to `docker.io/cloudpilot/…`,
+  which the verifier rejects (`UNEXPECTED_METADATA_TAG`).
+  The verified script was ported byte-identical and was
+  NOT weakened; resolving this requires either an
+  operator-confirmed tag-format decision or new EC2
+  evidence — flagged as an open blocker.
 - Containers require a `runsc` (gVisor) runtime
   registered with the host Docker daemon; hosts without
   it cannot create tenant containers.
@@ -369,3 +389,12 @@ viability**, not production isolation.
   deletion for those images fail until the images are
   rebuilt. The corrupt file is preserved as
   `images.json.corrupt-<timestamp>` for forensics.
+- `sealed-artifact.py` is a **reconstruction** — the
+  EC2-verified `verified-artifact-stream.py` imports it
+  but it was absent from the evidence archive. It
+  implements the exact contract the verified callers
+  enforce (sealed memfd snapshot, size bound, SHA-256,
+  `{"fd","size","sha256"}` record) and passes the full
+  behavioral suite, but it is not byte-identical EC2
+  evidence and must be diffed against the original when
+  available.

@@ -1,163 +1,413 @@
-#!/usr/bin/env python3
-"""CloudPilot verified image-archive checker.
-
-RECONSTRUCTED implementation — the EC2-verified original of
-this script was not included in the transferred source
-evidence. This implementation honors the exact contract the
-compiled JavaScript enforces:
-
-  verify-image-archive.py ARCHIVE_PATH METADATA_PATH IMAGE_TAG
-
-Prints one JSON object to stdout:
-
-  {"verified": true, "manifestDigest": "sha256:...",
-   "configDigest": "sha256:...", "layers": <int>,
-   "uncompressedBytes": <int>, "diffIdsVerified": true,
-   "imageTag": "<tag>"}
-
-Verification performed:
-  * BuildKit metadata file digests are internally
-    consistent (manifest digest == descriptor digest).
-  * The archive is a docker-save tar whose manifest.json
-    contains IMAGE_TAG in RepoTags.
-  * The image config blob's sha256 equals the metadata
-    config digest, its os/architecture are linux/amd64,
-    and every rootfs.diff_ids entry equals the sha256 of
-    the corresponding (decompressed) layer tar — layers
-    are hashed from the actual archive bytes.
-  * manifestDigest is taken from the verified metadata
-    (already bound to the descriptor digest); the loaded
-    image identity is independently asserted by the
-    importer against the daemon inspect.
-
-Exit status is non-zero on any verification failure.
-"""
-
 import gzip
+import fcntl
 import hashlib
 import json
+import os
+import re
+import stat
 import sys
 import tarfile
 
+MAX_ARCHIVE = 1024 * 1024 * 1024
+MAX_JSON = 4 * 1024 * 1024
+MAX_ENTRIES = 512
+MAX_LAYERS = 128
+MAX_LAYER_UNCOMPRESSED = 1024 * 1024 * 1024
+MAX_TOTAL_UNCOMPRESSED = 2 * 1024 * 1024 * 1024
 
-def fail(message):
-    sys.stderr.write(f"verify-image-archive: {message}\n")
-    raise SystemExit(1)
+DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
 
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
 
-def sha256_bytes(data):
-    return "sha256:" + hashlib.sha256(data).hexdigest()
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, "DUPLICATE_JSON_KEY")
+        result[key] = value
+    return result
 
+def parse_json(data):
+    return json.loads(data, object_pairs_hook=unique_object)
 
-def main():
-    if len(sys.argv) != 4:
-        fail("usage: verify-image-archive.py ARCHIVE METADATA TAG")
-    archive_path, metadata_path, image_tag = sys.argv[1:4]
+def open_regular(path, limit):
+    fd = os.open(
+        path,
+        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    )
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode), "NOT_REGULAR_FILE")
+        require(0 < info.st_size <= limit, "INVALID_FILE_SIZE")
+        return os.fdopen(fd, "rb")
+    except Exception:
+        os.close(fd)
+        raise
+
+def open_archive(archive, limit):
+    if type(archive) is not int:
+        return open_regular(archive, limit)
+
+    required_seals = (
+        fcntl.F_SEAL_WRITE |
+        fcntl.F_SEAL_GROW |
+        fcntl.F_SEAL_SHRINK |
+        fcntl.F_SEAL_SEAL
+    )
+
+    fd = os.dup(archive)
 
     try:
-        with open(metadata_path, "rb") as handle:
-            raw_metadata = handle.read(64 * 1024 + 1)
-        if len(raw_metadata) > 64 * 1024 or len(raw_metadata) == 0:
-            fail("invalid metadata file size")
-        metadata = json.loads(raw_metadata.decode("utf-8"))
-    except (OSError, ValueError) as error:
-        fail(f"cannot read metadata: {error}")
+        info = os.fstat(fd)
 
-    manifest_digest = metadata.get("containerimage.digest")
-    config_digest = metadata.get("containerimage.config.digest")
-    descriptor = metadata.get("containerimage.descriptor") or {}
+        require(
+            stat.S_ISREG(info.st_mode),
+            "NOT_REGULAR_FILE"
+        )
 
-    if not isinstance(manifest_digest, str) or not manifest_digest.startswith(
-        "sha256:"
-    ):
-        fail("metadata manifest digest missing")
-    if manifest_digest != descriptor.get("digest"):
-        fail("metadata manifest/descriptor digest mismatch")
-    if not isinstance(config_digest, str) or not config_digest.startswith(
-        "sha256:"
-    ):
-        fail("metadata config digest missing")
+        require(
+            0 < info.st_size <= limit,
+            "INVALID_FILE_SIZE"
+        )
+
+        seals = fcntl.fcntl(
+            fd,
+            fcntl.F_GET_SEALS
+        )
+
+        require(
+            seals & required_seals == required_seals,
+            "ARCHIVE_NOT_IMMUTABLE"
+        )
+
+        stream = os.fdopen(fd, "rb")
+
+    except Exception:
+        os.close(fd)
+        raise
 
     try:
-        archive = tarfile.open(archive_path, mode="r:*")
-    except (OSError, tarfile.TarError) as error:
-        fail(f"cannot open archive: {error}")
+        stream.seek(0)
+        return stream
+    except Exception:
+        stream.close()
+        raise
 
-    with archive:
-        members = {member.name: member for member in archive.getmembers()}
 
-        if "manifest.json" not in members:
-            fail("archive has no manifest.json")
-        manifest_file = archive.extractfile("manifest.json")
-        if manifest_file is None:
-            fail("manifest.json unreadable")
-        manifest_raw = manifest_file.read()
-        try:
-            manifest = json.loads(manifest_raw.decode("utf-8"))
-        except ValueError as error:
-            fail(f"manifest.json invalid: {error}")
-        if not isinstance(manifest, list) or len(manifest) != 1:
-            fail("manifest.json must contain exactly one image")
-        entry = manifest[0]
-        repo_tags = entry.get("RepoTags") or []
-        if image_tag not in repo_tags:
-            fail("image tag absent from archive RepoTags")
+def blob_path(digest):
+    require(
+        isinstance(digest, str) and DIGEST.fullmatch(digest),
+        "INVALID_DIGEST"
+    )
+    return "blobs/sha256/" + digest[7:]
 
-        config_name = entry.get("Config")
-        layer_names = entry.get("Layers") or []
-        if not isinstance(config_name, str) or not config_name:
-            fail("manifest.json missing Config")
-        if config_name not in members:
-            fail("config blob missing from archive")
-        config_file = archive.extractfile(config_name)
-        if config_file is None:
-            fail("config blob unreadable")
-        config_raw = config_file.read()
-        computed_config_digest = sha256_bytes(config_raw)
-        if computed_config_digest != config_digest:
-            fail("config digest mismatch")
+def verify(archive, metadata_path, tag):
+    with open_regular(metadata_path, MAX_JSON) as stream:
+        metadata = parse_json(stream.read(MAX_JSON + 1))
 
-        try:
-            config = json.loads(config_raw.decode("utf-8"))
-        except ValueError as error:
-            fail(f"config blob invalid: {error}")
-        if config.get("os") != "linux" or config.get("architecture") != "amd64":
-            fail("unexpected image platform")
+    manifest_digest = metadata["containerimage.digest"]
+    config_digest = metadata["containerimage.config.digest"]
+    descriptor = metadata["containerimage.descriptor"]
 
-        diff_ids = (config.get("rootfs") or {}).get("diff_ids") or []
-        if len(diff_ids) != len(layer_names):
-            fail("layer count does not match diff_ids")
+    require(descriptor["digest"] == manifest_digest,
+            "METADATA_MANIFEST_MISMATCH")
 
-        uncompressed_bytes = 0
-        for index, layer_name in enumerate(layer_names):
-            if layer_name not in members:
-                fail(f"layer missing from archive: {layer_name}")
-            layer_file = archive.extractfile(layer_name)
-            if layer_file is None:
-                fail(f"layer unreadable: {layer_name}")
-            payload = layer_file.read()
-            if payload[:2] == b"\x1f\x8b":
-                try:
-                    payload = gzip.decompress(payload)
-                except OSError as error:
-                    fail(f"layer decompress failed: {error}")
-            uncompressed_bytes += len(payload)
-            computed = sha256_bytes(payload)
-            expected = diff_ids[index]
-            if computed != expected:
-                fail(f"layer diff_id mismatch at index {index}")
+    require(metadata["image.name"] == "docker.io/library/" + tag,
+            "UNEXPECTED_METADATA_TAG")
 
-    result = {
+    manifest_path = blob_path(manifest_digest)
+    config_path = blob_path(config_digest)
+
+    with open_archive(archive, MAX_ARCHIVE) as source:
+        with tarfile.open(fileobj=source, mode="r:") as tar:
+            entries = {}
+            seen = set()
+
+            for member in tar:
+                require(len(seen) < MAX_ENTRIES,
+                        "TOO_MANY_ARCHIVE_ENTRIES")
+
+                name = member.name
+
+                require(name not in seen,
+                        "DUPLICATE_ARCHIVE_ENTRY")
+
+                seen.add(name)
+
+                if member.isdir():
+                    require(name in {"blobs", "blobs/sha256"},
+                            "UNEXPECTED_DIRECTORY")
+                    continue
+
+                require(member.isfile() and not member.issparse(),
+                        "UNSAFE_ARCHIVE_ENTRY")
+
+                require(
+                    name in {"index.json", "manifest.json", "oci-layout"}
+                    or re.fullmatch(r"blobs/sha256/[a-f0-9]{64}", name),
+                    "UNEXPECTED_ARCHIVE_PATH"
+                )
+
+                entries[name] = member
+
+            def read_json(name):
+                require(name in entries, "MISSING_JSON_ENTRY")
+
+                member = entries[name]
+
+                require(member.size <= MAX_JSON,
+                        "OVERSIZED_JSON_ENTRY")
+
+                with tar.extractfile(member) as stream:
+                    return parse_json(stream.read(MAX_JSON + 1))
+
+            def verify_blob(digest, size):
+                name = blob_path(digest)
+
+                require(name in entries, "MISSING_BLOB")
+                require(type(size) is int and size >= 0,
+                        "INVALID_BLOB_SIZE")
+
+                member = entries[name]
+
+                require(member.size == size,
+                        "BLOB_SIZE_MISMATCH")
+
+                hasher = hashlib.sha256()
+
+                with tar.extractfile(member) as stream:
+                    while True:
+                        chunk = stream.read(1024 * 1024)
+
+                        if not chunk:
+                            break
+
+                        hasher.update(chunk)
+
+                require(
+                    "sha256:" + hasher.hexdigest() == digest,
+                    "BLOB_DIGEST_MISMATCH"
+                )
+
+                return name
+
+            verify_blob(manifest_digest, descriptor["size"])
+
+            manifest = read_json(manifest_path)
+
+            require(manifest["schemaVersion"] == 2,
+                    "INVALID_MANIFEST_VERSION")
+
+            require(
+                manifest["mediaType"] ==
+                "application/vnd.oci.image.manifest.v1+json",
+                "UNSUPPORTED_MANIFEST_TYPE"
+            )
+
+            require(manifest["config"]["digest"] == config_digest,
+                    "CONFIG_REFERENCE_MISMATCH")
+
+            verify_blob(config_digest, manifest["config"]["size"])
+
+            config = read_json(config_path)
+
+            require(config["os"] == "linux",
+                    "UNSUPPORTED_OS")
+
+            require(config["architecture"] == "amd64",
+                    "UNSUPPORTED_ARCHITECTURE")
+
+            layers = manifest["layers"]
+
+            require(isinstance(layers, list)
+                    and len(layers) <= MAX_LAYERS,
+                    "INVALID_LAYER_COUNT")
+
+            rootfs = config["rootfs"]
+
+            require(rootfs["type"] == "layers",
+                    "INVALID_ROOTFS_TYPE")
+
+            diff_ids = rootfs["diff_ids"]
+
+            require(isinstance(diff_ids, list)
+                    and len(diff_ids) == len(layers),
+                    "DIFF_ID_COUNT_MISMATCH")
+
+            layer_paths = []
+            total_uncompressed = 0
+
+            for position, layer in enumerate(layers):
+                name = verify_blob(
+                    layer["digest"], layer["size"]
+                )
+
+                layer_paths.append(name)
+
+                expected_diff_id = diff_ids[position]
+
+                require(
+                    isinstance(expected_diff_id, str)
+                    and DIGEST.fullmatch(expected_diff_id),
+                    "INVALID_DIFF_ID"
+                )
+
+                media_type = layer["mediaType"]
+
+                require(
+                    media_type in {
+                        "application/vnd.oci.image.layer.v1.tar+gzip",
+                        "application/vnd.oci.image.layer.v1.tar"
+                    },
+                    "UNSUPPORTED_LAYER_COMPRESSION"
+                )
+
+                hasher = hashlib.sha256()
+                layer_bytes = 0
+
+                def consume(stream):
+                    nonlocal layer_bytes
+                    nonlocal total_uncompressed
+
+                    while True:
+                        chunk = stream.read(1024 * 1024)
+
+                        if not chunk:
+                            break
+
+                        layer_bytes += len(chunk)
+                        total_uncompressed += len(chunk)
+
+                        require(
+                            layer_bytes <= MAX_LAYER_UNCOMPRESSED,
+                            "LAYER_DECOMPRESSION_LIMIT"
+                        )
+
+                        require(
+                            total_uncompressed <= MAX_TOTAL_UNCOMPRESSED,
+                            "TOTAL_DECOMPRESSION_LIMIT"
+                        )
+
+                        hasher.update(chunk)
+
+                with tar.extractfile(entries[name]) as raw:
+                    if media_type.endswith("+gzip"):
+                        with gzip.GzipFile(
+                            fileobj=raw, mode="rb"
+                        ) as decoded:
+                            consume(decoded)
+                    else:
+                        consume(raw)
+
+                require(
+                    "sha256:" + hasher.hexdigest()
+                    == expected_diff_id,
+                    "LAYER_DIFF_ID_MISMATCH"
+                )
+
+            index = read_json("index.json")
+
+            require(index["schemaVersion"] == 2,
+                    "INVALID_INDEX_VERSION")
+
+            require(len(index["manifests"]) == 1,
+                    "UNEXPECTED_MANIFEST_COUNT")
+
+            ref = index["manifests"][0]
+
+            require(ref["digest"] == manifest_digest,
+                    "INDEX_DIGEST_MISMATCH")
+
+            require(ref["size"] == descriptor["size"],
+                    "INDEX_SIZE_MISMATCH")
+
+            require(ref["platform"]["os"] == "linux"
+                    and ref["platform"]["architecture"] == "amd64",
+                    "INDEX_PLATFORM_MISMATCH")
+
+            require(
+                ref["annotations"]["io.containerd.image.name"]
+                == metadata["image.name"],
+                "INDEX_TAG_MISMATCH"
+            )
+
+            docker_manifest = read_json("manifest.json")
+
+            require(len(docker_manifest) == 1,
+                    "UNEXPECTED_DOCKER_MANIFEST_COUNT")
+
+            item = docker_manifest[0]
+
+            require(item["RepoTags"] == [tag],
+                    "UNEXPECTED_IMPORT_TAG")
+
+            require(item["Config"] == config_path,
+                    "IMPORT_CONFIG_MISMATCH")
+
+            require(item["Layers"] == layer_paths,
+                    "IMPORT_LAYER_MISMATCH")
+
+            require(
+                read_json("oci-layout") ==
+                {"imageLayoutVersion": "1.0.0"},
+                "INVALID_OCI_LAYOUT"
+            )
+
+            expected = {
+                "index.json",
+                "manifest.json",
+                "oci-layout",
+                manifest_path,
+                config_path,
+                *layer_paths
+            }
+
+            require(set(entries) == expected,
+                    "UNEXPECTED_ARCHIVE_CONTENT")
+
+    return {
         "verified": True,
         "manifestDigest": manifest_digest,
         "configDigest": config_digest,
-        "layers": len(layer_names),
-        "uncompressedBytes": uncompressed_bytes,
+        "layers": len(layers),
+        "uncompressedBytes": total_uncompressed,
         "diffIdsVerified": True,
-        "imageTag": image_tag,
+        "imageTag": tag
     }
-    sys.stdout.write(json.dumps(result, separators=(",", ":")) + "\n")
-
 
 if __name__ == "__main__":
-    main()
+    try:
+        if len(sys.argv) == 5 and sys.argv[1] == "--sealed-fd":
+            require(
+                sys.argv[2].isascii()
+                and sys.argv[2].isdigit(),
+                "INVALID_ARCHIVE_DESCRIPTOR"
+            )
+
+            fd = int(sys.argv[2])
+
+            require(
+                3 <= fd <= 1048576,
+                "INVALID_ARCHIVE_DESCRIPTOR"
+            )
+
+            result = verify(
+                fd,
+                sys.argv[3],
+                sys.argv[4]
+            )
+        else:
+            require(
+                len(sys.argv) == 4,
+                "INVALID_ARGUMENTS"
+            )
+
+            result = verify(*sys.argv[1:])
+        print(json.dumps(result))
+    except Exception as error:
+        print(
+            "ARCHIVE_VERIFICATION_FAILED: " + str(error),
+            file=sys.stderr
+        )
+        sys.exit(1)
