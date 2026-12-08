@@ -189,7 +189,10 @@ settings_fingerprints() {
   )
   local -a commands=(ExecConditionEx ExecStartPreEx ExecStartEx ExecStartPostEx
     ExecReloadEx ExecStopEx ExecStopPostEx)
-  local interface
+  local interface previous_overlay=
+  if [[ $transition == baseline ]]; then
+    previous_overlay=$(approved_previous_overlay "$unit") || return 1
+  fi
   object="/org/freedesktop/systemd1/unit/${unit//-/_2d}"
   object="${object//./_2e}"
   (
@@ -211,8 +214,8 @@ if len(key) != 32:
     raise ValueError("invalid fingerprint key")
 override = sys.argv[2]
 release_roots = set(sys.argv[3:5])
-unit, verify_flags, transition, inputs, phase6 = sys.argv[5:10]
-expected = set(sys.argv[10:])
+unit, verify_flags, transition, inputs, phase6, previous_overlay = sys.argv[5:11]
+expected = set(sys.argv[11:])
 dependencies = set("Requires Wants After Before BindsTo PartOf Requisite Conflicts Upholds RequiresMountsFor OnFailure OnSuccess PropagatesReloadTo PropagatesStopTo".split())
 properties = {}
 for line in sys.stdin:
@@ -275,8 +278,13 @@ if console_file:
         if entries[-1:] != [[console_file, False]] or any(path == console_file for path, _ in entries[:-1]):
             raise ValueError("unapproved console environment order")
         settings["EnvironmentFiles"] = entries[:-1]
-    elif any(path == console_file for path, _ in entries):
-        raise ValueError("console environment present at baseline")
+    else:
+        if previous_overlay:
+            if entries[-1:] != [[previous_overlay, False]] or any(path == previous_overlay for path, _ in entries[:-1]):
+                raise ValueError("unapproved previous console environment order")
+            settings["EnvironmentFiles"] = entries[:-1]
+        if any(path == console_file for path, _ in entries):
+            raise ValueError("console environment present at baseline")
 disabled = {
     "cloudpilot-api.service": {"AWS_INVENTORY_ENABLED", "AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED"},
     "cloudpilot-web.service": {"PERSONA_ASSISTANT_READ_ONLY"},
@@ -315,7 +323,8 @@ for path, optional in environment_files["data"]:
         if not optional:
             raise
         digest = None
-    if not (console_file and transition == "target" and path == console_file):
+    if not ((console_file and transition == "target" and path == console_file) or
+            (previous_overlay and transition == "baseline" and path == previous_overlay)):
         settings["EnvironmentFileContents"].append([path, digest])
 if disabled:
     unset = {entry.partition("=")[0] for entry in properties["UnsetEnvironment"]["data"]}
@@ -324,7 +333,7 @@ if disabled:
 for name, value in sorted(settings.items()):
     payload = json.dumps([name, value], ensure_ascii=True, separators=(",", ":"))
     print(name, hmac.new(key, payload.encode(), hashlib.sha256).hexdigest())
-' "$state/fingerprint-key" "$(override "$unit")" "$old" "$new" "$unit" "$verify_flags" "$transition" "$inputs" "$phase6" "${properties[@]}" "${commands[@]}"
+' "$state/fingerprint-key" "$(override "$unit")" "$old" "$new" "$unit" "$verify_flags" "$transition" "$inputs" "$phase6" "$previous_overlay" "${properties[@]}" "${commands[@]}"
 }
 
 verify_settings() {
@@ -752,6 +761,42 @@ approved_previous_override() {
      $path -ef $expected ]] || return 1
 
   grep -Fxq "WorkingDirectory=$old" "$expected"
+}
+
+# Resolve the previous approved release overlay from the verified previous
+# transaction. Returns the single approved EnvironmentFile path, or nothing
+# when the previous release installed no overlay. Any ambiguity fails closed.
+approved_previous_overlay() {
+  local unit=$1 previous previous_state dropin role expected sum
+  local -a env_entries=()
+
+  [[ $phase6 == yes && $console == yes ]] || return 0
+
+  previous=$(previous_override "$unit")
+  [[ -f $previous && ! -L $previous ]] || return 0
+  approved_previous_override "$unit" "$previous" || return 1
+
+  previous_state="/var/lib/cloudpilot-release-phase6-$old_sha"
+  dropin="$previous_state/$unit.conf"
+  role=${unit#cloudpilot-}
+  role=${role%.service}
+  expected="/etc/cloudpilot/release-phase6-$old_sha/$role.env"
+
+  mapfile -t env_entries < <(sed -n 's/^EnvironmentFile=//p' "$dropin")
+  if [[ ${#env_entries[@]} -eq 0 ]]; then
+    return 0
+  fi
+  if [[ ${#env_entries[@]} -ne 1 || ${env_entries[0]} != "$expected" ]]; then
+    return 1
+  fi
+
+  [[ -d ${expected%/*} && ! -L ${expected%/*} &&
+     $(stat -c '%u:%a' "${expected%/*}") == 0:700 ]] || return 1
+  private_input "$expected" || return 1
+  private_input "$previous_state/inputs.sha256" || return 1
+  sum=$(sha256sum -- "$expected") || return 1
+  grep -Fxq "${sum%% *}  $expected" "$previous_state/inputs.sha256" || return 1
+  printf '%s\n' "$expected"
 }
 
 record_previous_override() {

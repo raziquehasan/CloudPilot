@@ -88,9 +88,20 @@ ctl() {
   printf 'reload\n' >>"$sandbox/log"
   [[ $fault != reload ]] || return 1
   if [[ $fault == database-changed-after-overrides ]]; then touch "$sandbox/database-changed"; fi
-  local unit
+  if [[ $fault == environment-changed && ! -e $sandbox/environment-changed ]]; then
+    touch "$sandbox/environment-changed"
+    printf 'INTRUDER=1\n' >>"$sandbox/environment"
+  fi
+  local unit dropin
   for unit in "${units[@]}"; do
-    if [[ -e $(override "$unit") ]]; then
+    dropin=$(override "$unit")
+    if [[ -f $dropin && ! -L $dropin ]]; then
+      cat -- "$dropin" >"$sandbox/$unit.loaded-conf"
+    else
+      rm -f "$sandbox/$unit.loaded-conf"
+    fi
+    if [[ -f $sandbox/$unit.loaded-conf ]] &&
+       grep -qF "WorkingDirectory=$new" "$sandbox/$unit.loaded-conf"; then
       touch "$sandbox/$unit.loaded"
     else
       rm -f "$sandbox/$unit.loaded"
@@ -156,31 +167,46 @@ import sys
 root = Path(os.environ["sandbox"])
 interface = sys.argv[-1].rsplit(".", 1)[-1]
 unit = sys.argv[5].rsplit("/", 1)[-1].replace("_2d", "-").replace("_2e", ".")
-loaded = (root / f"{unit}.loaded").exists()
+loaded_conf = root / f"{unit}.loaded-conf"
+loaded = loaded_conf.is_file()
 stopped = (root / f"{unit}.stopped").exists()
 phase6 = os.getenv("phase6_fixture") == "yes"
 names = json.loads((root / "properties").read_text())
 props = {name: {"type": "s", "data": ""} for name in names}
+override = root / unit / ("zz-cloudpilot-phase6.conf" if phase6 else "99-cloudpilot-release.conf")
+working_directory = str(root / "old")
+if loaded:
+    for line in loaded_conf.read_text().splitlines():
+        if line.startswith("WorkingDirectory="):
+            working_directory = line.split("=", 1)[1]
 for name in os.environ["dependency_names"].split():
     values = ["a.service", "b.service"]
     if name == "RequiresMountsFor":
-        values.append(str(root / ("new" if loaded else "old")))
+        values.append(working_directory)
     props[name] = {"type": "as", "data": values[::-1] if stopped else values}
 props["FragmentPath"]["data"] = str(root / "unit")
 props["DropInPaths"] = {"type": "as", "data": [str(root / "unrelated.conf")]}
 props["EnvironmentFiles"] = {"type": "a(sb)", "data": [[str(root / "environment"), False]]}
+if loaded:
+    candidate = working_directory == str(root / "new")
+    for line in loaded_conf.read_text().splitlines():
+        if line.startswith("EnvironmentFile="):
+            props["EnvironmentFiles"]["data"].append([line.split("=", 1)[1], False])
+    if candidate and os.environ["fault"] == "overlay-duplicate":
+        props["EnvironmentFiles"]["data"].append(list(props["EnvironmentFiles"]["data"][-1]))
+    if candidate and os.environ["fault"] == "overlay-order" and len(props["EnvironmentFiles"]["data"]) > 1:
+        props["EnvironmentFiles"]["data"][-2], props["EnvironmentFiles"]["data"][-1] = \
+            props["EnvironmentFiles"]["data"][-1], props["EnvironmentFiles"]["data"][-2]
+    name = "zz-cloudpilot-phase6.conf" if phase6 else "99-cloudpilot-release.conf"
+    props["DropInPaths"]["data"].append(str(root / unit / name))
+if loaded and working_directory == str(root / "new") and os.environ["fault"] == "extra-dropin":
+    props["DropInPaths"]["data"].append(str(root / unit / "extra.conf"))
 props["Environment"] = {"type": "as", "data": [f"{key}=false" for key in (
     "AWS_INVENTORY_ENABLED", "AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED", "PERSONA_ASSISTANT_READ_ONLY"
 )]}
 props["UnsetEnvironment"] = {"type": "as", "data": []}
 if os.environ["fault"] == "unsafe-flags":
     props["Environment"]["data"].append("AUTO_RECOVERY_ENABLED=true")
-if loaded:
-    name = "zz-cloudpilot-phase6.conf" if phase6 else "99-cloudpilot-release.conf"
-    props["DropInPaths"]["data"].append(str(root / unit / name))
-    if phase6:
-        role = unit.removeprefix("cloudpilot-").removesuffix(".service")
-        props["EnvironmentFiles"]["data"].append([str(root / f"{role}.env"), False])
 props["ActiveState"] = {"type": "s", "data": "inactive" if stopped else "active"}
 for name in [name for name in names if name.endswith("Ex")]:
     props[name] = {"type": "a(sasasttttuii)", "data": []}
@@ -257,6 +283,7 @@ class ReleaseTests(unittest.TestCase):
             "/home/ubuntu/cloudpilot-releases/0a4afa1": str(self.root / "new"),
             "/home/ubuntu/CloudPilot": str(self.root / "old"),
             "/etc/systemd/system/%s.d": str(self.root / "%s"),
+            "/etc/cloudpilot": str(self.root / "cloudpilot-config"),
         }
         for before, after in replacements.items():
             script = script.replace(before, after)
@@ -303,6 +330,40 @@ class ReleaseTests(unittest.TestCase):
         script = self.script.read_text()
         launch = 'phase6=yes\nconsole=yes\ninputs="$sandbox"\nevidence_directory() { printf "%s/evidence" "$sandbox"; }\n'
         self.script.write_text(script.replace(ENTRY, launch + ENTRY, 1))
+
+    def enable_phase6_upgrade(self):
+        """Simulate a Phase 6 -> Phase 6 release with an approved previous override."""
+        self.enable_phase6()
+        old_sha = re.search(r"old_sha=(\w+)", SCRIPT)[1]
+        previous_root = f"/home/ubuntu/cloudpilot-releases/{old_sha}"
+        previous_state = self.root / f"cloudpilot-release-phase6-{old_sha}"
+        previous_inputs = self.root / "cloudpilot-config" / f"release-phase6-{old_sha}"
+        previous_state.mkdir(mode=0o700)
+        previous_inputs.mkdir(parents=True, mode=0o700)
+        manifest = []
+        for unit, role in ((API, "api"), (WEB, "web"), (WORKER, "worker")):
+            env = previous_inputs / f"{role}.env"
+            env.write_text(f"PREVIOUS_{role.upper()}=1\n")
+            env.chmod(0o600)
+            manifest.append(f"{hashlib.sha256(env.read_bytes()).hexdigest()}  {env}\n")
+            dropin = ["[Service]", f"WorkingDirectory={previous_root}",
+                      f"EnvironmentFile={env}"]
+            if unit == WEB:
+                dropin += ["ExecStart=", "ExecStart=/usr/bin/node node_modules/next/dist/bin/next "
+                           "start apps/web --hostname 127.0.0.1 --port 3101"]
+            record = previous_state / f"{unit}.conf"
+            record.write_text("\n".join(dropin) + "\n")
+            record.chmod(0o600)
+            os.link(record, self.override(unit))
+        (previous_state / "inputs.sha256").write_text("".join(manifest))
+        (previous_state / "inputs.sha256").chmod(0o600)
+        for unit in (API, WEB, WORKER):
+            (self.root / f"{unit}.loaded-conf").write_text(self.override(unit).read_text())
+        script = self.script.read_text()
+        launch = f"old={previous_root}\n"
+        self.script.write_text(script.replace(ENTRY, launch + ENTRY, 1))
+        self.previous_state = previous_state
+        self.previous_inputs = previous_inputs
 
     def evidence_for(self, mode, stale_gate=None, attestation_gate=None):
         for gate in ("release-provenance", "effective-flags", "identity-permissions", "dependency-health",
@@ -356,6 +417,56 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue((self.root / "observed-systemd-job").is_file())
         self.release("preflight", "systemd-never-idle", "preflight/systemd-job-baseline")
         self.assertFalse(self.state.exists())
+
+    def test_phase6_upgrade_replaces_the_previous_release_overlay(self):
+        self.enable_phase6_upgrade()
+        self.release("deploy")
+        self.assertTrue((self.state / "migration-verified").is_file())
+        for unit, role in ((API, "api"), (WEB, "web"), (WORKER, "worker")):
+            dropin = self.override(unit).read_text()
+            self.assertIn(f"EnvironmentFile={self.root}/{role}.env", dropin)
+            self.assertNotIn(str(self.previous_inputs), dropin)
+        self.release("rollback")
+        self.assertTrue((self.state / "rollback-verified").is_file())
+        for unit in (API, WEB, WORKER):
+            self.assertTrue(self.override(unit).is_file())
+            self.assertTrue(self.override(unit).samefile(self.previous_state / f"{unit}.conf"))
+            self.assertFalse((self.root / f"{unit}.stopped").exists())
+
+    def test_phase6_upgrade_interrupted_deploy_resumes_and_rolls_back(self):
+        self.enable_phase6_upgrade()
+        self.release("deploy", f"start:{WEB}", f"start {WEB}")
+        self.release("resume")
+        for unit, role in ((API, "api"), (WEB, "web"), (WORKER, "worker")):
+            self.assertIn(f"EnvironmentFile={self.root}/{role}.env", self.override(unit).read_text())
+        self.release("rollback")
+        for unit in (API, WEB, WORKER):
+            self.assertTrue(self.override(unit).samefile(self.previous_state / f"{unit}.conf"))
+
+    def test_phase6_upgrade_rejects_tampered_previous_overlay(self):
+        self.enable_phase6_upgrade()
+        (self.previous_inputs / "api.env").write_text("TAMPERED=1\n")
+        self.release("deploy", failure="record-settings")
+        self.assertFalse((self.state / "interruption-started").exists())
+
+    def test_phase6_upgrade_rejects_modified_base_environment(self):
+        self.enable_phase6_upgrade()
+        self.release("deploy", "environment-changed", "verify-settings")
+        (self.root / "environment").write_text("# fixture\n")
+        self.release("rollback")
+        for unit in (API, WEB, WORKER):
+            self.assertTrue(self.override(unit).samefile(self.previous_state / f"{unit}.conf"))
+
+    def test_phase6_upgrade_rejects_unauthorized_dropin_and_overlay_faults(self):
+        for fault, stage in (("extra-dropin", "verify-settings"),
+                             ("overlay-duplicate", "verify-settings"),
+                             ("overlay-order", "verify-settings")):
+            with self.subTest(fault=fault):
+                self.setUp()
+                self.enable_phase6_upgrade()
+                (self.root / API / "extra.conf").write_text("[Service]\nEnvironmentFile=/tmp/x\n")
+                self.release("deploy", fault, stage)
+                self.release("rollback")
 
     def test_phase6_gateway_failure_blocks_cutover_and_allows_verified_resume(self):
         self.enable_phase6()
