@@ -55,6 +55,7 @@ export class DockerClient {
       headers?: Record<string, string>;
       query?: Record<string, string | number | boolean | undefined>;
       timeoutMs?: number;
+      signal?: AbortSignal;
     },
   ): Promise<DockerResponse> {
     const query = options?.query
@@ -82,6 +83,7 @@ export class DockerClient {
           path: `/v${apiVersion()}${apiPath}${query}`,
           headers,
           timeout: options?.timeoutMs ?? this.timeoutMs,
+          ...(options?.signal ? { signal: options.signal } : {}),
         },
         (res) => {
           resolve({
@@ -96,7 +98,11 @@ export class DockerClient {
         req.destroy(new DockerApiError(0, "Docker API request timed out."));
       });
 
-      req.on("error", reject);
+      let cleanupUpload: (() => void) | undefined;
+      req.on("error", (error) => {
+        cleanupUpload?.();
+        reject(error);
+      });
 
       if (options?.body === undefined) {
         req.end();
@@ -108,10 +114,24 @@ export class DockerClient {
         return;
       }
 
-      options.body.pipe(req);
-      options.body.on("error", (error) => {
+      const input = options.body;
+      const onInputError = (error: unknown): void => {
         req.destroy(error instanceof Error ? error : new Error(String(error)));
-      });
+      };
+      input.on("error", onInputError);
+
+      let uploadCleaned = false;
+      cleanupUpload = () => {
+        if (uploadCleaned) {
+          return;
+        }
+        uploadCleaned = true;
+        input.unpipe(req);
+        input.removeListener("error", onInputError);
+      };
+      req.once("close", cleanupUpload);
+
+      input.pipe(req);
     });
   }
 

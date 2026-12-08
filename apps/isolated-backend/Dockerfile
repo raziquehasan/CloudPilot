@@ -10,6 +10,9 @@ COPY apps/isolated-backend apps/isolated-backend
 RUN npm run build -w @cloudpilot/isolated-backend
 
 FROM node:22-alpine
+# python3 is required by the verified artifact pipeline
+# (verify-image-archive.py / verified-artifact-stream.py).
+RUN apk add --no-cache python3
 ENV NODE_ENV=production
 WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules

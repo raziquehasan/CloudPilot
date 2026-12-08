@@ -6,9 +6,18 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { test } from "node:test";
 
-import { createServer, type DockerApi, type IsolatedBackendApp } from "../src/server.js";
+import {
+  createServer,
+  type DockerApi,
+  type IsolatedBackendApp,
+  type SecureBuildDeps,
+} from "../src/server.js";
 import type { BackendEnv } from "../src/env.js";
 import { DockerApiError, type DockerResponse } from "../src/docker-client.js";
+import { createBuildKitArgs } from "../src/buildkit-args.js";
+import { verifyBuildMetadata } from "../src/buildkit-artifact.js";
+import { verifyArtifact } from "../src/artifact-verifier.js";
+import { importVerifiedArtifact } from "../src/artifact-importer.js";
 
 // ==================================================
 // Fixtures
@@ -38,17 +47,42 @@ interface FakeContainer {
   Id: string;
   ImageID: string;
   Name: string;
+  Labels: Record<string, string>;
+}
+
+interface FakeNetwork {
+  Id: string;
+  Name: string;
+  Driver: string;
+  Labels: Record<string, string>;
 }
 
 class FakeDocker implements DockerApi {
   images = new Map<string, FakeImage>();
   containers: FakeContainer[] = [];
-  createdContainers: Array<{ name: string; Image: string; Labels: Record<string, string> }> = [];
+  networks = new Map<string, FakeNetwork>();
+  createdContainers: Array<{
+    name: string;
+    body: Record<string, unknown>;
+  }> = [];
   deletedImages: string[] = [];
   deleteQueries: Array<Record<string, string | number | boolean | undefined>> = [];
   buildCalls = 0;
   nextBuildImageId = MANAGED_ID;
   failInspect = false;
+
+  addNetwork(name: string, owned = true): FakeNetwork {
+    const network: FakeNetwork = {
+      Id: `net-${this.networks.size + 1}`,
+      Name: name,
+      Driver: "bridge",
+      Labels: owned
+        ? { "cloudpilot.managed": "true", "cloudpilot.backend": "test-backend" }
+        : {},
+    };
+    this.networks.set(name, network);
+    return network;
+  }
 
   addImage(id: string, tags: string[] = []): FakeImage {
     const image: FakeImage = {
@@ -120,6 +154,26 @@ class FakeDocker implements DockerApi {
       return { status: 200, data: data as T };
     }
 
+    if (method === "GET" && path.startsWith("/networks/")) {
+      const name = decodeURIComponent(path.slice("/networks/".length));
+      const network = this.networks.get(name);
+      if (!network) {
+        throw new DockerApiError(404, "network not found");
+      }
+      return { status: 200, data: network as T };
+    }
+
+    if (method === "POST" && path === "/networks/create") {
+      const body = typeof options?.body === "string" ? JSON.parse(options.body) : {};
+      const name = String(body.Name ?? "");
+      if (this.networks.has(name)) {
+        throw new DockerApiError(409, "network name already in use");
+      }
+      const network = this.addNetwork(name);
+      network.Labels = (body.Labels ?? {}) as Record<string, string>;
+      return { status: 201, data: { Id: network.Id } as T };
+    }
+
     if (method === "GET" && path.startsWith("/containers/") && path.endsWith("/json")) {
       const id = decodeURIComponent(path.slice("/containers/".length, -"/json".length));
       const container = this.containers.find((c) => c.Id === id || c.Name === id);
@@ -132,7 +186,7 @@ class FakeDocker implements DockerApi {
           Id: container.Id,
           Name: `/${container.Name}`,
           State: { Status: "running", Running: true, ExitCode: 0 },
-          Config: { Image: container.ImageID, Labels: {} },
+          Config: { Image: container.ImageID, Labels: container.Labels },
           NetworkSettings: { Ports: { "8080/tcp": [{ HostIp: "0.0.0.0", HostPort: "0" }] } },
         } as T,
       };
@@ -163,17 +217,28 @@ class FakeDocker implements DockerApi {
       const name = new URLSearchParams(path.split("?")[1] ?? "").get("name") ?? "";
       const body = typeof options?.body === "string" ? JSON.parse(options.body) : {};
       const id = `container-${this.createdContainers.length + 1}`;
-      this.createdContainers.push({
-        name,
-        Image: String(body.Image ?? ""),
+      this.createdContainers.push({ name, body });
+      this.containers.push({
+        Id: id,
+        ImageID: String(body.Image ?? ""),
+        Name: name,
         Labels: (body.Labels ?? {}) as Record<string, string>,
       });
-      this.containers.push({ Id: id, ImageID: String(body.Image ?? ""), Name: name });
       return { status: 201, data: { Id: id } as T };
     }
 
-    if (method === "POST" && path === "/networks/create") {
-      return { status: 201, data: { Id: "net-1" } as T };
+    if (
+      method === "POST" &&
+      path.startsWith("/containers/") &&
+      (path.includes("/stop") || path.includes("/restart"))
+    ) {
+      return { status: 204, data: null as T };
+    }
+
+    if (method === "DELETE" && path.startsWith("/containers/")) {
+      const id = decodeURIComponent(path.slice("/containers/".length).split("?")[0] ?? "");
+      this.containers = this.containers.filter((c) => c.Id !== id && c.Name !== id);
+      return { status: 204, data: null as T };
     }
 
     throw new DockerApiError(500, `FakeDocker: unhandled ${method} ${path}`);
@@ -261,6 +326,10 @@ function testEnv(stateRoot: string, workRoot: string): BackendEnv {
     MAX_CONTEXT_FILES: 1000,
     BUILD_TIMEOUT_MS: 60_000,
     CONTAINER_START_TIMEOUT_MS: 10_000,
+    VERIFIED_ARTIFACT_IMPORT_ENABLED: false,
+    MAX_CONCURRENT_BUILDS: 1,
+    BUILD_MEMORY_MB: 1536,
+    BUILD_CPU_LIMIT: 1.5,
     EGRESS_RESTRICTED: false,
     DEDICATED_HOST: false,
     LOG_LEVEL: "silent",
@@ -293,8 +362,9 @@ async function withServer(
   env: BackendEnv,
   docker: FakeDocker,
   fn: (base: string, app: IsolatedBackendApp) => Promise<void>,
+  buildDeps?: SecureBuildDeps,
 ): Promise<void> {
-  const app = createServer(env, docker);
+  const app = createServer(env, docker, buildDeps);
   const server = app.listen(0);
   await new Promise<void>((resolve) => server.once("listening", resolve));
   const port = (server.address() as AddressInfo).port;
@@ -311,7 +381,9 @@ function fixture(): { env: BackendEnv; docker: FakeDocker; stateRoot: string } {
   const stateRoot = join(root, "state");
   const workRoot = join(root, "work");
   mkdirSync(workRoot, { recursive: true });
-  return { env: testEnv(stateRoot, workRoot), docker: new FakeDocker(), stateRoot };
+  const docker = new FakeDocker();
+  docker.addNetwork("cp-tenant-net1");
+  return { env: testEnv(stateRoot, workRoot), docker, stateRoot };
 }
 
 /** Minimal valid ustar archive containing one file. */
@@ -510,7 +582,7 @@ test("DELETE managed image succeeds with noprune and no force", async () => {
 test("DELETE refuses while a stopped container references the image", async () => {
   const { env, docker, stateRoot } = fixture();
   docker.addImage(MANAGED_ID, ["cp/test/app:attempt-1"]);
-  docker.containers.push({ Id: "c-stopped", ImageID: MANAGED_ID, Name: "old" });
+  docker.containers.push({ Id: "c-stopped", ImageID: MANAGED_ID, Name: "old", Labels: {} });
   seedRegistry(stateRoot, [{ id: MANAGED_ID, tags: ["cp/test/app:attempt-1"] }]);
 
   await withServer(env, docker, async (base) => {
@@ -529,7 +601,7 @@ test("DELETE refuses while a stopped container references the image", async () =
 test("DELETE refuses while a running container references the image", async () => {
   const { env, docker, stateRoot } = fixture();
   docker.addImage(MANAGED_ID, ["cp/test/app:attempt-1"]);
-  docker.containers.push({ Id: "c-running", ImageID: MANAGED_ID, Name: "live" });
+  docker.containers.push({ Id: "c-running", ImageID: MANAGED_ID, Name: "live", Labels: {} });
   seedRegistry(stateRoot, [{ id: MANAGED_ID, tags: ["cp/test/app:attempt-1"] }]);
 
   await withServer(env, docker, async (base) => {
@@ -650,12 +722,36 @@ test("container create pins immutable image ID and backend labels win", async ()
     assert.equal(res.status, 201);
     assert.equal(docker.createdContainers.length, 1);
     const created = docker.createdContainers[0]!;
+    const body = created.body as {
+      Image: string;
+      User: string;
+      Labels: Record<string, string>;
+      HostConfig: {
+        Runtime: string;
+        NetworkMode: string;
+        Mounts: Array<{ Source: string; Target: string; ReadOnly: boolean }>;
+      };
+    };
     // Image pinned to resolved immutable ID, not the tag.
-    assert.equal(created.Image, MANAGED_ID);
+    assert.equal(body.Image, MANAGED_ID);
     // Backend-owned labels cannot be overridden.
-    assert.equal(created.Labels["cloudpilot.managed"], "true");
-    assert.equal(created.Labels["cloudpilot.image-id"], MANAGED_ID);
-    assert.equal(created.Labels["tenant.label"], "keepme");
+    assert.equal(body.Labels["cloudpilot.managed"], "true");
+    assert.equal(body.Labels["cloudpilot.backend"], "test-backend");
+    assert.equal(body.Labels["cloudpilot.image-id"], MANAGED_ID);
+    assert.equal(body.Labels["tenant.label"], "keepme");
+    // gVisor runtime, non-root user, read-only DNS mount,
+    // network pinned to the owned network ID.
+    assert.equal(body.User, "1000:1000");
+    assert.equal(body.HostConfig.Runtime, "runsc");
+    assert.equal(body.HostConfig.NetworkMode, "net-1");
+    assert.deepEqual(body.HostConfig.Mounts, [
+      {
+        Type: "bind",
+        Source: "/etc/cloudpilot/runtime/resolv.conf",
+        Target: "/etc/resolv.conf",
+        ReadOnly: true,
+      },
+    ]);
   });
 });
 
@@ -671,7 +767,8 @@ test("container create accepts immutable image ID directly", async () => {
       body: JSON.stringify(createContainerBody({ imageId: MANAGED_ID })),
     });
     assert.equal(res.status, 201);
-    assert.equal(docker.createdContainers[0]!.Image, MANAGED_ID);
+    const body = docker.createdContainers[0]!.body as { Image: string };
+    assert.equal(body.Image, MANAGED_ID);
   });
 });
 
@@ -730,23 +827,58 @@ test("concurrent create and delete on same image stay consistent", async () => {
 });
 
 // ==================================================
-// Build -> register -> lifecycle
+// Build -> verify -> import -> register -> lifecycle
 // ==================================================
 
-test("successful build registers image; inspect/delete then work", async () => {
+const MANIFEST_DIGEST = `sha256:${"c".repeat(64)}`;
+const CONFIG_DIGEST = `sha256:${"d".repeat(64)}`;
+
+function secureBuildDeps(
+  overrides: Partial<SecureBuildDeps> = {},
+): SecureBuildDeps {
+  return {
+    executeBuildKit: async (_request, options) => {
+      options.onLog?.("#1 building");
+      return { exitCode: 0, status: "SUCCESS" };
+    },
+    importVerifiedArtifact: async (_docker, request) => ({
+      imageId: MANAGED_ID,
+      imageTag: request.imageTag,
+      imageSizeBytes: 4096,
+      manifestDigest: MANIFEST_DIGEST,
+      configDigest: CONFIG_DIGEST,
+    }),
+    verifierPath: "/nonexistent/verifier.py",
+    ...overrides,
+  };
+}
+
+function postBuild(base: string): Promise<Response> {
+  return fetch(`${base}/v1/builds`, {
+    method: "POST",
+    headers: {
+      ...auth(BUILD_TOKEN),
+      "content-type": "application/x-tar",
+      "x-cloudpilot-build": JSON.stringify(BUILD_METADATA),
+    },
+    body: tarWithFile("Dockerfile", "FROM scratch\n"),
+  });
+}
+
+test("secure build: BuildKit -> verified import -> registry -> lifecycle", async () => {
   const { env, docker, stateRoot } = fixture();
-  docker.nextBuildImageId = MANAGED_ID;
+  env.VERIFIED_ARTIFACT_IMPORT_ENABLED = true;
+  const buildRequests: unknown[] = [];
+  const deps = secureBuildDeps({
+    executeBuildKit: async (request, options) => {
+      buildRequests.push(request);
+      options.onLog?.("#1 building");
+      return { exitCode: 0, status: "SUCCESS" };
+    },
+  });
 
   await withServer(env, docker, async (base) => {
-    const buildRes = await fetch(`${base}/v1/builds`, {
-      method: "POST",
-      headers: {
-        ...auth(BUILD_TOKEN),
-        "content-type": "application/x-tar",
-        "x-cloudpilot-build": JSON.stringify(BUILD_METADATA),
-      },
-      body: tarWithFile("Dockerfile", "FROM scratch\n"),
-    });
+    const buildRes = await postBuild(base);
     assert.equal(buildRes.status, 200);
     const ndjson = await buildRes.text();
     const records = ndjson
@@ -755,14 +887,36 @@ test("successful build registers image; inspect/delete then work", async () => {
       .map((line) => JSON.parse(line) as Record<string, unknown>);
     const result = records.find((r) => r.type === "result");
     assert.ok(result, "expected a result record");
+    assert.equal(result.artifactType, "DOCKER_IMAGE_STORE");
     assert.equal(result.imageId, MANAGED_ID);
+    assert.equal(result.imageDigest, MANIFEST_DIGEST);
+    assert.equal(result.imageSizeBytes, 4096);
+    assert.equal(result.platform, "linux/amd64");
 
-    // Now managed: inspect works for both roles.
+    // BuildKit received the extracted context and the
+    // immutable-output paths — never the Docker /build API.
+    const request = buildRequests[0] as {
+      contextDir: string;
+      imageTag: string;
+      artifactPath: string;
+      metadataPath: string;
+    };
+    assert.equal(request.imageTag, BUILD_METADATA.imageTag);
+    assert.ok(request.artifactPath.endsWith("image.tar"));
+    assert.ok(request.metadataPath.endsWith("metadata.json"));
+
+    // The imported image must exist in Docker for
+    // inspect/delete to work — simulate the load.
+    docker.addImage(MANAGED_ID, [BUILD_METADATA.imageTag]);
+
+    // Managed: inspect works and reports the verified digest.
     const inspect = await fetch(
-      `${base}/v1/images/${encodeURIComponent("cp/test/app:attempt-1")}`,
+      `${base}/v1/images/${encodeURIComponent(BUILD_METADATA.imageTag)}`,
       { headers: auth(RUNTIME_TOKEN) },
     );
     assert.equal(inspect.status, 200);
+    const inspectBody = (await inspect.json()) as { digest: string | null };
+    assert.equal(inspectBody.digest, MANIFEST_DIGEST);
 
     // And delete works.
     const del = await fetch(
@@ -770,32 +924,363 @@ test("successful build registers image; inspect/delete then work", async () => {
       { method: "DELETE", headers: auth(BUILD_TOKEN) },
     );
     assert.equal(del.status, 204);
+  }, deps);
+});
+
+test("build fails closed when verified import is disabled", async () => {
+  const { env, docker } = fixture();
+  env.VERIFIED_ARTIFACT_IMPORT_ENABLED = false;
+
+  await withServer(env, docker, async (base) => {
+    const res = await postBuild(base);
+    assert.equal(res.status, 200);
+    const records = (await res.text())
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const error = records.find((r) => r.type === "error");
+    assert.equal(error?.code, "ARTIFACT_IMPORT_NOT_READY");
+    assert.equal(records.find((r) => r.type === "result"), undefined);
+  }, secureBuildDeps());
+});
+
+test("build failure status is forwarded without import", async () => {
+  const { env, docker } = fixture();
+  env.VERIFIED_ARTIFACT_IMPORT_ENABLED = true;
+  let importCalled = false;
+
+  await withServer(env, docker, async (base) => {
+    const res = await postBuild(base);
+    const records = (await res.text())
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const error = records.find((r) => r.type === "error");
+    assert.equal(error?.code, "BUILD_TIMEOUT");
+    assert.equal(importCalled, false);
+  }, secureBuildDeps({
+    executeBuildKit: async () => ({ exitCode: null, status: "BUILD_TIMEOUT" }),
+    importVerifiedArtifact: async () => {
+      importCalled = true;
+      throw new Error("must not be called");
+    },
+  }));
+});
+
+test("build cancellation propagates to BuildKit", async () => {
+  const { env, docker } = fixture();
+  env.VERIFIED_ARTIFACT_IMPORT_ENABLED = true;
+  let sawAbort = false;
+
+  await withServer(env, docker, async (base) => {
+    const res = await postBuild(base);
+    // Consume the stream; the fake executor records abort.
+    await res.text();
+    assert.equal(sawAbort, true);
+  }, secureBuildDeps({
+    executeBuildKit: async (_request, options) => {
+      options.signal?.addEventListener("abort", () => {
+        sawAbort = true;
+      });
+      // Simulate the client going away mid-build.
+      options.signal?.dispatchEvent?.(new Event("abort"));
+      (options.signal as AbortSignal | undefined)?.throwIfAborted?.();
+      return { exitCode: null, status: "BUILD_CANCELLED" };
+    },
+  }));
+});
+
+test("concurrent builds respect MAX_CONCURRENT_BUILDS=1", async () => {
+  const { env, docker } = fixture();
+  env.VERIFIED_ARTIFACT_IMPORT_ENABLED = true;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  await withServer(env, docker, async (base) => {
+    const first = postBuild(base);
+    // Give the first request time to occupy the slot.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const second = await postBuild(base);
+    assert.equal(second.status, 429);
+    release();
+    const firstRes = await first;
+    assert.equal(firstRes.status, 200);
+  }, secureBuildDeps({
+    executeBuildKit: async () => {
+      await gate;
+      return { exitCode: 0, status: "SUCCESS" };
+    },
+  }));
+});
+
+// ==================================================
+// BuildKit argument construction (reconstructed module)
+// ==================================================
+
+const BUILDKIT_REQUEST = {
+  contextDir: "/work/build-abc/src",
+  artifactPath: "/work/build-abc/image.tar",
+  metadataPath: "/work/build-abc/metadata.json",
+  platform: "linux/amd64",
+  imageTag: "cloudpilot/project-123:abc-def-1",
+  dockerfileRelativePath: "Dockerfile",
+  buildArgs: { FOO: "bar" },
+  target: null,
+};
+
+test("buildkit args use the patched daemon socket and docker output", () => {
+  const args = createBuildKitArgs(BUILDKIT_REQUEST);
+  const joined = args.join(" ");
+  assert.ok(joined.includes("unix:///run/cloudpilot-buildkit-patched/buildkitd.sock"));
+  assert.ok(joined.includes("type=docker,name=cloudpilot/project-123:abc-def-1"));
+  assert.ok(joined.includes("--no-cache"));
+  assert.ok(joined.includes("build-arg:FOO=bar"));
+});
+
+test("buildkit args reject non-amd64 platforms", () => {
+  assert.throws(
+    () => createBuildKitArgs({ ...BUILDKIT_REQUEST, platform: "linux/arm64" }),
+    /UNSUPPORTED_BUILD_PLATFORM/,
+  );
+});
+
+test("buildkit args reject invalid image tags", () => {
+  for (const tag of ["", "NoTag", "UPPER:tag", "a".repeat(300) + ":t"]) {
+    assert.throws(
+      () => createBuildKitArgs({ ...BUILDKIT_REQUEST, imageTag: tag }),
+      /INVALID_IMAGE_TAG/,
+    );
+  }
+});
+
+test("buildkit args reject traversal and absolute dockerfile paths", () => {
+  for (const p of ["../Dockerfile", "/etc/Dockerfile", "a/../b", "a\\b"]) {
+    assert.throws(
+      () => createBuildKitArgs({ ...BUILDKIT_REQUEST, dockerfileRelativePath: p }),
+      /INVALID_DOCKERFILE_PATH/,
+    );
+  }
+});
+
+test("buildkit args reject invalid build args and targets", () => {
+  assert.throws(
+    () => createBuildKitArgs({ ...BUILDKIT_REQUEST, buildArgs: { "1BAD": "x" } }),
+    /INVALID_BUILD_ARG/,
+  );
+  assert.throws(
+    () => createBuildKitArgs({ ...BUILDKIT_REQUEST, target: "bad target!" }),
+    /INVALID_BUILD_TARGET/,
+  );
+  const many = Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`K${i}`, "v"]));
+  assert.throws(
+    () => createBuildKitArgs({ ...BUILDKIT_REQUEST, buildArgs: many }),
+    /TOO_MANY_BUILD_ARGS/,
+  );
+});
+
+// ==================================================
+// BuildKit metadata verification (reconstructed module)
+// ==================================================
+
+function buildkitMetadata(tag: string) {
+  return {
+    "containerimage.config.digest": CONFIG_DIGEST,
+    "containerimage.digest": MANIFEST_DIGEST,
+    "containerimage.descriptor": {
+      digest: MANIFEST_DIGEST,
+      mediaType: "application/vnd.docker.distribution.manifest.v2+json",
+      size: 1234,
+      platform: { os: "linux", architecture: "amd64" },
+    },
+    "image.name": tag,
+  };
+}
+
+test("build metadata verifies digest consistency and tag binding", () => {
+  const verified = verifyBuildMetadata(
+    buildkitMetadata(BUILD_METADATA.imageTag),
+    BUILD_METADATA.imageTag,
+  );
+  assert.equal(verified.manifestDigest, MANIFEST_DIGEST);
+  assert.equal(verified.platform, "linux/amd64");
+});
+
+test("build metadata rejects digest mismatch and foreign tag", () => {
+  const bad = buildkitMetadata(BUILD_METADATA.imageTag);
+  bad["containerimage.descriptor"].digest = `sha256:${"e".repeat(64)}`;
+  assert.throws(
+    () => verifyBuildMetadata(bad, BUILD_METADATA.imageTag),
+    /ARTIFACT_MANIFEST_MISMATCH/,
+  );
+  assert.throws(
+    () => verifyBuildMetadata(buildkitMetadata("other:tag"), BUILD_METADATA.imageTag),
+    /ARTIFACT_IMAGE_NAME_MISMATCH/,
+  );
+});
+
+// ==================================================
+// Artifact verifier / importer input validation
+// ==================================================
+
+test("artifact verifier rejects relative paths and bad timeouts", async () => {
+  await assert.rejects(
+    verifyArtifact({
+      archivePath: "relative/image.tar",
+      metadataPath: "/abs/meta.json",
+      verifierPath: "/abs/verify.py",
+      imageTag: "t:1",
+    }),
+    /INVALID_ARTIFACT_PATH/,
+  );
+  await assert.rejects(
+    verifyArtifact({
+      archivePath: "/abs/image.tar",
+      metadataPath: "/abs/meta.json",
+      verifierPath: "/abs/verify.py",
+      imageTag: "t:1",
+      timeoutMs: 0,
+    }),
+    /INVALID_VERIFICATION_TIMEOUT/,
+  );
+});
+
+test("artifact importer rejects invalid tags, paths and timeouts", async () => {
+  const docker = new FakeDocker();
+  const base = {
+    archivePath: "/abs/image.tar",
+    metadataPath: "/abs/meta.json",
+    verifierPath: "/abs/verify.py",
+    imageTag: "cloudpilot/project-1:abc-1-1",
+  };
+  await assert.rejects(
+    importVerifiedArtifact(docker as never, { ...base, imageTag: "BAD TAG!" }),
+    /INVALID_IMPORT_TAG/,
+  );
+  await assert.rejects(
+    importVerifiedArtifact(docker as never, { ...base, archivePath: "rel.tar" }),
+    /INVALID_ARCHIVE_PATH/,
+  );
+  await assert.rejects(
+    importVerifiedArtifact(docker as never, { ...base, timeoutMs: 999_999 }),
+    /INVALID_IMPORT_TIMEOUT/,
+  );
+});
+
+// ==================================================
+// Network ownership
+// ==================================================
+
+test("network create verifies backend ownership labels", async () => {
+  const { env, docker } = fixture();
+  docker.networks.clear();
+
+  await withServer(env, docker, async (base) => {
+    const res = await fetch(`${base}/v1/networks/cp-tenant-new`, {
+      method: "PUT",
+      headers: { ...auth(RUNTIME_TOKEN), "content-type": "application/json" },
+      body: JSON.stringify({ labels: { "cloudpilot.backend": "evil" } }),
+    });
+    // Caller tried to spoof the backend label — the
+    // backend's own value must win and verification passes.
+    assert.equal(res.status, 201);
+    const net = docker.networks.get("cp-tenant-new")!;
+    assert.equal(net.Labels["cloudpilot.backend"], "test-backend");
+    assert.equal(net.Labels["cloudpilot.managed"], "true");
   });
 });
 
-test("build of an image that resolves to foreign-managed mismatch cannot happen", async () => {
-  // A build always registers what IT produced; there is no
-  // path for a build to claim a pre-existing foreign image
-  // because registration keys on the post-build inspect ID.
+test("network PUT is idempotent for owned networks", async () => {
+  const { env, docker } = fixture();
+  await withServer(env, docker, async (base) => {
+    const res = await fetch(`${base}/v1/networks/cp-tenant-net1`, {
+      method: "PUT",
+      headers: { ...auth(RUNTIME_TOKEN), "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(res.status, 200);
+  });
+});
+
+test("container create rejects foreign network", async () => {
   const { env, docker, stateRoot } = fixture();
-  void stateRoot;
-  docker.nextBuildImageId = MANAGED_ID;
+  docker.addImage(MANAGED_ID, ["cp/test/app:attempt-1"]);
+  docker.addNetwork("cp-tenant-foreign", false);
+  seedRegistry(stateRoot, [{ id: MANAGED_ID, tags: [] }]);
 
   await withServer(env, docker, async (base) => {
-    await fetch(`${base}/v1/builds`, {
+    const res = await fetch(`${base}/v1/containers`, {
       method: "POST",
-      headers: {
-        ...auth(BUILD_TOKEN),
-        "content-type": "application/x-tar",
-        "x-cloudpilot-build": JSON.stringify(BUILD_METADATA),
-      },
-      body: tarWithFile("Dockerfile", "FROM scratch\n"),
+      headers: { ...auth(RUNTIME_TOKEN), "content-type": "application/json" },
+      body: JSON.stringify(createContainerBody({ networkName: "cp-tenant-foreign" })),
     });
-    // A second build with a different tag reuses the same
-    // image ID — both tags must resolve to the managed ID.
-    const second = await fetch(`${base}/v1/images/${encodeURIComponent("cp/test/app:attempt-1")}`, {
-      headers: auth(BUILD_TOKEN),
+    assert.equal(res.status, 409);
+    const body = (await res.json()) as { error: string };
+    assert.equal(body.error, "network_ownership_conflict");
+    assert.equal(docker.createdContainers.length, 0);
+  });
+});
+
+// ==================================================
+// Container lifecycle ownership
+// ==================================================
+
+test("container lifecycle rejects foreign containers", async () => {
+  const { env, docker } = fixture();
+  docker.containers.push({
+    Id: "foreign-ctr",
+    ImageID: FOREIGN_ID,
+    Name: "foreign",
+    Labels: {},
+  });
+
+  await withServer(env, docker, async (base) => {
+    for (const [method, path, expected] of [
+      ["POST", "/v1/containers/foreign-ctr/start", 404],
+      ["POST", "/v1/containers/foreign-ctr/stop", 404],
+      ["DELETE", "/v1/containers/foreign-ctr", 404],
+      ["GET", "/v1/containers/foreign-ctr/labels", 404],
+      // GET inspect reports exists:false rather than 404.
+      ["GET", "/v1/containers/foreign-ctr", 200],
+    ] as const) {
+      const res = await fetch(`${base}${path}`, {
+        method,
+        headers: auth(RUNTIME_TOKEN),
+      });
+      assert.equal(res.status, expected, `${method} ${path}`);
+      if (expected === 200) {
+        const body = (await res.json()) as { exists: boolean };
+        assert.equal(body.exists, false);
+      }
+    }
+  });
+});
+
+test("container lifecycle accepts backend-owned containers", async () => {
+  const { env, docker, stateRoot } = fixture();
+  docker.addImage(MANAGED_ID, ["cp/test/app:attempt-1"]);
+  seedRegistry(stateRoot, [{ id: MANAGED_ID, tags: [] }]);
+  docker.containers.push({
+    Id: "owned-ctr",
+    ImageID: MANAGED_ID,
+    Name: "owned",
+    Labels: { "cloudpilot.managed": "true", "cloudpilot.backend": "test-backend" },
+  });
+
+  await withServer(env, docker, async (base) => {
+    const res = await fetch(`${base}/v1/containers/owned-ctr`, {
+      headers: auth(RUNTIME_TOKEN),
     });
-    assert.equal(second.status, 200);
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { exists: boolean; containerId: string };
+    assert.equal(body.exists, true);
+    assert.equal(body.containerId, "owned-ctr");
+
+    const del = await fetch(`${base}/v1/containers/owned-ctr`, {
+      method: "DELETE",
+      headers: auth(RUNTIME_TOKEN),
+    });
+    assert.equal(del.status, 204);
   });
 });

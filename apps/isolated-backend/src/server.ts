@@ -30,6 +30,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import express, { type Request, type Response, type NextFunction } from "express";
 import { z } from "zod";
@@ -43,6 +44,17 @@ import {
 import { ImageRegistry, isImmutableImageId } from "./image-registry.js";
 import { extractTar, TarExtractionError } from "./tar-extract.js";
 import { logger } from "./log.js";
+import {
+  executeBuildKit,
+  type BuildKitExecutionOptions,
+  type BuildKitExecutionResult,
+} from "./buildkit-executor.js";
+import type { BuildKitBuildRequest } from "./buildkit-args.js";
+import {
+  importVerifiedArtifact,
+  type ImportArtifactRequest,
+  type ImportedArtifact,
+} from "./artifact-importer.js";
 
 // ==================================================
 // Contracts shared with the worker client
@@ -251,6 +263,7 @@ export interface DockerApi {
       headers?: Record<string, string>;
       query?: Record<string, string | number | boolean | undefined>;
       timeoutMs?: number;
+      signal?: AbortSignal;
     },
   ): Promise<{ status: number; data: T | null }>;
   request(
@@ -261,6 +274,7 @@ export interface DockerApi {
       headers?: Record<string, string>;
       query?: Record<string, string | number | boolean | undefined>;
       timeoutMs?: number;
+      signal?: AbortSignal;
     },
   ): Promise<DockerResponse>;
 }
@@ -268,6 +282,24 @@ export interface DockerApi {
 export interface IsolatedBackendApp extends express.Express {
   /** Await pending durable-state writes (shutdown/tests). */
   flushState(): Promise<void>;
+}
+
+/**
+ * Injectable seams for the secure build pipeline. Tests
+ * substitute fakes; production always uses the real
+ * BuildKit executor and verified artifact importer —
+ * there is no fallback to the Docker `/build` API.
+ */
+export interface SecureBuildDeps {
+  executeBuildKit?: (
+    request: BuildKitBuildRequest,
+    options: BuildKitExecutionOptions,
+  ) => Promise<BuildKitExecutionResult>;
+  importVerifiedArtifact?: (
+    docker: DockerApi,
+    request: ImportArtifactRequest,
+  ) => Promise<ImportedArtifact>;
+  verifierPath?: string;
 }
 
 // ==================================================
@@ -325,10 +357,19 @@ async function* demuxLogs(
 export function createServer(
   env: BackendEnv,
   dockerClient?: DockerApi,
+  buildDeps?: SecureBuildDeps,
 ): IsolatedBackendApp {
   const app = express() as IsolatedBackendApp;
   const docker: DockerApi =
     dockerClient ?? new DockerClient({ socketPath: env.DOCKER_SOCKET });
+  const runBuildKit = buildDeps?.executeBuildKit ?? executeBuildKit;
+  const runImportArtifact =
+    buildDeps?.importVerifiedArtifact ?? importVerifiedArtifact;
+  const verifierPath =
+    buildDeps?.verifierPath ??
+    fileURLToPath(
+      new URL("../src/verify-image-archive.py", import.meta.url),
+    );
 
   /**
    * Durable record of images this backend built. Image
@@ -467,7 +508,7 @@ export function createServer(
   // ==================================================
 
   const activeBuilds = { count: 0 };
-  const MAX_CONCURRENT_BUILDS = 4;
+  const MAX_CONCURRENT_BUILDS = env.MAX_CONCURRENT_BUILDS;
 
   app.post(
     "/v1/builds",
@@ -574,208 +615,170 @@ export function createServer(
           env.BUILD_TIMEOUT_MS,
         );
 
-        // Build via the Docker Engine API, streaming the
-        // validated tar archive as the build context.
-        const query = new URLSearchParams({
-          t: metadata.imageTag,
-          dockerfile: metadata.dockerfileRelativePath,
-          rm: "1",
-          forcerm: "1",
-          platform: metadata.platform,
-        });
-
-        for (const [key, value] of Object.entries(
-          metadata.buildArgs,
-        )) {
-          if (/^[A-Za-z_][A-Za-z0-9_]*$/u.test(key)) {
-            query.append("buildarg", `${key}=${value}`);
+        /**
+         * Execute exclusively through the isolated BuildKit
+         * worker — never the Docker `/build` API and never
+         * a fallback runtime. The build produces a
+         * docker-archive plus BuildKit metadata; the
+         * artifact is then verified and imported through
+         * the verified streaming path before any image
+         * identity is reported.
+         */
+        const artifactPath = join(jobRoot, "image.tar");
+        const metadataPath = join(jobRoot, "metadata.json");
+        const controller = new AbortController();
+        const onClose = (): void => {
+          if (!res.writableEnded) {
+            controller.abort();
           }
+        };
+        res.on("close", onClose);
+        if (res.destroyed) {
+          controller.abort();
         }
 
-        if (metadata.target) {
-          query.set("target", metadata.target);
-        }
+        let logBytes = 0;
+        const maxLogBytes = 16 * 1024 * 1024;
 
-        const buildContext = createReadStream(tarPath);
-
-        let buildResponse;
         try {
-          buildResponse = await docker.request(
-            "POST",
-            `/build?${query.toString()}`,
+          const result = await runBuildKit(
             {
-              body: buildContext,
-              headers: {
-                "content-type": "application/x-tar",
-                "content-length": String(received),
-              },
-              timeoutMs: buildTimeoutMs + 30_000,
+              contextDir: extractDir,
+              dockerfileRelativePath:
+                metadata.dockerfileRelativePath,
+              platform: metadata.platform,
+              imageTag: metadata.imageTag,
+              buildArgs: metadata.buildArgs,
+              target: metadata.target ?? null,
+              artifactPath,
+              metadataPath,
             },
-          );
-        } catch (error) {
-          emit({
-            type: "error",
-            code: "BUILDER_UNAVAILABLE",
-            message: "The isolated builder could not be reached.",
-          });
-          logger.error(
-            { error: error instanceof Error ? error.name : "unknown" },
-            "Docker build request failed",
-          );
-          res.end();
-          return;
-        }
-
-        // Stream build output. Docker emits one JSON object
-        // per line: {"stream": "..."} or {"error": "..."}.
-        let buildFailed: string | null = null;
-        let buffer = "";
-
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(() => {
-            buildResponse.body.destroy();
-            buildFailed = "BUILD_TIMEOUT";
-            resolve();
-          }, buildTimeoutMs);
-
-          const onClose = (): void => {
-            clearTimeout(timer);
-            buildResponse.body.destroy();
-            resolve();
-          };
-          req.on("close", onClose);
-
-          buildResponse.body.on("data", (chunk: Buffer) => {
-            buffer += chunk.toString("utf8");
-            let newline = buffer.indexOf("\n");
-            while (newline !== -1) {
-              const line = buffer.slice(0, newline).trim();
-              buffer = buffer.slice(newline + 1);
-              newline = buffer.indexOf("\n");
-
-              if (line.length === 0) {
-                continue;
-              }
-
-              try {
-                const parsed = JSON.parse(line) as {
-                  stream?: string;
-                  error?: string;
-                  errorDetail?: { message?: string };
-                };
-
-                if (typeof parsed.stream === "string") {
-                  emit({
-                    type: "log",
-                    stream: "stdout",
-                    data: parsed.stream.slice(0, 1024 * 1024),
-                  });
+            {
+              timeoutMs: buildTimeoutMs,
+              signal: controller.signal,
+              onLog: (line) => {
+                if (controller.signal.aborted || res.destroyed) {
+                  return;
                 }
-
-                if (typeof parsed.error === "string") {
-                  buildFailed =
-                    parsed.errorDetail?.message ?? parsed.error;
+                logBytes += Buffer.byteLength(line, "utf8");
+                if (logBytes > maxLogBytes) {
+                  controller.abort();
+                  return;
                 }
-              } catch {
-                // Non-JSON build output is forwarded as a
-                // raw log chunk so diagnostics are preserved.
                 emit({
                   type: "log",
                   stream: "stdout",
-                  data: line.slice(0, 1024 * 1024),
+                  data: line,
                 });
-              }
-            }
-          });
-
-          buildResponse.body.on("end", () => {
-            clearTimeout(timer);
-            req.off("close", onClose);
-            resolve();
-          });
-
-          buildResponse.body.on("error", () => {
-            clearTimeout(timer);
-            req.off("close", onClose);
-            resolve();
-          });
-        });
-
-        if (buildFailed !== null) {
-          emit({
-            type: "error",
-            code: "BUILD_FAILED",
-            message: (buildFailed as unknown as string).slice(0, 500),
-          });
-          res.end();
-          return;
-        }
-
-        // Resolve the verified artifact identity.
-        const image = await inspectImageRef(metadata.imageTag);
-
-        if (!image) {
-          emit({
-            type: "error",
-            code: "IMAGE_NOT_FOUND",
-            message: "The built image could not be inspected.",
-          });
-          res.end();
-          return;
-        }
-
-        /**
-         * Record trusted provenance: only images this
-         * backend built and resolved to an immutable ID
-         * become managed. Registration is serialized
-         * per image so a concurrent delete cannot
-         * interleave.
-         */
-        const imageId = image.Id;
-        if (typeof imageId !== "string" || !isImmutableImageId(imageId)) {
-          emit({
-            type: "error",
-            code: "IMAGE_NOT_FOUND",
-            message: "The built image has no immutable identity.",
-          });
-          res.end();
-          return;
-        }
-
-        try {
-          await withImageLock(imageId, async () => {
-            registry.register(imageId, metadata.imageTag);
-            await registry.flush();
-          });
-        } catch (error) {
-          logger.error(
-            { error: error instanceof Error ? error.message : "unknown" },
-            "Managed image registration failed",
+                if (res.writableLength > 1024 * 1024) {
+                  controller.abort();
+                }
+              },
+            },
           );
+
+          if (result.status !== "SUCCESS") {
+            emit({
+              type: "error",
+              code: result.status,
+              message:
+                "Isolated BuildKit execution did not complete.",
+            });
+            res.end();
+            return;
+          }
+
+          if (controller.signal.aborted || res.destroyed) {
+            return;
+          }
+
+          if (!env.VERIFIED_ARTIFACT_IMPORT_ENABLED) {
+            emit({
+              type: "error",
+              code: "ARTIFACT_IMPORT_NOT_READY",
+              message: "Verified artifact import is disabled.",
+            });
+            res.end();
+            return;
+          }
+
           emit({
-            type: "error",
-            code: "REGISTRATION_FAILED",
-            message: "The built image could not be registered.",
+            type: "log",
+            stream: "stdout",
+            data: "Verifying immutable build artifact.",
           });
+
+          const imported = await runImportArtifact(docker, {
+            archivePath: artifactPath,
+            metadataPath,
+            verifierPath,
+            imageTag: metadata.imageTag,
+            timeoutMs: 120_000,
+            signal: controller.signal,
+          });
+
+          if (controller.signal.aborted || res.destroyed) {
+            return;
+          }
+
+          /**
+           * Record trusted provenance: only images this
+           * backend built, verified and imported become
+           * managed. Registration is keyed on the verified
+           * immutable image ID — never on tags or caller
+           * claims — and serialized per image so a
+           * concurrent delete cannot interleave.
+           */
+          if (!isImmutableImageId(imported.imageId)) {
+            emit({
+              type: "error",
+              code: "IMAGE_NOT_FOUND",
+              message: "The imported image has no immutable identity.",
+            });
+            res.end();
+            return;
+          }
+
+          try {
+            await withImageLock(imported.imageId, async () => {
+              registry.register(
+                imported.imageId,
+                metadata.imageTag,
+                imported.manifestDigest,
+              );
+              await registry.flush();
+            });
+          } catch (error) {
+            logger.error(
+              {
+                error:
+                  error instanceof Error ? error.message : "unknown",
+              },
+              "Managed image registration failed",
+            );
+            emit({
+              type: "error",
+              code: "REGISTRATION_FAILED",
+              message: "The built image could not be registered.",
+            });
+            res.end();
+            return;
+          }
+
+          emit({
+            type: "result",
+            artifactType: "DOCKER_IMAGE_STORE",
+            imageId: imported.imageId,
+            imageDigest: imported.manifestDigest,
+            imageSizeBytes: imported.imageSizeBytes,
+            platform: "linux/amd64",
+          });
+
           res.end();
           return;
+        } finally {
+          res.off("close", onClose);
         }
-
-        emit({
-          type: "result",
-          artifactType: "DOCKER_IMAGE_STORE",
-          imageId: image?.Id ?? null,
-          imageDigest:
-            image?.RepoDigests?.find((d) => d.length > 0) ?? null,
-          imageSizeBytes:
-            typeof image?.Size === "number" ? image.Size : null,
-          platform:
-            image?.Os && image?.Architecture
-              ? `${image.Os}/${image.Architecture}`
-              : metadata.platform,
-        });
-
-        res.end();
       } catch (error) {
         logger.error(
           {
@@ -857,6 +860,7 @@ export function createServer(
               ? inspected.Size
               : null,
           digest:
+            registry.manifestDigestFor(inspected.Id) ??
             inspected.RepoDigests?.find((d) => d.length > 0) ??
             null,
         });
@@ -950,6 +954,67 @@ export function createServer(
   // Networks (runtime-scoped token)
   // ==================================================
 
+  const networkOperations = new Map<string, Promise<void>>();
+
+  async function withNetworkLock<T>(
+    name: string,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    const previous = networkOperations.get(name) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    networkOperations.set(name, current);
+    await previous;
+    try {
+      return await operation();
+    } finally {
+      release();
+      if (networkOperations.get(name) === current) {
+        networkOperations.delete(name);
+      }
+    }
+  }
+
+  interface DockerNetwork {
+    Id?: string;
+    Name?: string;
+    Driver?: string;
+    Labels?: Record<string, string> | null;
+  }
+
+  /**
+   * A network is owned by this backend only when the
+   * daemon confirms the expected name, bridge driver and
+   * BOTH backend ownership labels. Foreign or spoofed
+   * networks are never adopted.
+   */
+  async function ownedNetwork(name: string): Promise<string | null> {
+    try {
+      const result = await docker.json<DockerNetwork>(
+        "GET",
+        `/networks/${encodeURIComponent(name)}`,
+      );
+      const network = result.data;
+      if (
+        !network?.Id ||
+        network.Name !== name ||
+        network.Driver !== "bridge" ||
+        network.Labels?.["cloudpilot.managed"] !== "true" ||
+        network.Labels?.["cloudpilot.backend"] !== env.BACKEND_ID
+      ) {
+        return null;
+      }
+      return network.Id;
+    } catch (error) {
+      if (error instanceof DockerApiError && error.status === 404) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
   app.put(
     "/v1/networks/:name",
     requireRole(env, "runtime"),
@@ -970,31 +1035,71 @@ export function createServer(
         return;
       }
 
-      try {
-        await docker.json("POST", "/networks/create", {
-          body: JSON.stringify({
-            Name: name,
-            Driver: "bridge",
-            Labels: {
-              // Backend-owned provenance keys cannot be
-              // overridden by caller-supplied labels.
-              ...body.data.labels,
-              "cloudpilot.managed": "true",
+      await withNetworkLock(name, async () => {
+        try {
+          const existing = await ownedNetwork(name);
+          if (existing) {
+            res.status(200).json({ ok: true });
+            return;
+          }
+
+          const created = await docker.json<{ Id?: string }>(
+            "POST",
+            "/networks/create",
+            {
+              body: JSON.stringify({
+                Name: name,
+                Driver: "bridge",
+                Labels: {
+                  // Backend-owned provenance keys cannot be
+                  // overridden by caller-supplied labels.
+                  ...body.data.labels,
+                  "cloudpilot.managed": "true",
+                  "cloudpilot.backend": env.BACKEND_ID,
+                },
+              }),
             },
-          }),
-        });
-        res.status(201).json({ ok: true });
-      } catch (error) {
-        // 403/409 = already exists — idempotent success.
-        if (
-          error instanceof DockerApiError &&
-          (error.status === 403 || error.status === 409)
-        ) {
-          res.status(200).json({ ok: true });
-          return;
+          );
+
+          if (!created.data?.Id) {
+            res.status(502).json({ error: "network_create_failed" });
+            return;
+          }
+
+          const verified = await ownedNetwork(name);
+          if (!verified || verified !== created.data.Id) {
+            res.status(409).json({
+              error: "network_ownership_conflict",
+            });
+            return;
+          }
+
+          res.status(201).json({ ok: true });
+        } catch (error) {
+          // 403/409 = name already taken — only accept when
+          // the daemon confirms this backend owns it.
+          if (
+            error instanceof DockerApiError &&
+            (error.status === 403 || error.status === 409)
+          ) {
+            try {
+              if (await ownedNetwork(name)) {
+                res.status(200).json({ ok: true });
+                return;
+              }
+              res.status(409).json({
+                error: "network_ownership_conflict",
+              });
+            } catch {
+              res.status(502).json({
+                error: "docker_unavailable",
+              });
+            }
+            return;
+          }
+          res.status(502).json({ error: "docker_unavailable" });
         }
-        res.status(502).json({ error: "docker_unavailable" });
-      }
+      });
     },
   );
 
@@ -1041,6 +1146,27 @@ export function createServer(
     }
   }
 
+  /**
+   * A container is owned by this backend only when the
+   * daemon confirms BOTH backend ownership labels.
+   * Foreign containers — including ones carrying spoofed
+   * `cloudpilot.*` labels set by other actors — are never
+   * adopted or operated on.
+   */
+  async function ownedContainer(
+    idOrName: string,
+  ): Promise<DockerContainerInspect | null> {
+    const inspected = await inspectOrNull(idOrName);
+    if (
+      !inspected?.Id ||
+      inspected.Config?.Labels?.["cloudpilot.managed"] !== "true" ||
+      inspected.Config?.Labels?.["cloudpilot.backend"] !== env.BACKEND_ID
+    ) {
+      return null;
+    }
+    return inspected;
+  }
+
   app.post(
     "/v1/containers",
     requireRole(env, "runtime"),
@@ -1056,8 +1182,28 @@ export function createServer(
         res.status(400).json({ error: "invalid_name" });
         return;
       }
-      if (!input.networkName.startsWith(env.NETWORK_PREFIX)) {
+      if (
+        !NAME_PATTERN.test(input.networkName) ||
+        !input.networkName.startsWith(env.NETWORK_PREFIX)
+      ) {
         res.status(400).json({ error: "invalid_network" });
+        return;
+      }
+
+      // The network must be one this backend owns — a
+      // foreign or spoofed network is never adopted.
+      let networkId: string;
+      try {
+        const owned = await ownedNetwork(input.networkName);
+        if (!owned) {
+          res.status(409).json({
+            error: "network_ownership_conflict",
+          });
+          return;
+        }
+        networkId = owned;
+      } catch {
+        res.status(502).json({ error: "docker_unavailable" });
         return;
       }
 
@@ -1113,17 +1259,35 @@ export function createServer(
                 // image ID — never the caller-supplied
                 // reference, which may be a mutable tag.
                 Image: resolvedImageId,
+                // Non-root execution inside the gVisor
+                // sandbox; the runtime selection is fixed
+                // by the backend, never caller-controlled.
+                User: "1000:1000",
                 Env: envList,
                 Labels: {
                   // Caller labels first: backend-owned
                   // provenance keys cannot be overridden.
                   ...input.labels,
                   "cloudpilot.managed": "true",
+                  "cloudpilot.backend": env.BACKEND_ID,
                   "cloudpilot.image-id": resolvedImageId,
                 },
                 ExposedPorts: { [portKey]: {} },
                 HostConfig: {
-                  NetworkMode: input.networkName,
+                  Runtime: "runsc",
+                  NetworkMode: networkId,
+                  Mounts: [
+                    {
+                      // Read-only DNS configuration supplied
+                      // by the backend host — tenant
+                      // containers cannot rewrite resolver
+                      // settings.
+                      Type: "bind",
+                      Source: "/etc/cloudpilot/runtime/resolv.conf",
+                      Target: "/etc/resolv.conf",
+                      ReadOnly: true,
+                    },
+                  ],
                   PortBindings: {
                     [portKey]: [
                       { HostIp: env.HOST_BIND_ADDRESS, HostPort: hostPort },
@@ -1196,7 +1360,12 @@ export function createServer(
     "/v1/containers/:id/start",
     requireRole(env, "runtime"),
     async (req, res) => {
-      const id = param(req.params.id);
+      const inspected = await ownedContainer(param(req.params.id));
+      if (!inspected?.Id) {
+        res.status(404).json({ error: "not_found" });
+        return;
+      }
+      const id = inspected.Id;
       try {
         const result = await docker.request(
           "POST",
@@ -1231,7 +1400,12 @@ export function createServer(
     "/v1/containers/:id/stop",
     requireRole(env, "runtime"),
     async (req, res) => {
-      const id = param(req.params.id);
+      const inspected = await ownedContainer(param(req.params.id));
+      if (!inspected?.Id) {
+        res.status(404).json({ error: "not_found" });
+        return;
+      }
+      const id = inspected.Id;
       const body = z
         .object({ timeoutMs: z.number().int().min(0).max(300_000).optional() })
         .strict()
@@ -1264,7 +1438,12 @@ export function createServer(
     "/v1/containers/:id/restart",
     requireRole(env, "runtime"),
     async (req, res) => {
-      const id = param(req.params.id);
+      const inspected = await ownedContainer(param(req.params.id));
+      if (!inspected?.Id) {
+        res.status(404).json({ error: "not_found" });
+        return;
+      }
+      const id = inspected.Id;
       const body = z
         .object({ timeoutMs: z.number().int().min(0).max(300_000).optional() })
         .strict()
@@ -1296,7 +1475,12 @@ export function createServer(
     "/v1/containers/:id",
     requireRole(env, "runtime"),
     async (req, res) => {
-      const id = param(req.params.id);
+      const inspected = await ownedContainer(param(req.params.id));
+      if (!inspected?.Id) {
+        res.status(404).json({ error: "not_found" });
+        return;
+      }
+      const id = inspected.Id;
       try {
         await docker.json(
           "DELETE",
@@ -1318,7 +1502,7 @@ export function createServer(
     "/v1/containers/:id",
     requireRole(env, "runtime"),
     async (req, res) => {
-      const inspected = await inspectOrNull(param(req.params.id));
+      const inspected = await ownedContainer(param(req.params.id));
       if (!inspected) {
         res.json(serializeInspection({}, false));
         return;
@@ -1331,7 +1515,7 @@ export function createServer(
     "/v1/containers/:id/labels",
     requireRole(env, "runtime"),
     async (req, res) => {
-      const inspected = await inspectOrNull(param(req.params.id));
+      const inspected = await ownedContainer(param(req.params.id));
       if (!inspected) {
         res.status(404).json({ error: "not_found" });
         return;
@@ -1344,7 +1528,12 @@ export function createServer(
     "/v1/containers/:id/logs",
     requireRole(env, "runtime"),
     async (req, res) => {
-      const id = param(req.params.id);
+      const inspected = await ownedContainer(param(req.params.id));
+      if (!inspected?.Id) {
+        res.status(404).json({ error: "not_found" });
+        return;
+      }
+      const id = inspected.Id;
       const follow = req.query.follow === "1" || req.query.follow === "true";
       const since = typeof req.query.since === "string" ? req.query.since : undefined;
 

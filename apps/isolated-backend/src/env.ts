@@ -107,6 +107,43 @@ const envSchema = z.object({
     .default(60_000),
 
   /**
+   * Operator enablement for verified BuildKit artifact
+   * import. When false the build endpoint fails closed
+   * after a successful build with ARTIFACT_IMPORT_NOT_READY
+   * — enabling requires the verified artifact toolchain
+   * (buildctl + python verifier) to be deployed.
+   */
+  VERIFIED_ARTIFACT_IMPORT_ENABLED: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+
+  /** Maximum concurrent builds (1-4, default 1). */
+  MAX_CONCURRENT_BUILDS: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(4)
+    .default(1),
+
+  /**
+   * BuildKit worker resource budget declarations. Validated
+   * for operator configuration parity; the patched
+   * buildkitd deployment enforces the actual limits.
+   */
+  BUILD_MEMORY_MB: z.coerce
+    .number()
+    .int()
+    .min(256)
+    .max(2048)
+    .default(1536),
+  BUILD_CPU_LIMIT: z.coerce
+    .number()
+    .min(0.25)
+    .max(2)
+    .default(1.5),
+
+  /**
    * Operator attestation that the host enforces network
    * egress restriction (firewall/security group blocking
    * link-local metadata and RFC1918 control-plane

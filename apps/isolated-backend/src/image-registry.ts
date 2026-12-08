@@ -29,6 +29,12 @@ export interface ManagedImage {
   /** Tags this backend assigned to the image. */
   tags: string[];
   createdAt: string;
+  /**
+   * Verified manifest digest recorded at import time
+   * (sha256:...). Absent for images registered before
+   * verified-import provenance existed.
+   */
+  manifestDigest?: string;
 }
 
 interface RegistryFile {
@@ -51,7 +57,10 @@ function isManagedImage(value: unknown): value is ManagedImage {
     Array.isArray(entry.tags) &&
     entry.tags.length <= MAX_TAGS_PER_IMAGE &&
     entry.tags.every((tag) => typeof tag === "string") &&
-    typeof entry.createdAt === "string"
+    typeof entry.createdAt === "string" &&
+    (entry.manifestDigest === undefined ||
+      (typeof entry.manifestDigest === "string" &&
+        /^sha256:[a-f0-9]{64}$/u.test(entry.manifestDigest)))
   );
 }
 
@@ -136,15 +145,30 @@ export class ImageRegistry {
     return [...(this.images.get(imageId)?.tags ?? [])];
   }
 
+  /** Verified manifest digest recorded for an image ID. */
+  manifestDigestFor(imageId: string): string | null {
+    return this.images.get(imageId)?.manifestDigest ?? null;
+  }
+
   /**
    * Record a successfully built image. The tag is rebound
    * to this image ID: it is removed from every other
    * registry entry so a stale mapping cannot authorize
    * deletion through a retagged reference.
    */
-  register(imageId: string, tag: string): void {
+  register(
+    imageId: string,
+    tag: string,
+    manifestDigest?: string,
+  ): void {
     if (!IMAGE_ID_PATTERN.test(imageId) || tag.length === 0) {
       throw new Error("invalid image registration");
+    }
+    if (
+      manifestDigest !== undefined &&
+      !/^sha256:[a-f0-9]{64}$/u.test(manifestDigest)
+    ) {
+      throw new Error("invalid manifest digest");
     }
 
     for (const [id, entry] of this.images) {
@@ -158,6 +182,9 @@ export class ImageRegistry {
       if (!existing.tags.includes(tag)) {
         existing.tags.push(tag);
       }
+      if (manifestDigest !== undefined) {
+        existing.manifestDigest = manifestDigest;
+      }
     } else {
       if (this.images.size >= MAX_REGISTRY_IMAGES) {
         throw new Error("image registry capacity exceeded");
@@ -166,6 +193,7 @@ export class ImageRegistry {
         imageId,
         tags: [tag],
         createdAt: new Date().toISOString(),
+        ...(manifestDigest !== undefined ? { manifestDigest } : {}),
       });
     }
 
