@@ -70,6 +70,7 @@ import {
   assertRuntimeHostPort,
   runtimeBindHost,
   runtimeRemoteProbeHost,
+  trustedRemoteExecutionAllowed,
 } from "../runtime/execution-target.js";
 
 // ==================================================
@@ -1088,13 +1089,30 @@ export async function processRuntimeJob(
     // with verified strong multi-tenant isolation.
     // ==============================================
 
-    if (
-      !trustedLocalEligible &&
-      capabilities.supportsStrongIsolation !== true
+    if (!trustedLocalEligible) {
+      if (
+        capabilities.supportsStrongIsolation !== true ||
+        capabilities.supportsResourceLimits !== true ||
+        capabilities.supportsNetworkIsolation !== true
+      ) {
+        throw new RuntimeDeploymentError(
+          "RUNTIME_UNAVAILABLE",
+          "Repository is authorized but no verified isolated runtime backend is available.",
+        );
+      }
+    } else if (
+      workerEnv.RUNTIME_EXECUTOR === "isolated" &&
+      !trustedRemoteExecutionAllowed(
+        capabilities.supportsResourceLimits === true,
+      )
     ) {
+      // Trusted repositories on the dedicated remote
+      // backend require the explicit default-disabled
+      // operator policy plus verified resource limits.
+      // Local Docker trusted execution is unaffected.
       throw new RuntimeDeploymentError(
         "RUNTIME_UNAVAILABLE",
-        "Repository is authorized but no verified isolated runtime backend is available.",
+        "Trusted remote execution is not enabled or the backend lacks verified resource limits.",
       );
     }
 

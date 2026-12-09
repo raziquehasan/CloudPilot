@@ -219,10 +219,14 @@ export class IsolatedRuntimeExecutor implements RuntimeExecutor {
       return unavailable;
     }
 
-    const verified =
-      capabilities.strongIsolation &&
-      capabilities.resourceLimits &&
-      capabilities.networkIsolation;
+    // Operational availability requires an authenticated,
+    // identity-verified backend that enforces resource
+    // limits. Strong and network isolation remain
+    // reported truthfully but do not gate availability:
+    // they authorize untrusted workloads in the
+    // processor, while trusted repositories may execute
+    // only under the explicit operator policy.
+    const verified = capabilities.resourceLimits === true;
 
     return {
       available: verified,

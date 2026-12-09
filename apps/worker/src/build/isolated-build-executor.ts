@@ -59,6 +59,7 @@ import {
   readBoundedText,
 } from "../execution/isolated-backend.js";
 import { workerEnv } from "../config/env.js";
+import { trustedRemoteExecutionAllowed } from "../runtime/execution-target.js";
 
 // ==================================================
 // Constants
@@ -211,10 +212,14 @@ export class IsolatedBuildExecutor implements BuildExecutor {
       return unavailableCapabilities();
     }
 
-    const verified =
-      capabilities.strongIsolation &&
-      capabilities.resourceLimits &&
-      capabilities.networkIsolation;
+    // Operational availability requires an authenticated,
+    // identity-verified backend that enforces resource
+    // limits. Strong and network isolation remain
+    // reported truthfully but do not gate availability:
+    // they authorize untrusted workloads in the
+    // processor, while trusted repositories may execute
+    // only under the explicit operator policy.
+    const verified = capabilities.resourceLimits === true;
 
     return {
       available: verified,
@@ -240,11 +245,21 @@ export class IsolatedBuildExecutor implements BuildExecutor {
       signal: request.signal,
     });
 
+    // Untrusted builds require every isolation capability
+    // verified. Trusted-allowlist builds may proceed on a
+    // resource-limited backend only under the explicit
+    // default-disabled operator policy; the request flag is
+    // set by the trusted orchestration layer, never by
+    // tenant input.
     const verified =
       capabilities !== null &&
-      capabilities.strongIsolation &&
-      capabilities.resourceLimits &&
-      capabilities.networkIsolation;
+      ((capabilities.strongIsolation &&
+        capabilities.resourceLimits &&
+        capabilities.networkIsolation) ||
+        (request.trustedRepository === true &&
+          trustedRemoteExecutionAllowed(
+            capabilities.resourceLimits === true,
+          )));
 
     if (!verified) {
       throw new BuildError(

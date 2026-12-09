@@ -64,6 +64,15 @@ export interface BuildExecutorRequest {
 
   signal: AbortSignal;
 
+  /**
+   * Trusted-local execution eligibility established by
+   * the trusted orchestration layer. Executors that
+   * delegate to a remote backend may use this only to
+   * apply the explicit operator trusted-remote policy;
+   * it never authorizes untrusted workloads.
+   */
+  trustedRepository?: boolean;
+
   onLog: (stream: BuildLogStream, chunk: string) => void;
 }
 

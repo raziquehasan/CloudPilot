@@ -146,6 +146,53 @@ test("reconciliation fails closed on Docker unavailability, timeout and inventor
   assert.deepEqual(timed.findings, []);
 });
 
+test("reconciliation scopes candidates to the active executor bind host", async () => {
+  const local = {
+    ...reconciliationCandidate,
+    id: "77777777-7777-4777-a777-777777777777",
+    containerId: "c".repeat(64),
+  };
+  const remote = {
+    ...reconciliationCandidate,
+    id: "88888888-8888-4888-a888-888888888888",
+    containerId: "d".repeat(64),
+    hostBindingAddress: "172.31.14.213",
+  };
+  const unbound = {
+    ...reconciliationCandidate,
+    id: "99999999-9999-4999-a999-999999999999",
+    containerId: "e".repeat(64),
+    hostBindingAddress: null,
+  };
+  const options = reconciliationFixture(undefined, [local, remote, unbound]);
+  const inspected: string[] = [];
+  options.executor.inspectOwnedContainer = async (id) => {
+    inspected.push(id);
+    return ownedRunning;
+  };
+
+  // Isolated executor bind host: the local-Docker row is
+  // skipped entirely; the remote row is inspected and the
+  // unbound row settles as port-mismatch without an
+  // inspection call.
+  const summary = await reconcileRuntimeState({ ...options, bindHost: "172.31.14.213" });
+  assert.equal(summary.complete, true);
+  assert.equal(summary.scanned, 2);
+  assert.deepEqual(inspected, [remote.containerId]);
+
+  // Local executor bind host: the remote row is skipped.
+  const localRun = reconciliationFixture(undefined, [local, remote, unbound]);
+  const localInspected: string[] = [];
+  localRun.executor.inspectOwnedContainer = async (id) => {
+    localInspected.push(id);
+    return ownedRunning;
+  };
+  const localSummary = await reconcileRuntimeState({ ...localRun, bindHost: "127.0.0.1" });
+  assert.equal(localSummary.complete, true);
+  assert.equal(localSummary.scanned, 2);
+  assert.deepEqual(localInspected, [local.containerId]);
+});
+
 test("a new runtime reusing a stopped deployment's port keeps its own status", async () => {
   const replacement = {
     ...reconciliationCandidate,
