@@ -770,6 +770,24 @@ const envSchema = z
       15 * SECOND,
     ),
 
+    // ==============================================
+    // Trusted remote execution policy
+    // ==============================================
+    //
+    // Explicit operator opt-in allowing repositories on
+    // the trusted-local allowlist to execute on the
+    // dedicated isolated backend even when the backend
+    // does not verify strong or network isolation.
+    // Disabled by default. The backend must still
+    // authenticate, prove the pinned ISOLATED_BACKEND_ID
+    // identity and enforce resource limits; untrusted
+    // repositories always require verified strong,
+    // resource-limit and network isolation regardless
+    // of this flag.
+    // ==============================================
+
+    ISOLATED_TRUSTED_EXECUTION_ENABLED: booleanEnv(false),
+
     // Dedicated execution host that published tenant
     // application ports are reachable on. Required when
     // RUNTIME_EXECUTOR=isolated; must be an RFC1918 IPv4

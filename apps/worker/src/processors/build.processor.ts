@@ -61,6 +61,8 @@ import {
 
 import type { BuildExecutor } from "../build/build-executor.js";
 
+import { trustedRemoteExecutionAllowed } from "../runtime/execution-target.js";
+
 import type { BuildLogEntry } from "../build/build-logs.js";
 
 import type { CollectedLogRecord } from "@cloudpilot/queue";
@@ -1173,11 +1175,37 @@ async function resolveBuildSource(
 
     if (
       !capabilities.available ||
-      capabilities.supportsStrongIsolation !== true
+      capabilities.supportsStrongIsolation !== true ||
+      capabilities.supportsResourceLimits !== true ||
+      capabilities.supportsNetworkIsolation !== true
     ) {
       throw new BuildError(
         "BUILD_POLICY_VIOLATION",
         "Repository is authorized but no verified isolated build backend is available.",
+      );
+    }
+  } else if (workerEnv.BUILD_EXECUTOR === "isolated") {
+    // Trusted repositories on the dedicated remote backend
+    // require the explicit default-disabled operator policy
+    // plus a verified resource-limited backend. Local Docker
+    // trusted builds are unaffected.
+    let capabilities;
+    try {
+      capabilities = await executor.probe();
+    } catch {
+      capabilities = null;
+    }
+
+    if (
+      capabilities === null ||
+      !capabilities.available ||
+      !trustedRemoteExecutionAllowed(
+        capabilities.supportsResourceLimits === true,
+      )
+    ) {
+      throw new BuildError(
+        "BUILD_POLICY_VIOLATION",
+        "Trusted remote execution is not enabled or the backend lacks verified resource limits.",
       );
     }
   }

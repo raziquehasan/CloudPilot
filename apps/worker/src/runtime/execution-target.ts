@@ -65,6 +65,27 @@ export function healthProbeBindHosts(): string[] {
 }
 
 /**
+ * Operator policy gate for trusted remote execution on
+ * the dedicated isolated backend.
+ *
+ * Returns true only when the explicit default-disabled
+ * ISOLATED_TRUSTED_EXECUTION_ENABLED flag is set AND the
+ * probed backend verified resource limits. Backend
+ * identity is already enforced inside the capability
+ * probe; repository allowlisting is enforced by the
+ * caller. Untrusted workloads must never use this gate —
+ * they require all isolation capabilities verified.
+ */
+export function trustedRemoteExecutionAllowed(
+  resourceLimitsVerified: boolean,
+): boolean {
+  return (
+    workerEnv.ISOLATED_TRUSTED_EXECUTION_ENABLED === true &&
+    resourceLimitsVerified === true
+  );
+}
+
+/**
  * Whether a host port is inside the allowed range for
  * the active executor. Local Docker accepts any valid
  * port; isolated mode enforces the configured range.

@@ -59,6 +59,15 @@ export async function reconcileRuntimeState(options: {
   timeoutMs: number;
   concurrency: number;
   limit: number;
+  /**
+   * Bind host of the active executor. Candidates recorded
+   * against a different execution target (for example
+   * historical local-Docker rows while the isolated
+   * executor is active) are skipped: they are not this
+   * executor's responsibility and must never be inspected
+   * or settled through the wrong backend.
+   */
+  bindHost?: string;
 }) {
   const { executor, store, limit } = options;
   const deadline = AbortSignal.timeout(options.timeoutMs);
@@ -79,11 +88,17 @@ export async function reconcileRuntimeState(options: {
   const candidates = await store.load(limit + 1);
   // Do not present a partial inventory as authoritative or starve later rows.
   if (candidates.length > limit) return { complete: false, counts, scanned: 0, overflow: true };
+  const scoped = options.bindHost === undefined
+    ? candidates
+    : candidates.filter((candidate) =>
+        typeof candidate.hostBindingAddress !== "string" ||
+        candidate.hostBindingAddress.length === 0 ||
+        candidate.hostBindingAddress === options.bindHost);
   let next = 0;
   let scanned = 0;
-  await Promise.all(Array.from({ length: Math.min(options.concurrency, candidates.length) }, async () => {
-    while (!signal.aborted && next < candidates.length) {
-      const candidate = candidates[next++]!;
+  await Promise.all(Array.from({ length: Math.min(options.concurrency, scoped.length) }, async () => {
+    while (!signal.aborted && next < scoped.length) {
+      const candidate = scoped[next++]!;
       scanned++;
       try {
         const finding = await observe(candidate, executor, signal);

@@ -598,7 +598,11 @@ function assertBuilderAllowed(
    */
   if (
     trustedRepository !== true &&
-    capabilities.supportsStrongIsolation !== true
+    !(
+      capabilities.supportsStrongIsolation === true &&
+      capabilities.supportsResourceLimits === true &&
+      capabilities.supportsNetworkIsolation === true
+    )
   ) {
     throw new BuildError(
       "BUILD_POLICY_VIOLATION",
@@ -1115,6 +1119,8 @@ export async function runBuild(
         target: input.target,
 
         timeoutMs: executionTimeoutMs,
+
+        trustedRepository: input.trustedRepository === true,
 
         signal,
 

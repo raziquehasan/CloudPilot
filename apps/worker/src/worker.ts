@@ -39,6 +39,7 @@ import {
 } from "./processors/runtime.processor.js";
 import { reconcileRuntimeState } from "./runtime/runtime-reconciliation.js";
 import { runtimeReconciliationStore } from "./runtime/runtime-reconciliation-store.js";
+import { runtimeBindHost } from "./runtime/execution-target.js";
 
 import {
   BuildKitExecutor,
@@ -850,6 +851,7 @@ async function reconcileRuntimeOnce(phase: "startup" | "periodic"): Promise<bool
       timeoutMs: workerEnv.RUNTIME_RECONCILIATION_TIMEOUT_MS,
       concurrency: workerEnv.RUNTIME_RECONCILIATION_CONCURRENCY,
       limit: workerEnv.RUNTIME_RECONCILIATION_LIMIT,
+      bindHost: runtimeBindHost(),
     });
     const level = summary.complete ? "info" : "warn";
     workerLogger[level]({ workerId, phase, ...summary }, "Runtime reconciliation pass finished");
