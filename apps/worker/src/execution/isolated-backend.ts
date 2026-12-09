@@ -316,6 +316,23 @@ export async function readBoundedText(
 }
 
 /**
+ * Node's fetch (undici) requires `duplex: "half"` whenever
+ * the request body is a stream; without it the request
+ * fails client-side before any bytes are transmitted.
+ * Non-streaming bodies must not set the option.
+ */
+type NodeCompatibleRequestInit = RequestInit & { duplex?: "half" };
+
+function isStreamingBody(body: BodyInit): boolean {
+  return (
+    body instanceof ReadableStream ||
+    typeof (body as unknown as AsyncIterable<unknown>)[
+      Symbol.asyncIterator
+    ] === "function"
+  );
+}
+
+/**
  * Perform an authenticated request against an isolated
  * backend. Never logs the bearer token or response
  * bodies that may contain tenant data.
@@ -344,21 +361,45 @@ export async function isolatedBackendRequest(
     ? AbortSignal.any([options.signal, timeout])
     : timeout;
 
-  const response = await fetch(`${config.baseUrl}${path}`, {
+  const body = options?.body ?? null;
+
+  const init: NodeCompatibleRequestInit = {
     method,
     headers: {
       authorization: `Bearer ${config.token}`,
-      ...(options?.body !== undefined
+      ...(body !== null
         ? { "content-type": "application/octet-stream" }
         : {}),
       ...options?.headers,
     },
-    body: options?.body ?? null,
+    body,
     // Never follow redirects: the bearer token must not
     // be forwarded to an unintended origin.
     redirect: "manual",
     signal,
-  });
+    ...(body !== null && isStreamingBody(body)
+      ? { duplex: "half" as const }
+      : {}),
+  };
+
+  let response: Response;
+  try {
+    response = await fetch(`${config.baseUrl}${path}`, init);
+  } catch (error) {
+    // Transport failures are safe to log: the error name
+    // and our own request path carry no tokens, secrets
+    // or tenant-controlled content.
+    workerLogger.warn(
+      {
+        kind,
+        method,
+        path,
+        error: error instanceof Error ? error.name : "unknown",
+      },
+      "Isolated backend request failed at transport level",
+    );
+    throw error;
+  }
 
   if (response.status >= 300 && response.status < 400) {
     throw new IsolatedBackendError(
