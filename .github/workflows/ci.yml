@@ -125,6 +125,38 @@ jobs:
       - name: Build API for production
         run: npm run build -w @cloudpilot/api
 
+  isolated-backend:
+    name: Isolated backend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      DATABASE_URL: postgresql://fixture:fixture@127.0.0.1:1/cloudpilot_ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Generate Prisma client and build internal workspace packages
+        run: |
+          npm run db:generate
+          npm run db:build
+          npm run queue:build
+          npm run build:runtime-packages
+      - name: Run isolated-backend tests (includes Linux Python verifier tests)
+        run: npm test -w @cloudpilot/isolated-backend
+      - name: Typecheck isolated backend
+        run: npm run typecheck -w @cloudpilot/isolated-backend
+      - name: Build isolated backend
+        run: npm run build -w @cloudpilot/isolated-backend
+      - name: Build image and verify packaging
+        run: npm run test:packaging -w @cloudpilot/isolated-backend
+
   frontend:
     name: Frontend
     runs-on: ubuntu-24.04

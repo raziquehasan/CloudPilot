@@ -315,6 +315,42 @@ export interface StreamLogsRequest {
 }
 
 // ==================================================
+// Hosting peer inspection
+// ==================================================
+
+/**
+ * Verified upstream endpoint for the hosting gateway.
+ *
+ * `address`/`port` must be a TCP endpoint that the
+ * control-plane gateway can reach directly and that is
+ * bound to the verified container identity — never a
+ * caller- or tenant-supplied destination.
+ */
+export interface HostingPeerEndpoint {
+  address: string;
+  port: number;
+  startedAt: string;
+  endpointId: string;
+}
+
+export interface InspectHostingPeerInput {
+  /** Immutable container identifier. */
+  id: string;
+  /** Required ownership labels. */
+  labels: Record<string, string>;
+  /** Expected immutable image identity. */
+  imageId: string;
+  /** Application container port. */
+  containerPort: number;
+  /** Recorded bind host for the runtime instance. */
+  bindHost: string;
+  /** Recorded published host port. */
+  hostPort: number;
+  /** Expected managed network name. */
+  networkName: string;
+}
+
+// ==================================================
 // Executor contract
 // ==================================================
 
@@ -423,6 +459,22 @@ export interface RuntimeExecutor {
     target: { imageId: string; host: string; hostPort: number; containerPort: number; startedAt: string },
     timeoutMs: number, signal: AbortSignal,
   ): Promise<void>;
+
+  /**
+   * Resolve the verified upstream endpoint for public
+   * hosting traffic.
+   *
+   * Implementations must re-inspect the immutable
+   * container, verify ownership labels, image identity,
+   * running state and the recorded port, and return null
+   * on any mismatch. Executors that cannot expose a
+   * verified endpoint omit this method; hosting then
+   * fails closed.
+   */
+  inspectHostingPeer?(
+    input: InspectHostingPeerInput,
+    signal: AbortSignal,
+  ): Promise<HostingPeerEndpoint | null>;
 
   /**
    * Remove a managed container. Scoped to a single name.

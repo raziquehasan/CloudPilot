@@ -119,6 +119,25 @@ function isLoopbackHost(
   );
 }
 
+/**
+ * A probe target is allowed when it is a numeric
+ * loopback address or exactly matches the operator-
+ * configured trusted execution host. The remote host
+ * is supplied by the caller from validated configuration
+ * only — never from tenant or runtime-reported data.
+ */
+function isAllowedProbeTarget(
+  host: unknown,
+  trustedRemoteHost?: string | null,
+): host is string {
+  return (
+    isLoopbackHost(host) ||
+    (typeof trustedRemoteHost === "string" &&
+      trustedRemoteHost.length > 0 &&
+      host === trustedRemoteHost)
+  );
+}
+
 // ==================================================
 // Port validation
 // ==================================================
@@ -207,6 +226,7 @@ function resolveReadinessPath(
  */
 export function buildReadinessUrl(
   target: ReadinessTarget,
+  trustedRemoteHost?: string | null,
 ): string {
   // --------------------------------------------------
   // Validate target shape
@@ -231,9 +251,9 @@ export function buildReadinessUrl(
   // Validate loopback host
   // --------------------------------------------------
 
-  if (!isLoopbackHost(host)) {
+  if (!isAllowedProbeTarget(host, trustedRemoteHost)) {
     throw invalid(
-      "Readiness checks must target a numeric loopback address.",
+      "Readiness checks must target a numeric loopback address or the configured execution host.",
     );
   }
 
@@ -340,13 +360,14 @@ export function probeTcp(
   port: number,
   timeoutMs: number,
   signal?: AbortSignal,
+  trustedRemoteHost?: string | null,
 ): Promise<boolean> {
   // --------------------------------------------------
   // Validate probe configuration
   // --------------------------------------------------
 
   if (
-    !isLoopbackHost(host) ||
+    !isAllowedProbeTarget(host, trustedRemoteHost) ||
     !isValidPort(port) ||
     !isValidTimeout(timeoutMs)
   ) {

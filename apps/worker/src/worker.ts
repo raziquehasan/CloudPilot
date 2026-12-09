@@ -1886,15 +1886,26 @@ async function start(): Promise<void> {
 
   const hostingConfig = readHostingConfig(process.env);
   if (hostingConfig && !shuttingDown) {
-    if (!runtimeExecutor || !(runtimeExecutor instanceof DockerRuntimeExecutor) ||
-        !runtimeWorker || !workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY ||
-        !workerEnv.BUILD_TRUSTED_LOCAL_ONLY ||
+    // The hosting gateway is executor-neutral: any runtime
+    // executor that can resolve a verified hosting peer is
+    // eligible. Local Docker keeps the trusted-local policy;
+    // isolated execution additionally requires the isolated
+    // build executor so images are built on the same backend
+    // whose registry owns them.
+    const hostingExecutor = runtimeExecutor &&
+      typeof runtimeExecutor.inspectHostingPeer === "function"
+      ? runtimeExecutor
+      : null;
+    const hostingPolicyAllowed = workerEnv.RUNTIME_EXECUTOR === "isolated"
+      ? workerEnv.BUILD_EXECUTOR === "isolated"
+      : workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY && workerEnv.BUILD_TRUSTED_LOCAL_ONLY;
+    if (!hostingExecutor || !runtimeWorker || !hostingPolicyAllowed ||
         [...hostingConfig.approvals.values()].some(({ repository }) =>
           !workerEnv.BUILD_TRUSTED_REPOSITORIES.some(value => value.toLowerCase() === repository))) {
-      throw new Error("Public hosting requires an approved trusted-local runtime and build policy");
+      throw new Error("Public hosting requires an approved trusted runtime and build policy");
     }
-    hostingGateway = await startHostingGateway(hostingConfig, runtimeExecutor);
-    const hostExecutor = runtimeExecutor;
+    hostingGateway = await startHostingGateway(hostingConfig, hostingExecutor);
+    const hostExecutor = hostingExecutor;
     hostingTask = (async () => {
       const signal = shutdownController.signal;
       while (!signal.aborted) {

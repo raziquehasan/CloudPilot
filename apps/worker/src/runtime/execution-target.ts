@@ -1,0 +1,101 @@
+/**
+ * CloudPilot — Trusted Execution Target Resolution
+ *
+ * Single source of truth for the host that published
+ * tenant application ports are reachable on, and for the
+ * allowed host-port range on that host.
+ *
+ * Local Docker mode keeps the existing loopback-only
+ * contract: RUNTIME_BIND_HOST is validated to a loopback
+ * address and probes can only target loopback.
+ *
+ * Isolated mode derives the execution host exclusively
+ * from operator configuration (ISOLATED_RUNTIME_HOST),
+ * never from tenant data, repository configuration,
+ * container labels or backend response fields. The host
+ * must be an RFC1918 IPv4 literal enforced by env
+ * validation, which excludes loopback, link-local
+ * metadata endpoints (169.254.0.0/16) and public
+ * addresses.
+ */
+
+import { RuntimeDeploymentError } from "@cloudpilot/queue";
+
+import { workerEnv } from "../config/env.js";
+
+export function isIsolatedRuntimeExecutor(): boolean {
+  return workerEnv.RUNTIME_EXECUTOR === "isolated";
+}
+
+/**
+ * Host address recorded as hostBindingAddress and used as
+ * the bind hint for container creation. Loopback for local
+ * Docker; the configured execution host for isolated.
+ */
+export function runtimeBindHost(): string {
+  if (isIsolatedRuntimeExecutor()) {
+    return workerEnv.ISOLATED_RUNTIME_HOST ?? "";
+  }
+  return workerEnv.RUNTIME_BIND_HOST;
+}
+
+/**
+ * Non-loopback host that health/readiness probes may
+ * target in addition to loopback. Null in local mode.
+ */
+export function runtimeRemoteProbeHost(): string | null {
+  if (!isIsolatedRuntimeExecutor()) {
+    return null;
+  }
+  return workerEnv.ISOLATED_RUNTIME_HOST ?? null;
+}
+
+/**
+ * hostBindingAddress values eligible for health-monitor
+ * SQL discovery: loopback always, plus the configured
+ * execution host in isolated mode.
+ */
+export function healthProbeBindHosts(): string[] {
+  const hosts = ["127.0.0.1", "::1"];
+  const remote = runtimeRemoteProbeHost();
+  if (remote !== null) {
+    hosts.push(remote);
+  }
+  return hosts;
+}
+
+/**
+ * Whether a host port is inside the allowed range for
+ * the active executor. Local Docker accepts any valid
+ * port; isolated mode enforces the configured range.
+ */
+export function isRuntimeHostPortAllowed(port: number): boolean {
+  if (!isIsolatedRuntimeExecutor()) {
+    return Number.isInteger(port) && port >= 1 && port <= 65_535;
+  }
+  return (
+    Number.isInteger(port) &&
+    port >= workerEnv.ISOLATED_RUNTIME_PORT_MIN &&
+    port <= workerEnv.ISOLATED_RUNTIME_PORT_MAX
+  );
+}
+
+/**
+ * Verify a runtime-assigned host port is inside the
+ * configured isolated execution range. Always passes in
+ * local Docker mode (loopback ephemeral ports are not
+ * ingress-restricted).
+ */
+export function assertRuntimeHostPort(
+  port: number,
+): void {
+  if (
+    isIsolatedRuntimeExecutor() &&
+    !isRuntimeHostPortAllowed(port)
+  ) {
+    throw new RuntimeDeploymentError(
+      "PORT_ALLOCATION_FAILED",
+      "The runtime host port is outside the configured isolated execution range.",
+    );
+  }
+}

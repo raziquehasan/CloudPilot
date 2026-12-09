@@ -401,3 +401,93 @@ viability**, not production isolation.
   generalized to strict canonical-name handling so the
   worker's namespaced tags verify; all other logic is
   byte-identical.
+
+## 11. Release packaging and control-plane integration
+
+### Packaging
+
+- The runtime image packages the three Python verifiers
+  explicitly (`COPY --from=build ... src/*.py`) at
+  `/app/apps/isolated-backend/src/` — the path resolved by
+  `new URL("../src/verify-image-archive.py", import.meta.url)`
+  from `apps/isolated-backend/dist/`. A build-time assertion
+  running as the `node` user fails the image build if any
+  verifier is absent, empty or unreadable, and verifies
+  `python3` is executable.
+- `npm run test:packaging -w @cloudpilot/isolated-backend`
+  builds the image and asserts presence, non-empty content,
+  readability as uid 1000 and SHA256 equality with the
+  committed sources. It runs in CI (`isolated-backend` job).
+- A fresh build from this Dockerfile already contained the
+  verifiers; the EC2 image missing them was built from
+  inputs that predated or excluded `src/*.py` (exact build
+  provenance not captured). The explicit COPYs plus the
+  assertion make any recurrence a loud build failure rather
+  than a runtime `ENOENT`.
+
+### Control-plane variables (worker)
+
+| Variable | Purpose |
+|---|---|
+| `BUILD_EXECUTOR=isolated` | Route builds to the isolated backend |
+| `ISOLATED_BUILD_BACKEND_URL` / `ISOLATED_BUILD_BACKEND_TOKEN` | Build-scoped API endpoint + bearer token |
+| `RUNTIME_EXECUTOR=isolated` | Route container lifecycle to the isolated backend |
+| `ISOLATED_RUNTIME_BACKEND_URL` / `ISOLATED_RUNTIME_BACKEND_TOKEN` | Runtime-scoped API endpoint + bearer token |
+| `ISOLATED_BACKEND_ID` | Expected `backendId` advertised by `/healthz` |
+| `ISOLATED_BACKEND_TIMEOUT_MS` / `ISOLATED_BACKEND_PROBE_TTL_MS` | Request timeout / capability probe cache TTL |
+
+The API service needs no executor variables — it only
+enqueues jobs; executor selection is worker-side. Redis
+queue contracts are unchanged.
+
+### Remote execution integration (implemented)
+
+- `ISOLATED_RUNTIME_HOST` (new, required when
+  `RUNTIME_EXECUTOR=isolated`) is the RFC1918 IPv4 address
+  of the dedicated execution host. It is the only source of
+  the remote endpoint — never tenant data, repository
+  configuration, labels or backend response fields.
+  Loopback, link-local/metadata (169.254.0.0/16) and public
+  addresses are rejected by env validation.
+- `ISOLATED_RUNTIME_PORT_MIN`/`MAX` (defaults 20000/60999,
+  matching the Terraform tenant-port ingress range) bound
+  every persisted `hostPort`: deploy inspection, explicit
+  port requests, lifecycle restarts and hosting peer
+  resolution all fail closed outside the range. Docker
+  dynamic allocation (`hostPort=0`) is verified after
+  inspect — it is never assumed to satisfy the range.
+- Health monitoring, readiness probes and auto-recovery
+  discovery accept the configured execution host in
+  addition to loopback; local Docker mode remains
+  loopback-only. Probes re-inspect the container after
+  start/restart so changed published ports are picked up.
+- The hosting gateway is executor-neutral:
+  `RuntimeExecutor.inspectHostingPeer` resolves a verified
+  `{address, port, startedAt, endpointId}` endpoint. For
+  isolated runtimes this is the published host port on
+  `ISOLATED_RUNTIME_HOST`, pinned by ownership labels,
+  immutable image ID, running state and recorded port.
+  Stopped, deleted, restarted or port-changed containers
+  fail verification and routes re-provision safely.
+- `worker.ts` admits the hosting gateway for any executor
+  implementing `inspectHostingPeer`; isolated mode
+  additionally requires `BUILD_EXECUTOR=isolated` so images
+  are built on the same backend whose registry owns them.
+  Repository approvals (`WORKLOAD_APPROVED_PROJECTS` ⊆
+  `BUILD_TRUSTED_REPOSITORIES`) are unchanged.
+
+### Remaining deployment gates (infrastructure, not code)
+
+1. **Backend reachability**: the candidate backend binds
+   `127.0.0.1:18094` on the execution host. Bind it to the
+   private address (or `0.0.0.0` behind the security
+   group) and open the backend port from the control-plane
+   SG only. Tenant app ports 20000–60999 are already
+   permitted by the Terraform SG.
+2. **Credential transport**: bearer tokens must traverse
+   the private network over an authenticated encrypted
+   channel (TLS or an SSH/WireGuard tunnel); plain HTTP on
+   the VPC is not acceptable for production tokens.
+3. Live end-to-end validation (real BuildKit build, gVisor
+   run, health probe, gateway route, public HTTPS) remains
+   a staging acceptance gate — unit tests use fakes.

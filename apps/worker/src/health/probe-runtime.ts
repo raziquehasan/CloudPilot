@@ -3,6 +3,7 @@ import type { HealthProbeStatus, HealthScope } from "@cloudpilot/database";
 import type { HealthCheckFailure } from "./health-state.js";
 import type { ContainerInspection, RuntimeExecutor } from "../runtime/runtime-executor.js";
 import { defaultHealthPath, isHealthBinding, isHealthPath, probeHttpHealth } from "./http-health.js";
+import { runtimeRemoteProbeHost } from "../runtime/execution-target.js";
 
 export interface HealthRuntime {
   runtimeAttempt: number;
@@ -47,7 +48,9 @@ export async function probeRuntime(
   path = defaultHealthPath, signal?: AbortSignal,
   onDockerError?: (phase: "initial_inspection" | "revalidation") => void,
 ): Promise<RuntimeHealthObservation | null> {
-  if (!isHealthBinding(runtime.host, runtime.port) || !isHealthBinding(runtime.host, runtime.containerPort) ||
+  const remoteHost = runtimeRemoteProbeHost();
+  if (!isHealthBinding(runtime.host, runtime.port, remoteHost) ||
+    !isHealthBinding(runtime.host, runtime.containerPort, remoteHost) ||
     !/^[a-f0-9]{64}$/.test(runtime.containerId) || !/^sha256:[a-f0-9]{64}$/.test(runtime.imageId) ||
     !isHealthPath(path)) {
     throw new RangeError("Invalid managed runtime health target");
@@ -79,7 +82,8 @@ export async function probeRuntime(
     return { ...result, failureReason: "CONTAINER_IDENTITY_MISMATCH" };
   }
 
-  const http = await probeHttpHealth(runtime.host, runtime.port, path, signal);
+  const http = await probeHttpHealth(runtime.host, runtime.port, path, signal,
+    undefined, remoteHost);
   if (!http) return null;
   try {
     const after = await inspectHealthRuntime(scope, runtime, inspect, signal);

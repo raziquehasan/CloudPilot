@@ -49,11 +49,17 @@ import type {
   ContainerState,
   CreateContainerRequest,
   CreatedContainer,
+  HostingPeerEndpoint,
   ImageVerification,
+  InspectHostingPeerInput,
   RuntimeCapabilities,
   RuntimeExecutor,
   StreamLogsRequest,
 } from "./runtime-executor.js";
+import {
+  isRuntimeHostPortAllowed,
+  runtimeRemoteProbeHost,
+} from "./execution-target.js";
 import {
   IsolatedBackendError,
   isolatedBackendRequest,
@@ -589,6 +595,68 @@ export class IsolatedRuntimeExecutor implements RuntimeExecutor {
       request.signal.removeEventListener("abort", onAbort);
       reader.releaseLock();
       reader.cancel().catch(() => undefined);
+    }
+  }
+
+  /**
+   * Resolve the verified public-hosting upstream for a
+   * managed container on the dedicated execution host.
+   *
+   * Tenant application ports are published on the
+   * configured execution host (operator configuration
+   * only). The peer is the published host port on that
+   * host — container bridge addresses are not reachable
+   * across hosts. Returns null on any identity,
+   * ownership, state or port mismatch (fail closed).
+   */
+  async inspectHostingPeer(
+    input: InspectHostingPeerInput,
+    signal: AbortSignal,
+  ): Promise<HostingPeerEndpoint | null> {
+    const host = runtimeRemoteProbeHost();
+
+    if (
+      host === null ||
+      input.bindHost !== host ||
+      !isRuntimeHostPortAllowed(input.hostPort) ||
+      input.hostPort < 1 ||
+      input.hostPort > 65_535
+    ) {
+      return null;
+    }
+
+    try {
+      const response = await isolatedBackendRequest(
+        "runtime",
+        "GET",
+        `/v1/containers/${pathSegment(input.id)}`,
+        { signal },
+      );
+
+      const parsed = await parseJson(response, inspectionSchema);
+
+      if (
+        !parsed ||
+        !parsed.exists ||
+        parsed.containerId !== input.id ||
+        parsed.imageId !== input.imageId ||
+        !parsed.running ||
+        parsed.state !== "running" ||
+        !parsed.startedAt ||
+        parsed.hostPort !== input.hostPort ||
+        !ownershipVerified(parsed.labels, input.labels)
+      ) {
+        return null;
+      }
+
+      return {
+        address: host,
+        port: input.hostPort,
+        startedAt: parsed.startedAt,
+        endpointId: parsed.containerId,
+      };
+    } catch {
+      return null;
     }
   }
 

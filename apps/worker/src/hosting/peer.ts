@@ -2,17 +2,19 @@ import { connect, type Socket } from "node:net";
 import type { HostingRuntime } from "@cloudpilot/database";
 import { buildOwnershipLabels } from "@cloudpilot/queue";
 import { workerEnv } from "../config/env.js";
-import type { DockerRuntimeExecutor } from "../runtime/docker-runtime-client.js";
+import type { RuntimeExecutor } from "../runtime/runtime-executor.js";
 import { generateNetworkName } from "../runtime/runtime-config.js";
 
-export type HostingExecutor = Pick<DockerRuntimeExecutor, "inspectHostingPeer">;
-export type HostingPeer = NonNullable<Awaited<ReturnType<HostingExecutor["inspectHostingPeer"]>>>;
+export type HostingExecutor = Pick<RuntimeExecutor, "inspectHostingPeer">;
+export type HostingPeer = NonNullable<Awaited<ReturnType<NonNullable<HostingExecutor["inspectHostingPeer"]>>>>;
 
 export async function inspectPeer(executor: HostingExecutor, runtime: HostingRuntime, signal: AbortSignal) {
+  const inspect = executor.inspectHostingPeer;
+  if (!inspect) return null;
   const { containerId, imageId, containerPort, hostPort, hostBindingAddress, networkName } = runtime;
   if (!containerId || !imageId || !containerPort || !hostPort || !hostBindingAddress ||
       networkName !== generateNetworkName(workerEnv.RUNTIME_NETWORK_PREFIX, runtime.projectId)) return null;
-  return executor.inspectHostingPeer({
+  return inspect.call(executor, {
     id: containerId, imageId, containerPort, hostPort, bindHost: hostBindingAddress, networkName,
     labels: buildOwnershipLabels({
       workspaceId: runtime.workspaceId, projectId: runtime.projectId, deploymentId: runtime.deploymentId,
