@@ -426,7 +426,7 @@ class ReleaseTests(unittest.TestCase):
         body = SCRIPT.split("check_stage() {", 1)[1].split("\n}\n", 1)[0]
         for label in ("release-git-state", "release-build-artifacts",
                       "release-readiness-runtime", "release-artifact-verification"):
-            self.assertIn(f"step={label}", body)
+            self.assertIn(f"step='{label}'", body)
 
     def test_systemd_gate_waits_for_transient_jobs_and_refuses_a_busy_host(self):
         self.enable_phase6()
