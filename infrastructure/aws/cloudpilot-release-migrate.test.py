@@ -90,6 +90,38 @@ class MigrationGateTests(unittest.TestCase):
                 self.run_phase(action, rows, True)
         self.assertEqual(self.run_phase("settled", expected + ["closed|3", *after[24:]], True), 0)
 
+    def test_phase6_upgrade_baseline_allows_post_hosting_migrations(self):
+        self.target.update(admission_epoch=2, api_db_role="api", worker_db_role="worker")
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = Path(tmp) / "release"
+            shutil.copytree(ROOT / "packages/database/prisma/migrations",
+                            candidate / "packages/database/prisma/migrations")
+            post = candidate / "packages/database/prisma/migrations" / "20261210000000_post_hosting_review"
+            post.mkdir()
+            (post / "migration.sql").write_text("SELECT 1;\n")
+            expected = migrate.expected_ledger(candidate, phase6=True)
+            self.assertEqual(len(expected), len(migrate.expected_ledger(ROOT, phase6=True)) + 1)
+            ledger = expected[:-1]
+            baseline = ledger + ["closed|2", "0", "0", "0", "t", "t", "t"]
+            with (patch.object(migrate, "postgres", return_value=baseline),
+                  patch.object(migrate, "deploy") as deploy,
+                  patch.object(migrate, "grant_hosting_access") as grant):
+                migrate.run("baseline", candidate, Path("fixture.json"), True)
+                deploy.assert_not_called()
+                grant.assert_not_called()
+            with (patch.object(migrate, "postgres", return_value=baseline),
+                  patch.object(migrate, "deploy") as deploy,
+                  patch.object(migrate, "grant_hosting_access") as grant):
+                migrate.run("deploy", candidate, Path("fixture.json"), True)
+                deploy.assert_called_once()
+                grant.assert_called_once()
+            broken = ledger[:5] + ledger[6:]
+            with (patch.object(migrate, "postgres", return_value=broken + baseline[len(ledger):]),
+                  patch.object(migrate, "deploy") as deploy,
+                  self.assertRaisesRegex(migrate.Refusal, "baseline-ledger-mismatch")):
+                migrate.run("deploy", candidate, Path("fixture.json"), True)
+            deploy.assert_not_called()
+
     def test_phase6_upgrade_without_migration_replay(self):
         self.target.update(
             admission_epoch=2,
