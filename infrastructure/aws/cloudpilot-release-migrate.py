@@ -164,11 +164,33 @@ def postgres(target, query):
 def expected_ledger(root, phase6=False):
     migrations = root / "packages/database/prisma/migrations"
     names = sorted(path.name for path in migrations.iterdir() if path.is_dir())
-    tail = PENDING + ((HOSTING_MIGRATION,) if phase6 else ())
-    require(len(names) == (23 if phase6 else 22) and tuple(names[-len(tail):]) == tail
-            and all(re.fullmatch(r"\d{14}_[a-z0-9_]+", name) for name in names), "migration-layout-mismatch")
+    require(all(re.fullmatch(r"\d{14}_[a-z0-9_]+", name) for name in names),
+            "migration-layout-mismatch")
+    if phase6:
+        # Phase 6 upgrades may append migrations after the hosting boundary.
+        # The admission trio and hosting migration must remain contiguous.
+        tail = PENDING + (HOSTING_MIGRATION,)
+        anchors = [index for index in range(len(names) - len(tail) + 1)
+                   if tuple(names[index:index + len(tail)]) == tail]
+        require(len(anchors) == 1, "migration-layout-mismatch")
+    else:
+        require(len(names) == 22 and tuple(names[-len(PENDING):]) == PENDING,
+                "migration-layout-mismatch")
     return [f"{name}|{hashlib.sha256((migrations / name / 'migration.sql').read_bytes()).hexdigest()}|finished"
             for name in names]
+
+
+def ledger_finished(rows, expected, reason):
+    accepted = {tuple(row.split("|")[:2]) for row in expected}
+    finished = set()
+    for row in rows:
+        parts = row.split("|")
+        require(len(parts) == 3 and tuple(parts[:2]) in accepted, reason)
+        require(parts[2] in {"finished", "rolled-back"}, reason)
+        if parts[2] == "finished":
+            require(parts[0] not in finished, reason)
+            finished.add(parts[0])
+    return finished
 
 
 def check_ledger(rows, expected, reason):
@@ -226,29 +248,30 @@ def run(action, root, config_path, phase6=False):
     target, actor = config(config_path, phase6)
     expected = expected_ledger(root, phase6)
     if action in ("baseline", "deploy"):
-        baseline = expected[:-1] if phase6 else expected[:19]
         rows = postgres(target, LEDGER + (SETTLED + HOSTING_BASELINE if phase6 else ""))
         if phase6:
             ledger = rows[:-7]
+            finished = ledger_finished(ledger, expected, "baseline-ledger-mismatch")
+            names = [row.split("|")[0] for row in expected]
 
             # Verify already-applied Phase 6 migrations without replay.
-            hosting_recorded = any(
-                row.split("|", 1)[0] == HOSTING_MIGRATION
-                for row in ledger
-            )
-
-            if hosting_recorded:
-                check_ledger(ledger, expected, "target-ledger-mismatch")
+            if finished == set(names):
                 run("closed", root, config_path, phase6=True)
                 return
 
-            check_ledger(ledger, baseline, "baseline-ledger-mismatch")
+            # Upgrades may carry migrations appended after the hosting
+            # boundary; only those and an unapplied hosting migration are
+            # pending. Everything before them must already be finished.
+            pending = set(names[names.index(HOSTING_MIGRATION) + 1:])
+            if HOSTING_MIGRATION not in finished:
+                pending.add(HOSTING_MIGRATION)
+            require(finished == set(names) - pending, "baseline-ledger-mismatch")
             require(rows[-7:-2] == [f"closed|{target['admission_epoch']}", "0", "0", "0", "t"],
                     "baseline-state-mismatch")
             require(rows[-2] == "t", "migration-executor-does-not-own-github-installations")
             require(rows[-1] == "t", "migration-executor-missing-ddl-privileges")
         else:
-            check_ledger(rows, baseline, "baseline-ledger-mismatch")
+            check_ledger(rows, expected[:19], "baseline-ledger-mismatch")
         if action == "deploy":
             deploy(root, target, actor)
             if phase6:

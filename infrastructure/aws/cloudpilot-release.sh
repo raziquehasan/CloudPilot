@@ -86,6 +86,7 @@ ask() {
 check_evidence() {
   local phase=$1 directory gate max_age reference='' binding='' scope
   local -a gates
+  step='evidence-directory'
   directory=$(evidence_directory) || fail
   case $phase in
     release)
@@ -98,7 +99,7 @@ check_evidence() {
       ;;
     *) fail ;;
   esac
-  step="evidence-directory"
+  step="evidence-$phase-directory"
   [[ -d $directory && ! -L $directory && $(stat -c "%u:%a" "$directory") == 0:700 ]] || fail
   if [[ $phase6 == yes && $mode =~ ^(recover-migration|resume|rollback)$ ]]; then
     step='evidence-recovery-scope'
@@ -527,12 +528,14 @@ for pid in set(pids):
 
 check_stage() {
   local status file index_flags
+  step=release-git-state
   [[ $(git_read "$old" rev-parse --verify HEAD) == "$old_sha" ]] || fail
   [[ $(git_read "$new" rev-parse --verify HEAD) == "$new_sha" ]] || fail
   status=$(git_read "$new" status --porcelain=v1 --untracked-files=no --ignore-submodules=none)
   [[ -z $status ]] || fail
   index_flags=$(git_read "$new" ls-files -v)
   [[ -n $index_flags && ! $index_flags =~ (^|$'\n')([a-z]|S)' ' ]] || fail
+  step=release-build-artifacts
   for file in apps/api/dist/server.js apps/worker/dist/worker.js apps/web/.next/BUILD_ID; do
     [[ -f $new/$file && -s $new/$file ]] || fail
   done
@@ -555,15 +558,19 @@ check_stage() {
          ! -L $new/$file ]] || fail
     done
   fi
+  step=release-readiness-runtime
   [[ -f /usr/local/libexec/cloudpilot/readiness.mjs ]] || fail
   if [[ $phase6 == yes && $old_api_port == 8101 ]]; then
+    step=console-listener-preflight
     verify_console_listener cloudpilot-api.service || fail
     verify_console_listener cloudpilot-web.service || fail
   elif [[ $console == yes ]]; then
     local listeners
+    step=console-port-quiescence
     listeners=$(bounded 5s ss -Hlt '( sport = :3101 or sport = :8101 )') || fail
     [[ -z $listeners ]] || fail
   fi
+  step=release-artifact-verification
   verify_artifacts
 }
 
@@ -1149,13 +1156,16 @@ elif [[ $mode != rollback && $mode != resume ]]; then
   step=release-preconditions
   [[ ! -e $state && ! -L $state ]] || fail
   check_evidence release
+  step=release-authorization
   ask "RELEASE-$release_tag-REVIEWED" 'Confirm the private provenance, configuration, service access and dependency evidence.'
+  step=release-stage-verification
   check_stage
   if [[ $phase6 == yes ]]; then
     verify_hosting_edge
     step='phase6-baseline'
     migration baseline || fail
   fi
+  step=previous-override-verification
   for unit in "${units[@]}"; do
     path=$(override "$unit")
     safe_override_dir "${path%/*}" || fail
@@ -1292,6 +1302,7 @@ elif [[ $mode == resume ]]; then
     esac
   done
 
+  step=resume-authorization
   ask "RESUME-$release_tag-VERIFIED" 'Confirm reviewed recovery evidence and continued submission isolation.'
   step='resume-authorized-migration'
   migration closed || fail
@@ -1340,6 +1351,7 @@ elif [[ $mode == resume ]]; then
   no_jobs || fail
   dependencies_unchanged || fail
 
+  step=health-authorization
   ask "HEALTH-$release_tag-VERIFIED" 'Confirm private post-start worker, dependency, flag, firewall and workload evidence.'
 
   for unit in "${units[@]}"; do
@@ -1373,6 +1385,7 @@ else
   [[ -f $state/interruption-started && ! -L $state/interruption-started &&
      $(stat -c "%u:%a" "$state/interruption-started") == 0:600 ]] || fail
   [[ $(git_read "$old" rev-parse --verify HEAD) == "$old_sha" ]] || fail
+  step=rollback-authorization
   ask "ROLLBACK-DRAIN-$release_tag-VERIFIED" 'Confirm ingress remains blocked, workloads are drained, jobs have settled, and the old release is safe to start.'
   ask "ROLLBACK-$release_tag-TO-${old_sha:0:7}" 'Confirm production interruption to restore the existing release.'
   check_state

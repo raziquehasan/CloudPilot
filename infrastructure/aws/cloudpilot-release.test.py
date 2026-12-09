@@ -18,11 +18,12 @@ API, WEB, WORKER = ("cloudpilot-" + role + ".service" for role in ("api", "web",
 FIXTURE = r"""
 ask() {
   if [[ $fault == authorization-denied && ( $1 == RECOVER-MIGRATION-* || $1 == ROTATE-* ) ]]; then fail; fi
+  if [[ $fault == release-authorization-denied && $1 == RELEASE-* ]]; then fail; fi
   if [[ $1 == RESUME-* && $fault == database-changed-after-authorization ]]; then
     touch "$sandbox/database-changed"
   fi
 }
-check_stage() { :; }
+check_stage() { [[ $fault != stage-verification ]] || fail; }
 verify_artifacts() { [[ $fault != invalid-app-signature ]] || fail; }
 verified_recovery_toolkit() {
   [[ $fault != invalid-toolkit-signature ]] || return 1
@@ -410,6 +411,22 @@ class ReleaseTests(unittest.TestCase):
         self.enable_phase6()
         self.release("deploy", "nginx", "workload-nginx-configuration")
         self.assertFalse(self.state.exists())
+
+    def test_post_evidence_failures_report_the_actual_stage(self):
+        # Regression: the last evidence gate used to leave a stale step label,
+        # so approval and stage failures were misreported as
+        # evidence-metadata-firewall.
+        self.enable_phase6()
+        denied = self.release("preflight", "release-authorization-denied", "release-authorization")
+        self.assertNotIn("evidence-metadata-firewall", denied.stderr)
+        staged = self.release("preflight", "stage-verification", "release-stage-verification")
+        self.assertNotIn("evidence-metadata-firewall", staged.stderr)
+
+    def test_check_stage_assigns_a_stage_for_every_check_group(self):
+        body = SCRIPT.split("check_stage() {", 1)[1].split("\n}\n", 1)[0]
+        for label in ("release-git-state", "release-build-artifacts",
+                      "release-readiness-runtime", "release-artifact-verification"):
+            self.assertIn(f"step={label}", body)
 
     def test_systemd_gate_waits_for_transient_jobs_and_refuses_a_busy_host(self):
         self.enable_phase6()
