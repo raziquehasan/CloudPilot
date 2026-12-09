@@ -85,6 +85,52 @@ export function trustedRemoteExecutionAllowed(
   );
 }
 
+export interface IsolatedCapabilityProbe {
+  available: boolean;
+  supportsStrongIsolation?: boolean;
+  supportsResourceLimits?: boolean;
+  supportsNetworkIsolation?: boolean;
+}
+
+export type IsolatedExecutionLevel =
+  | "untrusted"
+  | "trusted"
+  | "none";
+
+/**
+ * Classify a probed isolated backend for heartbeat
+ * reporting and admission decisions.
+ *
+ * "untrusted" requires every isolation capability
+ * verified — the only grade that may run repositories
+ * outside the trusted allowlist. "trusted" requires an
+ * authenticated, resource-limited backend under the
+ * explicit operator policy. Anything else, including an
+ * unreachable or identity-mismatched backend, is "none".
+ */
+export function isolatedExecutionLevel(
+  capabilities: IsolatedCapabilityProbe | null,
+): IsolatedExecutionLevel {
+  if (capabilities?.available !== true) {
+    return "none";
+  }
+  if (
+    capabilities.supportsStrongIsolation === true &&
+    capabilities.supportsResourceLimits === true &&
+    capabilities.supportsNetworkIsolation === true
+  ) {
+    return "untrusted";
+  }
+  if (
+    trustedRemoteExecutionAllowed(
+      capabilities.supportsResourceLimits === true,
+    )
+  ) {
+    return "trusted";
+  }
+  return "none";
+}
+
 /**
  * Whether a host port is inside the allowed range for
  * the active executor. Local Docker accepts any valid

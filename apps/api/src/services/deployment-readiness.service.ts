@@ -193,6 +193,31 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
       worker.capabilities.isolatedRuntime === true,
   );
 
+  // Trusted-remote grade: the isolated backend verified
+  // resource limits under the explicit operator policy but
+  // not strong/network isolation. Only repositories on the
+  // trusted allowlist may use this grade.
+  const trustedIsolatedEligible = deploymentWorkers.some(
+    (worker) =>
+      worker.available &&
+      !worker.draining &&
+      worker.capabilities.deploymentQueue &&
+      worker.capabilities.isolatedTrustedBuild === true &&
+      worker.capabilities.isolatedTrustedRuntime === true,
+  );
+
+  // Whether any available worker executes through the
+  // isolated backend. When true, trusted-allowlist
+  // repositories can no longer fall back to local Docker
+  // and require the trusted-remote grade instead.
+  const isolatedExecutionConfigured = deploymentWorkers.some(
+    (worker) =>
+      worker.available &&
+      !worker.draining &&
+      worker.capabilities.deploymentQueue &&
+      worker.capabilities.isolatedExecutionConfigured === true,
+  );
+
   // ================================================
   // Build configuration
   // ================================================
@@ -263,6 +288,15 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
   // - Build configuration is complete
   // ================================================
 
+  // Execution path eligibility mirrors the worker gates:
+  // untrusted repositories require verified isolated
+  // execution (all three capabilities); trusted-allowlist
+  // repositories require either the trusted-remote grade
+  // or a worker still running the local Docker path.
+  const executionPathEligible = trustedLocalEligible
+    ? trustedIsolatedEligible || !isolatedExecutionConfigured
+    : isolatedExecutionEligible;
+
   const executionAvailable = database.healthy
     && redis.healthy
     && queueAvailable
@@ -270,7 +304,7 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
     && deploymentWorker.available
     && executionCapabilitiesAvailable
     && repositoryAuthorized
-    && (trustedLocalEligible || isolatedExecutionEligible)
+    && executionPathEligible
     && buildConfigSatisfiable;
 
   return {
@@ -295,6 +329,8 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
       authorizationBlocker: repositoryAuthorizationBlocker,
       trustedLocalEligible,
       isolatedExecutionEligible,
+      trustedIsolatedEligible,
+      isolatedExecutionConfigured,
     },
     commitResolution: { available: repositoryConnected && sourceRetrievalAvailable },
     sourceRetrieval: {

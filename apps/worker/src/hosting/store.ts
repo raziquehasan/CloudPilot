@@ -48,7 +48,11 @@ export async function discoverRoutes(config: HostingConfig) {
   const candidates = await prisma.deploymentRuntimeInstance.findMany({
     where: {
       ...hostingRuntimeWhere(new Date()), readyAt: { gte: config.autoPublishSince },
-      projectId: { in: [...config.approvals.keys()] },
+      // Owner-pilot mode restricts discovery to statically
+      // approved projects. Multi-tenant mode scans recent
+      // runtimes and lets approvedHostingRuntime apply the
+      // dynamic GitHub + isolated-execution authorization.
+      ...(config.multiTenant ? {} : { projectId: { in: [...config.approvals.keys()] } }),
       applicationRoutes: { none: { kind: "PREVIEW" } },
       deployment: { status: "RUNNING", project: { repository: { isNot: null } } },
     },
