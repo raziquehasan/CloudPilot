@@ -401,3 +401,65 @@ viability**, not production isolation.
   generalized to strict canonical-name handling so the
   worker's namespaced tags verify; all other logic is
   byte-identical.
+
+## 11. Release packaging and control-plane integration
+
+### Packaging
+
+- The runtime image packages the three Python verifiers
+  explicitly (`COPY --from=build ... src/*.py`) at
+  `/app/apps/isolated-backend/src/` — the path resolved by
+  `new URL("../src/verify-image-archive.py", import.meta.url)`
+  from `apps/isolated-backend/dist/`. A build-time assertion
+  running as the `node` user fails the image build if any
+  verifier is absent, empty or unreadable, and verifies
+  `python3` is executable.
+- `npm run test:packaging -w @cloudpilot/isolated-backend`
+  builds the image and asserts presence, non-empty content,
+  readability as uid 1000 and SHA256 equality with the
+  committed sources. It runs in CI (`isolated-backend` job).
+- A fresh build from this Dockerfile already contained the
+  verifiers; the EC2 image missing them was built from
+  inputs that predated or excluded `src/*.py` (exact build
+  provenance not captured). The explicit COPYs plus the
+  assertion make any recurrence a loud build failure rather
+  than a runtime `ENOENT`.
+
+### Control-plane variables (worker)
+
+| Variable | Purpose |
+|---|---|
+| `BUILD_EXECUTOR=isolated` | Route builds to the isolated backend |
+| `ISOLATED_BUILD_BACKEND_URL` / `ISOLATED_BUILD_BACKEND_TOKEN` | Build-scoped API endpoint + bearer token |
+| `RUNTIME_EXECUTOR=isolated` | Route container lifecycle to the isolated backend |
+| `ISOLATED_RUNTIME_BACKEND_URL` / `ISOLATED_RUNTIME_BACKEND_TOKEN` | Runtime-scoped API endpoint + bearer token |
+| `ISOLATED_BACKEND_ID` | Expected `backendId` advertised by `/healthz` |
+| `ISOLATED_BACKEND_TIMEOUT_MS` / `ISOLATED_BACKEND_PROBE_TTL_MS` | Request timeout / capability probe cache TTL |
+
+The API service needs no executor variables — it only
+enqueues jobs; executor selection is worker-side. Redis
+queue contracts are unchanged.
+
+### Known integration blockers (not yet resolved)
+
+1. **Backend reachability**: the candidate backend binds
+   `127.0.0.1:18094` on the execution host. The worker must
+   reach `http://172.31.14.213:<port>` (or a private DNS
+   name); this requires a backend bind-address change and a
+   security-group rule from the control-plane SG — an
+   infrastructure change outside this patch.
+2. **App ingress/health binding**: the worker stores
+   `hostBindingAddress = RUNTIME_BIND_HOST`, which env
+   validation restricts to loopback, and health monitoring
+   (`isHealthBinding`, `runtime-health.ts`,
+   `health-monitor-runtime.ts`, `auto-recovery-candidates.ts`)
+   only probes loopback bindings. Containers published on the
+   execution host are therefore unreachable by worker health
+   probes and the public hosting gateway. The hosting gateway
+   additionally requires `runtimeExecutor instanceof
+   DockerRuntimeExecutor` (`worker.ts`), so website routing
+   for isolated runtimes is not implemented.
+3. **Tenant port exposure**: the backend binds published
+   ports to `HOST_BIND_ADDRESS` (default `0.0.0.0`) on the
+   execution host; the Terraform SG already permits
+   20000–60999 from the control-plane SG.
