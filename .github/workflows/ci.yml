@@ -97,7 +97,7 @@ jobs:
 
       - name: Test runtime lifecycle, readiness, and routing gateway
         working-directory: apps/worker
-        run: node --import tsx --test test/runtime-lifecycle-policy.test.ts test/application-hosting.test.ts
+        run: node --import tsx --test test/runtime-lifecycle-policy.test.ts test/application-hosting.test.ts test/isolated-trusted-execution.test.ts test/isolated-runtime.test.ts
 
       - name: Run hosting API and worker integration against disposable PostgreSQL
         env:

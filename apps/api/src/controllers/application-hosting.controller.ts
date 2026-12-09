@@ -1,7 +1,7 @@
 import { Router, type Request, type Response } from "express";
 import {
   approvedHostingRuntime, clearHostingEvidence, hasCurrentHostingEvidence, hostingHostname,
-  hostingRuntimeInclude, hostingRuntimeSnapshotWhere, hostingTargetMatchesRuntime, hostingUuid,
+  hostingProjectEligible, hostingRuntimeInclude, hostingRuntimeSnapshotWhere, hostingTargetMatchesRuntime, hostingUuid,
   lockHostingProject, MaintenanceAdmissionUnavailable, prisma,
   readHostingConfig, requireMaintenanceAdmission,
 } from "@cloudpilot/database";
@@ -39,7 +39,7 @@ async function readHosting(req: Request, res: Response) {
   const { scope, deploymentId } = contextResult;
   const kind = deploymentId ? "PREVIEW" : "STABLE";
   const ownership = { workspaceId: scope.workspaceId, projectId: scope.projectId };
-  const [route, runtime] = await Promise.all([
+  const [route, runtime, project] = await Promise.all([
     prisma.applicationRoute.findFirst({
       where: { ...ownership, kind, ...(deploymentId ? { deploymentId } : {}) },
       include: { runtime: { include: hostingRuntimeInclude } },
@@ -47,9 +47,18 @@ async function readHosting(req: Request, res: Response) {
     deploymentId ? prisma.deploymentRuntimeInstance.findFirst({
       where: { ...ownership, deploymentId }, include: hostingRuntimeInclude, orderBy: { runtimeAttempt: "desc" },
     }) : null,
+    prisma.project.findFirst({
+      where: { id: scope.projectId, workspaceId: scope.workspaceId },
+      select: {
+        id: true,
+        repository: {
+          select: { provider: true, fullName: true, installation: { select: { status: true } } },
+        },
+      },
+    }),
   ]);
   const config = hostingConfig;
-  const approved = !!config?.approvals.has(scope.projectId);
+  const approved = !!config && !!project && hostingProjectEligible(config, project);
   const isCurrent = async (value: NonNullable<typeof runtime>) => !!config &&
     approvedHostingRuntime(config, value) &&
     !!await prisma.deploymentRuntimeInstance.findFirst({
@@ -90,11 +99,20 @@ async function requestHosting(req: Request, res: Response, promote: boolean) {
     sendError(res, 403, "FORBIDDEN", "Workspace administrator access is required.");
     return;
   }
-  if (!hostingConfig?.approvals.has(scope.projectId)) {
+  const config = hostingConfig;
+  const project = await prisma.project.findFirst({
+    where: { id: scope.projectId, workspaceId: scope.workspaceId },
+    select: {
+      id: true,
+      repository: {
+        select: { provider: true, fullName: true, installation: { select: { status: true } } },
+      },
+    },
+  });
+  if (!config || !project || !hostingProjectEligible(config, project)) {
     sendError(res, 403, "HOSTING_NOT_APPROVED", "Public hosting is unavailable for this project.");
     return;
   }
-  const config = hostingConfig;
   const ownership = { workspaceId: scope.workspaceId, projectId: scope.projectId };
   try {
     const accepted = await prisma.$transaction(async tx => {

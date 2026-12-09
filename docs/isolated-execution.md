@@ -474,7 +474,70 @@ queue contracts are unchanged.
   additionally requires `BUILD_EXECUTOR=isolated` so images
   are built on the same backend whose registry owns them.
   Repository approvals (`WORKLOAD_APPROVED_PROJECTS` ⊆
-  `BUILD_TRUSTED_REPOSITORIES`) are unchanged.
+  `BUILD_TRUSTED_REPOSITORIES`) are unchanged in
+  owner-pilot mode.
+
+### Multi-tenant hosting mode (disabled by default)
+
+`WORKLOAD_MULTI_TENANT_ENABLED=true` switches public
+hosting from the static owner-pilot allowlist to dynamic
+per-project authorization:
+
+- **Eligibility** (`approvedHostingRuntime` /
+  `hostingProjectEligible` in
+  `packages/database/src/application-hosting.ts`): the
+  project repository must be GitHub-connected through an
+  ACTIVE installation, the source preparation must be READY
+  with a resolved commit matching the deployment commit and
+  the succeeded build's immutable `sha256:` image ID, and
+  the runtime's `hostBindingAddress` must be a non-loopback
+  RFC1918 address — proof the container executed on the
+  dedicated isolated backend, never local Docker.
+- **Worker admission**: the hosting gateway starts only
+  when both executors are `isolated` and probe
+  untrusted-grade capabilities (strong isolation +
+  resource limits + network isolation all verified).
+  Trusted-grade or unavailable backends fail closed.
+- **API consistency**: readiness reports
+  `isolatedExecutionEligible` (untrusted grade) and
+  `trustedIsolatedEligible` (operator-policy grade)
+  separately; `executionAvailable` requires the grade
+  matching the repository's trust class. The hosting
+  controller gates publish/promote on
+  `hostingProjectEligible` and re-verifies the runtime via
+  `approvedHostingRuntime` inside the transaction.
+- **Unchanged invariants**: immutable commit/image
+  identity, runtime ownership labels, generation and
+  revision fencing, probe-token leases, endpoint
+  re-verification before every proxied request, HTTPS +
+  private-readiness probes, route withdrawal on runtime
+  stop, failed-replacement protection, stable-promotion
+  epochs, preview retention (5 per project / 7 days) and
+  audit records all apply identically to multi-tenant
+  routes. Local Docker behavior and owner-pilot approvals
+  are preserved.
+
+**Infrastructure gates that must be verified before
+enabling `WORKLOAD_MULTI_TENANT_ENABLED` in production:**
+
+1. The isolated backend must truthfully attest strong
+   isolation (e.g. gVisor `--runtime=runsc` enforcement),
+   resource limits and network isolation — the worker
+   refuses to start the gateway otherwise. Do not
+   falsify capability reporting.
+2. Backend API bound to the private address with the
+   security group restricted to the control plane; bearer
+   tokens over TLS or an encrypted tunnel.
+3. `WORKLOAD_DOMAIN` wildcard DNS + edge Nginx + ACME
+   certificate coverage for `*.<domain>` verified.
+4. Per-tenant quotas/rate limits reviewed for public
+   multi-tenant exposure (API rate limiting, preview
+   retention, connection caps in the gateway).
+5. Staging acceptance: two workspaces, public + private
+   repos, cross-tenant denial, revoked-installation
+   denial, capability-degradation fail-closed, foreign
+   container/image rejection, failed-redeploy preservation,
+   route withdrawal on stop.
 
 ### Remaining deployment gates (infrastructure, not code)
 

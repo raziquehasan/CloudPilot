@@ -39,7 +39,7 @@ import {
 } from "./processors/runtime.processor.js";
 import { reconcileRuntimeState } from "./runtime/runtime-reconciliation.js";
 import { runtimeReconciliationStore } from "./runtime/runtime-reconciliation-store.js";
-import { runtimeBindHost } from "./runtime/execution-target.js";
+import { isolatedExecutionLevel, runtimeBindHost } from "./runtime/execution-target.js";
 
 import {
   BuildKitExecutor,
@@ -1239,12 +1239,17 @@ async function publishHeartbeat(
     workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY &&
     healthMonitor !== null;
 
-  // Isolated execution capabilities are only reported
-  // after the configured executor verifies the remote
-  // backend's strong-isolation guarantees. Probes are
-  // cached by the backend client.
+  // Isolated execution capabilities are graded by the
+  // probed backend: "untrusted" requires strong,
+  // resource-limit and network isolation all verified;
+  // "trusted" requires resource limits plus the explicit
+  // operator policy. Probes are cached by the backend
+  // client; an unreachable or identity-mismatched backend
+  // reports "none".
   let isolatedBuild = false;
   let isolatedRuntime = false;
+  let isolatedTrustedBuild = false;
+  let isolatedTrustedRuntime = false;
 
   if (isDeploymentWorker) {
     if (
@@ -1252,12 +1257,14 @@ async function publishHeartbeat(
       workerEnv.BUILD_EXECUTOR === "isolated"
     ) {
       try {
-        const capabilities = await buildExecutor.probe();
-        isolatedBuild =
-          capabilities.available &&
-          capabilities.supportsStrongIsolation === true;
+        const level = isolatedExecutionLevel(
+          await buildExecutor.probe(),
+        );
+        isolatedBuild = level === "untrusted";
+        isolatedTrustedBuild = level !== "none";
       } catch {
         isolatedBuild = false;
+        isolatedTrustedBuild = false;
       }
     }
 
@@ -1266,13 +1273,14 @@ async function publishHeartbeat(
       workerEnv.RUNTIME_EXECUTOR === "isolated"
     ) {
       try {
-        const capabilities =
-          await runtimeExecutor.probe();
-        isolatedRuntime =
-          capabilities.available &&
-          capabilities.supportsStrongIsolation === true;
+        const level = isolatedExecutionLevel(
+          await runtimeExecutor.probe(),
+        );
+        isolatedRuntime = level === "untrusted";
+        isolatedTrustedRuntime = level !== "none";
       } catch {
         isolatedRuntime = false;
+        isolatedTrustedRuntime = false;
       }
     }
   }
@@ -1328,6 +1336,17 @@ async function publishHeartbeat(
 
           isolatedRuntime:
             isDeploymentWorker && isolatedRuntime,
+
+          isolatedTrustedBuild:
+            isDeploymentWorker && isolatedTrustedBuild,
+
+          isolatedTrustedRuntime:
+            isDeploymentWorker && isolatedTrustedRuntime,
+
+          isolatedExecutionConfigured:
+            isDeploymentWorker &&
+            (workerEnv.BUILD_EXECUTOR === "isolated" ||
+              workerEnv.RUNTIME_EXECUTOR === "isolated"),
 
           // Phase 5.7.8 health-monitoring observability.
           healthMonitoring,
@@ -1901,9 +1920,31 @@ async function start(): Promise<void> {
     const hostingPolicyAllowed = workerEnv.RUNTIME_EXECUTOR === "isolated"
       ? workerEnv.BUILD_EXECUTOR === "isolated"
       : workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY && workerEnv.BUILD_TRUSTED_LOCAL_ONLY;
-    if (!hostingExecutor || !runtimeWorker || !hostingPolicyAllowed ||
-        [...hostingConfig.approvals.values()].some(({ repository }) =>
-          !workerEnv.BUILD_TRUSTED_REPOSITORIES.some(value => value.toLowerCase() === repository))) {
+    if (!hostingExecutor || !runtimeWorker || !hostingPolicyAllowed) {
+      throw new Error("Public hosting requires an approved trusted runtime and build policy");
+    }
+    if (hostingConfig.multiTenant) {
+      // Multi-tenant publishing exposes untrusted workloads,
+      // so it is admitted only when BOTH executors probe an
+      // isolated backend with every isolation capability
+      // verified. Trusted-grade or unavailable backends fail
+      // closed; static owner-pilot approvals do not lower
+      // this bar in multi-tenant mode.
+      if (workerEnv.RUNTIME_EXECUTOR !== "isolated" ||
+          workerEnv.BUILD_EXECUTOR !== "isolated" ||
+          !buildExecutor) {
+        throw new Error("Multi-tenant hosting requires the isolated build and runtime executors");
+      }
+      const [buildLevel, runtimeLevel] = await Promise.all([
+        buildExecutor.probe().then(isolatedExecutionLevel).catch(() => "none" as const),
+        hostingExecutor.probe().then(isolatedExecutionLevel).catch(() => "none" as const),
+      ]);
+      if (buildLevel !== "untrusted" || runtimeLevel !== "untrusted") {
+        throw new Error("Multi-tenant hosting requires verified isolated execution capabilities");
+      }
+    } else if (
+      [...hostingConfig.approvals.values()].some(({ repository }) =>
+        !workerEnv.BUILD_TRUSTED_REPOSITORIES.some(value => value.toLowerCase() === repository))) {
       throw new Error("Public hosting requires an approved trusted runtime and build policy");
     }
     hostingGateway = await startHostingGateway(hostingConfig, hostingExecutor);

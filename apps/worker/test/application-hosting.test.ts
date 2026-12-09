@@ -193,3 +193,151 @@ test("streams the first chunk, upgrades WebSockets, and fails closed when the ru
   });
   assert.equal(response, 502);
 });
+
+// ==================================================
+// Multi-tenant hosting mode
+// ==================================================
+
+import {
+  approvedHostingRuntime, hostingProjectEligible,
+  type HostingRuntime,
+} from "../../../packages/database/src/application-hosting.js";
+
+const mtProjectId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+const mtImageId = "sha256:" + "e".repeat(64);
+const mtCommit = "f".repeat(40);
+
+function fakeRuntime(overrides: {
+  bindHost?: string | null;
+  provider?: string;
+  installationStatus?: string | null;
+  repositoryFullName?: string | null;
+  preparationName?: string | null;
+  preparationStatus?: string;
+  commitSha?: string | null;
+  buildStatus?: string;
+  imageId?: string | null;
+  buildImageId?: string | null;
+} = {}): HostingRuntime {
+  const repositoryFullName = overrides.repositoryFullName === undefined ? "tenant/app" : overrides.repositoryFullName;
+  return {
+    projectId: mtProjectId,
+    hostBindingAddress: overrides.bindHost === undefined ? "172.31.14.213" : overrides.bindHost,
+    imageId: overrides.imageId === undefined ? mtImageId : overrides.imageId,
+    build: {
+      status: overrides.buildStatus ?? "SUCCEEDED",
+      imageId: overrides.buildImageId === undefined ? mtImageId : overrides.buildImageId,
+      resolvedCommitSha: mtCommit,
+    },
+    deployment: {
+      status: "RUNNING",
+      createdAt: new Date(),
+      environment: "production",
+      commitSha: overrides.commitSha === undefined ? mtCommit : overrides.commitSha,
+      sourcePreparation: {
+        repositoryFullName: overrides.preparationName === undefined ? repositoryFullName : overrides.preparationName,
+        resolvedCommitSha: mtCommit,
+        status: overrides.preparationStatus ?? "READY",
+      },
+      project: {
+        slug: "app",
+        repository: {
+          provider: overrides.provider ?? "github",
+          fullName: repositoryFullName,
+          externalId: "4242",
+          installation: overrides.installationStatus === null ? null : { status: overrides.installationStatus ?? "ACTIVE" },
+        },
+      },
+    },
+  } as unknown as HostingRuntime;
+}
+
+test("multi-tenant mode is explicit, default-disabled, and still validates approvals", () => {
+  const base = { ...env, WORKLOAD_APPROVED_PROJECTS: "" };
+  // Empty approvals are rejected without the operator flag.
+  assert.throws(() => readHostingConfig(base));
+  const enabled = readHostingConfig({ ...base, WORKLOAD_MULTI_TENANT_ENABLED: "true" })!;
+  assert.equal(enabled.multiTenant, true);
+  assert.equal(enabled.approvals.size, 0);
+  // Any value other than "true" keeps owner-pilot semantics.
+  const disabled = readHostingConfig({ ...env, WORKLOAD_MULTI_TENANT_ENABLED: "false" })!;
+  assert.equal(disabled.multiTenant, false);
+  assert.equal(disabled.approvals.size, 1);
+  // Invalid approval entries still fail closed in multi-tenant mode.
+  assert.throws(() => readHostingConfig({
+    ...base, WORKLOAD_MULTI_TENANT_ENABLED: "true",
+    WORKLOAD_APPROVED_PROJECTS: mtProjectId + ":bad entry",
+  }));
+});
+
+test("multi-tenant runtime approval requires isolated execution, active GitHub installation and verified identity", () => {
+  const mt = readHostingConfig({
+    ...env, WORKLOAD_APPROVED_PROJECTS: "", WORKLOAD_MULTI_TENANT_ENABLED: "true",
+  })!;
+  const pilot = readHostingConfig(env)!;
+  assert.equal(mt.multiTenant, true);
+
+  // Happy path: private non-loopback bind host + ACTIVE installation + identity chain.
+  assert.equal(approvedHostingRuntime(mt, fakeRuntime()), true);
+
+  // Local Docker bind hosts never qualify for multi-tenant publishing.
+  for (const bindHost of ["127.0.0.1", "::1", "0.0.0.0", "8.8.8.8", "169.254.169.254", null, ""]) {
+    assert.equal(approvedHostingRuntime(mt, fakeRuntime({ bindHost })), false, String(bindHost));
+  }
+
+  // Authorization and identity failures all fail closed.
+  for (const overrides of [
+    { provider: "gitlab" },
+    { installationStatus: "SUSPENDED" },
+    { installationStatus: "REMOVED" },
+    { installationStatus: null },
+    { repositoryFullName: null },
+    { preparationName: "other/repo" },
+    { preparationStatus: "FAILED" },
+    { commitSha: null },
+    { buildStatus: "FAILED" },
+    { imageId: "sha256:" + "0".repeat(64) },
+    { buildImageId: "sha256:" + "0".repeat(64) },
+  ]) {
+    assert.equal(approvedHostingRuntime(mt, fakeRuntime(overrides)), false, JSON.stringify(overrides));
+  }
+
+  // Without the operator flag the same runtime is not approved.
+  assert.equal(approvedHostingRuntime(pilot, fakeRuntime()), false);
+  // And an empty-approval multi-tenant config cannot admit a
+  // loopback-bound runtime even for a formerly approved id.
+  assert.equal(approvedHostingRuntime(mt, fakeRuntime({ bindHost: "127.0.0.1" })), false);
+
+  // Static owner-pilot approvals keep working unchanged in
+  // both modes, including on loopback-bound runtimes, when
+  // the approval entry is present in the config.
+  const mtWithApproval = readHostingConfig({ ...env, WORKLOAD_MULTI_TENANT_ENABLED: "true" })!;
+  const approvedRuntime = fakeRuntime({ bindHost: "127.0.0.1" });
+  approvedRuntime.projectId = projectId;
+  (approvedRuntime.deployment.project.repository as { fullName: string }).fullName = "owner/repo";
+  (approvedRuntime.deployment.project.repository as { externalId: string }).externalId = "42";
+  (approvedRuntime.deployment.sourcePreparation as { repositoryFullName: string }).repositoryFullName = "owner/repo";
+  assert.equal(approvedHostingRuntime(pilot, approvedRuntime), true);
+  assert.equal(approvedHostingRuntime(mtWithApproval, approvedRuntime), true);
+});
+
+test("hostingProjectEligible gates API status and publication consistently", () => {
+  const mt = readHostingConfig({
+    ...env, WORKLOAD_APPROVED_PROJECTS: "", WORKLOAD_MULTI_TENANT_ENABLED: "true",
+  })!;
+  const pilot = readHostingConfig(env)!;
+  const project = (overrides: { provider?: string; installation?: string | null; approved?: boolean } = {}) => ({
+    id: overrides.approved ? projectId : mtProjectId,
+    repository: {
+      provider: overrides.provider ?? "github",
+      fullName: "tenant/app",
+      installation: overrides.installation === null ? null : { status: overrides.installation ?? "ACTIVE" },
+    },
+  });
+  assert.equal(hostingProjectEligible(mt, project()), true);
+  assert.equal(hostingProjectEligible(mt, project({ installation: "SUSPENDED" })), false);
+  assert.equal(hostingProjectEligible(mt, project({ installation: null })), false);
+  assert.equal(hostingProjectEligible(mt, project({ provider: "gitlab" })), false);
+  assert.equal(hostingProjectEligible(pilot, project()), false);
+  assert.equal(hostingProjectEligible(pilot, project({ approved: true })), true);
+});

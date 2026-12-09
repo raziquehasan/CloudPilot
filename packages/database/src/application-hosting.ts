@@ -20,6 +20,16 @@ export interface HostingConfig {
   healthPath: string;
   healthStatus: number | null;
   approvals: ReadonlyMap<string, HostingApproval>;
+  /**
+   * Explicit operator-enabled multi-tenant hosting mode.
+   * When false (default) only projects named in
+   * WORKLOAD_APPROVED_PROJECTS may publish routes (the
+   * owner pilot). When true, any project whose runtime
+   * verifiably executed on the isolated backend and whose
+   * repository passes dynamic GitHub authorization may
+   * publish; static approvals remain honored.
+   */
+  multiTenant: boolean;
 }
 
 export function isPublicEdgeIPv4(value: string): boolean {
@@ -58,6 +68,7 @@ export function readHostingConfig(env: NodeJS.ProcessEnv): HostingConfig | null 
       (healthStatus !== null && (!Number.isInteger(healthStatus) || healthStatus < 200 || healthStatus > 299))) {
     throw new Error("Invalid workload edge, activation timestamp, or HTTP readiness policy");
   }
+  const multiTenant = env.WORKLOAD_MULTI_TENANT_ENABLED === "true";
   const approvals = new Map<string, HostingApproval>();
   for (const entry of (env.WORKLOAD_APPROVED_PROJECTS ?? "").split(",").map(item => item.trim()).filter(Boolean)) {
     const [id, repository, repositoryId, extra] = entry.split(":");
@@ -68,8 +79,14 @@ export function readHostingConfig(env: NodeJS.ProcessEnv): HostingConfig | null 
     }
     approvals.set(id, { repository, repositoryId });
   }
-  if (!approvals.size || approvals.size > 16) throw new Error("The owner pilot requires one to sixteen approved projects");
-  return { domain, edgeIp, autoPublishSince, healthPath, healthStatus, approvals };
+  // Owner-pilot mode requires explicit approvals. Multi-tenant
+  // mode derives authorization dynamically per project, so an
+  // empty approval list is permitted only when the operator
+  // flag is set; static approvals may still be mixed in.
+  if ((!multiTenant && !approvals.size) || approvals.size > 16) {
+    throw new Error("The owner pilot requires one to sixteen approved projects");
+  }
+  return { domain, edgeIp, autoPublishSince, healthPath, healthStatus, approvals, multiTenant };
 }
 
 export function hostingHostname(domain: string, slug: string, projectId: string, deploymentId?: string): string {
@@ -94,7 +111,17 @@ export const hostingRuntimeInclude = {
     select: {
       status: true, createdAt: true, environment: true, commitSha: true,
       sourcePreparation: { select: { repositoryFullName: true, resolvedCommitSha: true, status: true } },
-      project: { select: { slug: true, repository: { select: { provider: true, fullName: true, externalId: true } } } },
+      project: {
+        select: {
+          slug: true,
+          repository: {
+            select: {
+              provider: true, fullName: true, externalId: true,
+              installation: { select: { status: true } },
+            },
+          },
+        },
+      },
     },
   },
 } satisfies Prisma.DeploymentRuntimeInstanceInclude;
@@ -143,16 +170,96 @@ export function hostingRuntimeSnapshotWhere(runtime: HostingRuntime, now = new D
   };
 }
 
+/**
+ * Whether a recorded runtime bind host proves execution on
+ * the dedicated isolated backend. Local Docker runtimes are
+ * always loopback-bound (enforced by worker env validation),
+ * while the isolated executor binds the configured private
+ * execution host. Only RFC1918 non-loopback IPv4 literals
+ * qualify; anything else fails closed.
+ */
+export function isIsolatedExecutionBindHost(address: string | null | undefined): boolean {
+  if (typeof address !== "string") return false;
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u.exec(address);
+  if (!match) return false;
+  const [a, b] = [Number(match[1]), Number(match[2])];
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+function verifiedRuntimeIdentity(runtime: HostingRuntime): boolean {
+  const { sourcePreparation, commitSha } = runtime.deployment;
+  return !!commitSha &&
+    sourcePreparation?.repositoryFullName != null &&
+    sourcePreparation.status === "READY" &&
+    sourcePreparation.resolvedCommitSha === commitSha &&
+    runtime.build.resolvedCommitSha === commitSha &&
+    runtime.build.status === "SUCCEEDED" &&
+    runtime.imageId === runtime.build.imageId &&
+    /^sha256:[a-f0-9]{64}$/u.test(runtime.imageId ?? "");
+}
+
+/**
+ * Multi-tenant hosting eligibility: the runtime must have
+ * executed on the isolated backend (non-loopback private
+ * bind host), the repository must be GitHub-connected
+ * through an ACTIVE installation, and the immutable
+ * commit/image identity chain must verify. This replaces
+ * the static project allowlist only when the operator
+ * enabled WORKLOAD_MULTI_TENANT_ENABLED; it never relaxes
+ * identity, ownership or provenance checks.
+ */
+function multiTenantHostingRuntime(config: HostingConfig, runtime: HostingRuntime): boolean {
+  if (!config.multiTenant || !isIsolatedExecutionBindHost(runtime.hostBindingAddress)) return false;
+  const repository = runtime.deployment.project.repository;
+  const preparation = runtime.deployment.sourcePreparation;
+  return repository?.provider.toLowerCase() === "github" &&
+    !!repository.fullName &&
+    repository.installation?.status === "ACTIVE" &&
+    !!preparation?.repositoryFullName &&
+    preparation.repositoryFullName.toLowerCase() === repository.fullName.toLowerCase() &&
+    verifiedRuntimeIdentity(runtime);
+}
+
 export function approvedHostingRuntime(config: HostingConfig, runtime: HostingRuntime): boolean {
   const approval = config.approvals.get(runtime.projectId);
   const { project, sourcePreparation, commitSha } = runtime.deployment;
-  return !!approval && project.repository?.provider.toLowerCase() === "github" &&
-    project.repository.fullName?.toLowerCase() === approval.repository && project.repository.externalId === approval.repositoryId &&
-    sourcePreparation?.repositoryFullName.toLowerCase() === approval.repository &&
-    sourcePreparation?.status === "READY" && !!commitSha &&
-    sourcePreparation.resolvedCommitSha === commitSha && runtime.build.resolvedCommitSha === commitSha &&
-    runtime.build.status === "SUCCEEDED" && runtime.imageId === runtime.build.imageId &&
-    /^sha256:[a-f0-9]{64}$/u.test(runtime.imageId ?? "");
+  if (approval) {
+    return project.repository?.provider.toLowerCase() === "github" &&
+      project.repository.fullName?.toLowerCase() === approval.repository && project.repository.externalId === approval.repositoryId &&
+      sourcePreparation?.repositoryFullName.toLowerCase() === approval.repository &&
+      sourcePreparation?.status === "READY" && !!commitSha &&
+      sourcePreparation.resolvedCommitSha === commitSha && runtime.build.resolvedCommitSha === commitSha &&
+      runtime.build.status === "SUCCEEDED" && runtime.imageId === runtime.build.imageId &&
+      /^sha256:[a-f0-9]{64}$/u.test(runtime.imageId ?? "");
+  }
+  return multiTenantHostingRuntime(config, runtime);
+}
+
+/**
+ * Project-level hosting eligibility used by the API before
+ * a runtime exists (status display) and before publication
+ * requests. Static approvals always qualify; in multi-tenant
+ * mode a GitHub repository with an ACTIVE installation
+ * qualifies. Runtime-level checks remain enforced by
+ * approvedHostingRuntime at discovery, resolution and
+ * settlement time.
+ */
+export function hostingProjectEligible(
+  config: HostingConfig,
+  project: {
+    id: string;
+    repository: {
+      provider: string;
+      fullName: string | null;
+      installation: { status: string } | null;
+    } | null;
+  },
+): boolean {
+  if (config.approvals.has(project.id)) return true;
+  if (!config.multiTenant) return false;
+  return project.repository?.provider.toLowerCase() === "github" &&
+    !!project.repository.fullName &&
+    project.repository.installation?.status === "ACTIVE";
 }
 
 export function hostingRuntimeWhere(now: Date): Prisma.DeploymentRuntimeInstanceWhereInput {

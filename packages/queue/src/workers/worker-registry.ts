@@ -103,6 +103,23 @@ const workerCapabilitiesSchema = z
 
     isolatedRuntime: z.boolean().optional(),
 
+    // Trusted-remote execution grade: the backend verified
+    // resource limits and the operator enabled the explicit
+    // trusted-execution policy, but strong/network isolation
+    // is not verified. Only repositories on the trusted
+    // allowlist may use this grade; untrusted workloads
+    // require isolatedBuild/isolatedRuntime (all three
+    // capabilities verified).
+    isolatedTrustedBuild: z.boolean().optional(),
+
+    isolatedTrustedRuntime: z.boolean().optional(),
+
+    // Whether this worker is configured to execute through
+    // the isolated backend at all (regardless of current
+    // probe grade). Readers use it to distinguish the
+    // trusted-local Docker path from remote execution.
+    isolatedExecutionConfigured: z.boolean().optional(),
+
     // Phase 5.7.8 reports whether this worker is actively
     // performing deployment health monitoring. Optional for
     // backward compatibility with older workers that do not
