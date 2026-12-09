@@ -17,6 +17,7 @@ usermod -aG docker cloudpilot
 
 # --- Work directories ---
 install -d -o cloudpilot -g cloudpilot -m 0750 /var/lib/cloudpilot-isolated/work
+install -d -o cloudpilot -g cloudpilot -m 0750 /var/lib/cloudpilot-isolated/state
 install -d -o cloudpilot -g cloudpilot -m 0755 /opt/cloudpilot-isolated
 
 # --- Egress hardening ---

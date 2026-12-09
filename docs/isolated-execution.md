@@ -65,8 +65,11 @@ POST /v1/builds                     (build token)
       "imageId","imageDigest","imageSizeBytes","platform"}
      {"type":"error","code","message"}
 
-GET    /v1/images/{ref}             (either token)
-DELETE /v1/images/{ref}             (build token)
+GET    /v1/images/{ref}             (either token; managed only)
+DELETE /v1/images/{ref}             (build token; managed only,
+                                     refused while any container —
+                                     running or stopped — uses the
+                                     image; non-forced, noprune=1)
 
 PUT  /v1/networks/{name}            (runtime token)
 POST /v1/containers                 (runtime token)
@@ -91,15 +94,53 @@ Builds:
   files and dependency caches are stripped from the
   packed context before upload (`PRIVATE_ENTRY` +
   cache-directory policy in `context-tar.ts`).
-- Docker build runs with `rm=1 forcerm=1`, platform pin,
-  validated build-arg keys, and a timeout; the NDJSON
-  stream is bounded per record.
+- Builds execute **exclusively** through the pinned
+  BuildKit client (`buildctl` at
+  `/opt/cloudpilot-secure-builder/v0.35.1/buildctl`)
+  against the dedicated patched BuildKit daemon socket
+  (`/run/cloudpilot-buildkit-patched/buildkitd.sock`) —
+  never the Docker `/build` API and never a fallback
+  runtime. `buildkit-args.ts` validates every argument
+  (absolute paths, `linux/amd64` platform pin, image-tag
+  grammar, Dockerfile path containment, build-arg keys,
+  target grammar) before spawn; there is no shell.
+- The build produces an OCI-layout docker-archive plus a
+  BuildKit metadata file. The archive is verified by the
+  **original EC2 Python verifier** (`verify-image-archive.py`,
+  SHA256-verified evidence): OCI manifest/config/layer
+  digest chain, diff_id verification with per-layer and
+  total decompression limits, entry allow-listing (no
+  symlinks/special files/duplicates/traversal), JSON
+  duplicate-key rejection, and full content-set equality.
+  `verified-artifact-stream.py` then re-verifies through a
+  **sealed memfd snapshot** (`sealed-artifact.py` —
+  reconstructed; see limitations) and streams the exact
+  verified bytes to `POST /images/load` while
+  `artifact-importer.ts` byte-counts/SHA-256-checks the
+  upload, parses the load response for errors, and
+  requires the imported image's immutable ID, OS/arch,
+  tag and size to match the verified metadata before
+  reporting success. This whole stage is gated by
+  `VERIFIED_ARTIFACT_IMPORT_ENABLED` (default `false`
+  → builds fail closed with `ARTIFACT_IMPORT_NOT_READY`).
+- Build provenance is the verified manifest digest +
+  immutable image ID, recorded in the managed-image
+  registry — never mutable tags or caller metadata.
 - Per-job workspace under `WORK_ROOT`, always removed in
   `finally` (success, failure, timeout, disconnect).
 - Max 4 concurrent builds (`MAX_CONCURRENT_BUILDS`).
 
 Containers:
 
+- `Runtime: "runsc"` — every tenant container runs under
+  gVisor; the runtime is fixed by the backend and is
+  never caller-controlled. There is no runc fallback.
+- `User: "1000:1000"` — non-root execution inside the
+  sandbox.
+- A read-only bind mount supplies `/etc/resolv.conf`
+  from `/etc/cloudpilot/runtime/resolv.conf` on the
+  backend host — tenant containers cannot rewrite
+  resolver settings.
 - `ReadonlyRootfs`, `CapDrop ALL`, `no-new-privileges`,
   `IpcMode private`, `Privileged false`, PID/memory/CPU
   (`NanoCpus`)/`MemorySwap` limits, json-file log rotation
@@ -108,14 +149,93 @@ Containers:
   non-root workloads can write pid/temp files.
 - Per-tenant bridge networks named `cp-tenant-*`; the
   backend rejects network names outside its prefix.
+  `PUT /v1/networks/{name}` creates the network with
+  backend-owned labels (`cloudpilot.managed`,
+  `cloudpilot.backend` — caller labels cannot override
+  them) and then re-inspects: name, bridge driver and
+  BOTH labels must match this backend's identity before
+  the network is accepted. Foreign or spoofed networks
+  yield `409 network_ownership_conflict`.
+- Every container lifecycle endpoint (create, start,
+  stop, restart, inspect, labels, logs, delete) first
+  resolves the reference to the canonical container ID
+  and requires BOTH `cloudpilot.managed=true` and
+  `cloudpilot.backend=<BACKEND_ID>` labels on the
+  daemon-side inspect — foreign containers are
+  indistinguishable from absent ones.
 - Dynamic host-port allocation (`HostPort "0"`) with the
   bound port read back from inspect; fixed ports only via
   the existing trusted-local authorization path.
-- Image must already exist locally (`--pull never`
-  equivalent) — verified by immutable image ID before
-  create.
+- Image must already exist locally — verified by
+  immutable image ID and managed-registry membership
+  before create (see Image ownership below).
 - Logs are demultiplexed and bounded; `follow` streams
   terminate on client disconnect.
+
+### Image ownership (Phase 5C.2C.3)
+
+The backend maintains a **managed-image registry** — a
+durable JSON document at `STATE_ROOT/images.json`
+(`cloudpilot-image-registry-v1`) recording every image ID
+this backend built. Ownership is proven **only** by this
+registry:
+
+- Registration happens atomically after a successful
+  verified BuildKit build + artifact import, keyed on
+  the immutable `sha256:` image ID returned by the
+  importer — never on tags, labels, Dockerfile metadata,
+  or caller claims. The verified manifest digest is
+  stored alongside (`manifestDigest`) and surfaced as
+  the `digest` field of `GET /v1/images/{ref}`.
+- The registry is written via temp-file + rename through
+  a serialized writer and survives backend restarts. A
+  corrupt file is quarantined (`images.json.corrupt-*`)
+  and the backend starts with an empty registry —
+  fail closed.
+- `GET /v1/images/{ref}` and `DELETE /v1/images/{ref}`
+  resolve any reference (tag, short/full ID) to its
+  immutable ID and return `404` unless that ID is
+  registered. Foreign images are indistinguishable from
+  absent ones; spoofed `cloudpilot.*` labels have no
+  effect.
+- `DELETE` runs without `force` and with `noprune=1`
+  (no parent-image pruning), pinned to the immutable
+  ID, and is refused with `409 image_in_use` while any
+  container — running **or stopped** — references the
+  image (daemon `ancestor` filter, which also covers
+  descendant images). Docker's own non-forced delete
+  refusal is a second line of defense.
+- `POST /v1/containers` resolves the caller-supplied
+  `imageId`/`imageTag` to the immutable ID, requires
+  registry membership, re-verifies inside a per-image
+  lock, and creates the container with `Image` pinned
+  to the resolved ID — mutable tags cannot be repointed
+  between verification and creation.
+- Backend-owned labels (`cloudpilot.managed`,
+  `cloudpilot.image-id`) are applied **after** caller
+  labels and cannot be overridden; the same ordering
+  applies to network labels.
+- Per-image async locks serialize build registration,
+  container creation and image deletion so check-then-act
+  sequences cannot interleave inside the backend.
+
+**Not tenant authorization.** The registry is a
+backend-internal provenance boundary between the
+build-scoped and runtime-scoped tokens and the Docker
+daemon. It does not authorize tenants; tenant-level
+authorization remains in the control plane (worker +
+API). Images present before this change (legacy) are
+**not auto-adopted** — they are unmanaged and must be
+rebuilt through `POST /v1/builds`.
+
+**External mutation limitation.** Anything with direct
+access to the host Docker socket (outside this process)
+can create, retag, or delete images and containers
+without updating the registry. The registry cannot
+detect such mutations; the socket's filesystem
+permissions are the boundary. On the dedicated host,
+only the backend service user and Docker administrators
+hold that access.
 
 ## 5. Infrastructure (Terraform, NOT applied)
 
@@ -170,8 +290,13 @@ flags off:
 - `GET /healthz` → `status ok`, `strongIsolation:false`,
   `networkIsolation:false` (correct fail-closed).
 - `POST /v1/builds` with a generated-plan static site →
-  real `docker build` streamed NDJSON → verified
-  `imageId`/`imageDigest`/`imageSizeBytes`/`platform`.
+  BuildKit execution (mocked executor in tests) →
+  verified artifact import → NDJSON result with
+  `artifactType`/`imageId`/`imageDigest`/`imageSizeBytes`/
+  `platform`. The earlier Docker-Desktop smoke test
+  exercised the pre-BuildKit `/build` path; the secure
+  pipeline itself has only been exercised through unit
+  tests with injected fakes — it is NOT live-validated.
 - `PUT /v1/networks`, `POST /v1/containers` (read-only
   rootfs, cap-drop ALL, no-new-privileges, dynamic port)
   → `start` → HTTP 200 serving the site on the assigned
@@ -190,7 +315,10 @@ viability**, not production isolation.
 2. Build & push the backend image to the ECR repo; deploy
    with `BACKEND_ID`, `BUILD_TOKEN`, `RUNTIME_TOKEN`,
    `DEDICATED_HOST=true`, `EGRESS_RESTRICTED=true` (after
-   host firewall blocks RFC1918/metadata egress).
+   host firewall blocks RFC1918/metadata egress). Mount
+   persistent storage at `STATE_ROOT` — the image
+   ownership registry must survive restarts and host
+   reboots.
 3. Point worker env: `BUILD_EXECUTOR=isolated`,
    `RUNTIME_EXECUTOR=isolated`, backend URLs (HTTPS via
    control-plane ingress or private VPC endpoint), tokens,
@@ -209,9 +337,67 @@ viability**, not production isolation.
 - `HOST_BIND_ADDRESS=0.0.0.0` on the backend relies on the
   security group for source restriction.
 - Artifact storage is the backend's local Docker image
-  store (`DOCKER_IMAGE_STORE`); digest is best-effort
-  (`RepoDigests` may be null for local tags). A registry
-  (ECR) pull-through is a documented future improvement.
+  store (`DOCKER_IMAGE_STORE`); the digest is now the
+  **verified manifest digest** recorded at import, not a
+  best-effort `RepoDigests` lookup. A registry (ECR)
+  pull-through is a documented future improvement.
+- The secure build toolchain is a deployment prerequisite,
+  not bundled: `buildctl` v0.35.1 at
+  `/opt/cloudpilot-secure-builder/v0.35.1/buildctl`, the
+  patched BuildKit daemon socket
+  `/run/cloudpilot-buildkit-patched/buildkitd.sock`,
+  `python3` for the archive verifiers, and
+  `/etc/cloudpilot/runtime/resolv.conf` for the read-only
+  DNS mount. Observed binary SHA256 values (buildctl
+  `8dcabb46…`, buildkitd `56fc3527…`) are deployment
+  observations, **not** independently trusted upstream
+  release checksums — provenance must be established
+  during provisioning. Both BuildKit services are
+  transient; persistent provisioning and reboot recovery
+  are separate acceptance requirements. Until
+  `VERIFIED_ARTIFACT_IMPORT_ENABLED=true` and the
+  toolchain is verified, builds fail closed.
+- **Tag binding (canonical):** `verify-image-archive.py`
+  validates the reference grammar, computes the canonical
+  docker.io normalization (single-component →
+  `docker.io/library/…`, namespaced → `docker.io/…`,
+  explicit registry preserved), and requires
+  `image.name` to equal it exactly — plus `RepoTags ==
+  [tag]` and the index annotation binding. This accepts
+  the worker's `cloudpilot/project-<uuid>:…` tags while
+  rejecting registry/namespace/tag substitutions. The
+  TypeScript layer (`buildkit-artifact.ts`) applies the
+  identical canonical rule. Whether real BuildKit v0.35.1
+  emits exactly these normalized names remains a **live
+  acceptance blocker** — verified only against fixtures.
+- Containers require a `runsc` (gVisor) runtime
+  registered with the host Docker daemon; hosts without
+  it cannot create tenant containers.
 - The bundled `Dockerfile` for the backend image is
   provided but has not been built in CI; validate during
   staging.
+- **Migration:** on first boot with image ownership
+  enabled, all pre-existing Docker images are unmanaged.
+  In-flight deployments built before the upgrade cannot
+  create new containers from their images; they must be
+  rebuilt. **Rollback:** reverting to a pre-ownership
+  backend build restores the old (unrestricted) image
+  endpoints; the `images.json` registry is ignored by old
+  code and can be kept or removed. No database migration
+  is involved.
+- If `STATE_ROOT` is lost or corrupted, managed images
+  become unmanaged (fail closed): running containers are
+  unaffected, but new container creation and image
+  deletion for those images fail until the images are
+  rebuilt. The corrupt file is preserved as
+  `images.json.corrupt-<timestamp>` for forensics.
+- `sealed-artifact.py` is now the **SHA256-verified EC2
+  original** (64dac914…) — sealed memfd snapshot with
+  `O_NOFOLLOW`/`O_CLOEXEC`/`MFD_CLOEXEC`, `ARTIFACT_GREW`/
+  `ARTIFACT_CHANGED` TOCTOU detection, mandatory seal
+  verification and a 128 MiB bound. `verify-image-archive.py`
+  carries one reviewed deviation from the transferred
+  original: the `docker.io/library/`-only tag check was
+  generalized to strict canonical-name handling so the
+  worker's namespaced tags verify; all other logic is
+  byte-identical.

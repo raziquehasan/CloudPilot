@@ -53,6 +53,15 @@ const envSchema = z.object({
   /** Directory for per-build extraction workspaces. */
   WORK_ROOT: z.string().trim().min(1).default("/var/lib/cloudpilot-isolated/work"),
 
+  /**
+   * Directory for durable backend state — currently the
+   * managed-image ownership registry. Must be on
+   * persistent storage; losing it orphans managed images
+   * (they become unmanaged and cannot be deleted or used
+   * for new containers until rebuilt).
+   */
+  STATE_ROOT: z.string().trim().min(1).default("/var/lib/cloudpilot-isolated/state"),
+
   /** Docker network prefix for tenant runtime networks. */
   NETWORK_PREFIX: z.string().trim().min(1).max(64).default("cp-tenant-"),
 
@@ -96,6 +105,43 @@ const envSchema = z.object({
     .min(1_000)
     .max(300_000)
     .default(60_000),
+
+  /**
+   * Operator enablement for verified BuildKit artifact
+   * import. When false the build endpoint fails closed
+   * after a successful build with ARTIFACT_IMPORT_NOT_READY
+   * — enabling requires the verified artifact toolchain
+   * (buildctl + python verifier) to be deployed.
+   */
+  VERIFIED_ARTIFACT_IMPORT_ENABLED: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+
+  /** Maximum concurrent builds (1-4, default 1). */
+  MAX_CONCURRENT_BUILDS: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(4)
+    .default(1),
+
+  /**
+   * BuildKit worker resource budget declarations. Validated
+   * for operator configuration parity; the patched
+   * buildkitd deployment enforces the actual limits.
+   */
+  BUILD_MEMORY_MB: z.coerce
+    .number()
+    .int()
+    .min(256)
+    .max(2048)
+    .default(1536),
+  BUILD_CPU_LIMIT: z.coerce
+    .number()
+    .min(0.25)
+    .max(2)
+    .default(1.5),
 
   /**
    * Operator attestation that the host enforces network
