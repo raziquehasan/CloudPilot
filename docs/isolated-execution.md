@@ -440,26 +440,54 @@ The API service needs no executor variables — it only
 enqueues jobs; executor selection is worker-side. Redis
 queue contracts are unchanged.
 
-### Known integration blockers (not yet resolved)
+### Remote execution integration (implemented)
+
+- `ISOLATED_RUNTIME_HOST` (new, required when
+  `RUNTIME_EXECUTOR=isolated`) is the RFC1918 IPv4 address
+  of the dedicated execution host. It is the only source of
+  the remote endpoint — never tenant data, repository
+  configuration, labels or backend response fields.
+  Loopback, link-local/metadata (169.254.0.0/16) and public
+  addresses are rejected by env validation.
+- `ISOLATED_RUNTIME_PORT_MIN`/`MAX` (defaults 20000/60999,
+  matching the Terraform tenant-port ingress range) bound
+  every persisted `hostPort`: deploy inspection, explicit
+  port requests, lifecycle restarts and hosting peer
+  resolution all fail closed outside the range. Docker
+  dynamic allocation (`hostPort=0`) is verified after
+  inspect — it is never assumed to satisfy the range.
+- Health monitoring, readiness probes and auto-recovery
+  discovery accept the configured execution host in
+  addition to loopback; local Docker mode remains
+  loopback-only. Probes re-inspect the container after
+  start/restart so changed published ports are picked up.
+- The hosting gateway is executor-neutral:
+  `RuntimeExecutor.inspectHostingPeer` resolves a verified
+  `{address, port, startedAt, endpointId}` endpoint. For
+  isolated runtimes this is the published host port on
+  `ISOLATED_RUNTIME_HOST`, pinned by ownership labels,
+  immutable image ID, running state and recorded port.
+  Stopped, deleted, restarted or port-changed containers
+  fail verification and routes re-provision safely.
+- `worker.ts` admits the hosting gateway for any executor
+  implementing `inspectHostingPeer`; isolated mode
+  additionally requires `BUILD_EXECUTOR=isolated` so images
+  are built on the same backend whose registry owns them.
+  Repository approvals (`WORKLOAD_APPROVED_PROJECTS` ⊆
+  `BUILD_TRUSTED_REPOSITORIES`) are unchanged.
+
+### Remaining deployment gates (infrastructure, not code)
 
 1. **Backend reachability**: the candidate backend binds
-   `127.0.0.1:18094` on the execution host. The worker must
-   reach `http://172.31.14.213:<port>` (or a private DNS
-   name); this requires a backend bind-address change and a
-   security-group rule from the control-plane SG — an
-   infrastructure change outside this patch.
-2. **App ingress/health binding**: the worker stores
-   `hostBindingAddress = RUNTIME_BIND_HOST`, which env
-   validation restricts to loopback, and health monitoring
-   (`isHealthBinding`, `runtime-health.ts`,
-   `health-monitor-runtime.ts`, `auto-recovery-candidates.ts`)
-   only probes loopback bindings. Containers published on the
-   execution host are therefore unreachable by worker health
-   probes and the public hosting gateway. The hosting gateway
-   additionally requires `runtimeExecutor instanceof
-   DockerRuntimeExecutor` (`worker.ts`), so website routing
-   for isolated runtimes is not implemented.
-3. **Tenant port exposure**: the backend binds published
-   ports to `HOST_BIND_ADDRESS` (default `0.0.0.0`) on the
-   execution host; the Terraform SG already permits
-   20000–60999 from the control-plane SG.
+   `127.0.0.1:18094` on the execution host. Bind it to the
+   private address (or `0.0.0.0` behind the security
+   group) and open the backend port from the control-plane
+   SG only. Tenant app ports 20000–60999 are already
+   permitted by the Terraform SG.
+2. **Credential transport**: bearer tokens must traverse
+   the private network over an authenticated encrypted
+   channel (TLS or an SSH/WireGuard tunnel); plain HTTP on
+   the VPC is not acceptable for production tokens.
+3. Live end-to-end validation (real BuildKit build, gVisor
+   run, health probe, gateway route, public HTTPS) remains
+   a staging acceptance gate — unit tests use fakes.

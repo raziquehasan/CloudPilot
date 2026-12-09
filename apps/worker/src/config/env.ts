@@ -231,6 +231,15 @@ function optionalUrl() {
   );
 }
 
+function isPrivateIPv4(value: string): boolean {
+  const parts = value.split(".");
+  if (parts.length !== 4) return false;
+  const octets = parts.map((part) => (/^[0-9]{1,3}$/u.test(part) ? Number(part) : -1));
+  if (octets.some((octet) => octet < 0 || octet > 255)) return false;
+  const [a, b] = octets;
+  return a === 10 || (a === 172 && b! >= 16 && b! <= 31) || (a === 192 && b === 168);
+}
+
 function resolveProjectPath(value: string): string {
   return isAbsolute(value)
     ? resolve(value)
@@ -759,6 +768,33 @@ const envSchema = z
       SECOND,
       5 * MINUTE,
       15 * SECOND,
+    ),
+
+    // Dedicated execution host that published tenant
+    // application ports are reachable on. Required when
+    // RUNTIME_EXECUTOR=isolated; must be an RFC1918 IPv4
+    // literal so health probes, readiness checks and the
+    // hosting gateway can never target loopback, link-local
+    // metadata endpoints or arbitrary operator input.
+    ISOLATED_RUNTIME_HOST: optionalString().refine(
+      (value) => value === undefined || isPrivateIPv4(value),
+      "Must be an RFC1918 IPv4 address (10/8, 172.16/12 or 192.168/16).",
+    ),
+
+    // Allowed range for Docker-assigned host ports on the
+    // execution host. Must cover the infrastructure
+    // tenant-port ingress range; actual assigned ports are
+    // verified against this range after every inspect.
+    ISOLATED_RUNTIME_PORT_MIN: integerEnv(
+      1_024,
+      65_535,
+      20_000,
+    ),
+
+    ISOLATED_RUNTIME_PORT_MAX: integerEnv(
+      1_024,
+      65_535,
+      60_999,
     ),
 
     // ==============================================
@@ -1382,6 +1418,33 @@ const envSchema = z
 
         message:
           "An isolated runtime backend token is required when RUNTIME_EXECUTOR=isolated.",
+      });
+    }
+
+    if (
+      value.RUNTIME_EXECUTOR === "isolated" &&
+      value.ISOLATED_RUNTIME_HOST === undefined
+    ) {
+      context.addIssue({
+        code: "custom",
+
+        path: ["ISOLATED_RUNTIME_HOST"],
+
+        message:
+          "An isolated runtime host is required when RUNTIME_EXECUTOR=isolated.",
+      });
+    }
+
+    if (
+      value.ISOLATED_RUNTIME_PORT_MIN > value.ISOLATED_RUNTIME_PORT_MAX
+    ) {
+      context.addIssue({
+        code: "custom",
+
+        path: ["ISOLATED_RUNTIME_PORT_MAX"],
+
+        message:
+          "The isolated runtime port range minimum must not exceed the maximum.",
       });
     }
   });

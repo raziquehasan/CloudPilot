@@ -8,12 +8,14 @@ import type { HealthInspector } from "./probe-runtime.js";
 import { healthPersistenceReady, runRuntimeHealthCheck } from "./runtime-health.js";
 import { discoverAutoRecoveryCandidates, evaluateCandidateRows } from "./auto-recovery-candidates.js";
 import { publishRecoveryJob, reconcileUnpublishedAutoRecoveries, type RecoveryJobQueue } from "./auto-recovery-publisher.js";
+import { healthProbeBindHosts } from "../runtime/execution-target.js";
 
 export async function discoverDueHealthChecks(limit: number, deploymentId?: string): Promise<HealthScope[]> {
   if (!Number.isInteger(limit) || limit < 1 || limit > 128) throw new RangeError("Invalid health batch size");
   const repositories = workerEnv.BUILD_TRUSTED_REPOSITORIES.map((name) => name.trim().toLowerCase());
   if (!workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY || repositories.length === 0) return [];
   const deploymentFilter = deploymentId ? Prisma.sql`AND h."deploymentId" = ${deploymentId}::uuid` : Prisma.empty;
+  const bindHosts = Prisma.join(healthProbeBindHosts());
   return prisma.$queryRaw<HealthScope[]>`
     WITH db_clock AS MATERIALIZED (SELECT clock_timestamp() AT TIME ZONE 'UTC' AS now)
     SELECT h."workspaceId", h."projectId", h."deploymentId", h."runtimeInstanceId", h."generation"
@@ -28,7 +30,7 @@ export async function discoverDueHealthChecks(limit: number, deploymentId?: stri
       AND (h."leaseExpiresAt" IS NULL OR h."leaseExpiresAt" <= db_clock.now)
       AND h.status NOT IN ('FAILED', 'RECOVERING') AND d.status = 'RUNNING' AND r.status = 'RUNNING'
       AND r."readyAt" IS NOT NULL AND r."containerId" ~ '^[0-9a-f]{64}$' AND r."imageId" ~ '^sha256:[0-9a-f]{64}$'
-      AND r."hostBindingAddress" IN ('127.0.0.1', '::1') AND r."hostPort" BETWEEN 1 AND 65535
+      AND r."hostBindingAddress" IN (${bindHosts}) AND r."hostPort" BETWEEN 1 AND 65535
       AND lower(repo."fullName") IN (${Prisma.join(repositories)})
       ${deploymentFilter}
       AND NOT EXISTS (

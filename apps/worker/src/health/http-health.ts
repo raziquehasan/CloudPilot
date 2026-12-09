@@ -9,8 +9,18 @@ export function isHealthPath(value: string): boolean {
     !value.split("/").some((part) => part === "." || part === "..");
 }
 
-export function isHealthBinding(host: string | null, port: number | null): boolean {
-  return (host === "127.0.0.1" || host === "::1") &&
+export function isHealthBinding(
+  host: string | null,
+  port: number | null,
+  trustedRemoteHost?: string | null,
+): boolean {
+  const allowedHost =
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    (typeof trustedRemoteHost === "string" &&
+      trustedRemoteHost.length > 0 &&
+      host === trustedRemoteHost);
+  return allowedHost &&
     port !== null && Number.isInteger(port) && port >= 1 && port <= 65535;
 }
 
@@ -23,8 +33,9 @@ export interface HttpHealthResult {
 export async function probeHttpHealth(
   host: string, port: number, path = defaultHealthPath, signal?: AbortSignal,
   timeoutMs: number = healthDefaults.httpTimeoutMs,
+  trustedRemoteHost?: string | null,
 ): Promise<HttpHealthResult | null> {
-  if (!isHealthBinding(host, port) || !isHealthPath(path) ||
+  if (!isHealthBinding(host, port, trustedRemoteHost) || !isHealthPath(path) ||
     !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000) {
     throw new RangeError("Invalid local health probe configuration");
   }

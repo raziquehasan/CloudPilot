@@ -66,6 +66,12 @@ import {
   probeTcp,
 } from "../runtime/runtime-readiness.js";
 
+import {
+  assertRuntimeHostPort,
+  runtimeBindHost,
+  runtimeRemoteProbeHost,
+} from "../runtime/execution-target.js";
+
 // ==================================================
 // Constants
 // ==================================================
@@ -566,7 +572,7 @@ async function settleSuccess(
           containerName: metadata.containerName,
           hostPort: metadata.hostPort,
           networkName: metadata.networkName,
-          hostBindingAddress: workerEnv.RUNTIME_BIND_HOST,
+          hostBindingAddress: runtimeBindHost(),
           cpuLimit: workerEnv.RUNTIME_CPU_LIMIT,
           memoryLimitMb: workerEnv.RUNTIME_MEMORY_LIMIT_MB,
           pidsLimit: workerEnv.RUNTIME_PIDS_LIMIT,
@@ -754,7 +760,8 @@ async function waitForReadiness(
   intervalMs: number,
   signal: AbortSignal,
 ): Promise<boolean> {
-  const url = buildReadinessUrl({ host, port });
+  const remoteHost = runtimeRemoteProbeHost();
+  const url = buildReadinessUrl({ host, port }, remoteHost);
 
   const deadline = Date.now() + timeoutMs;
 
@@ -767,6 +774,8 @@ async function waitForReadiness(
       host,
       port,
       Math.min(intervalMs, 2_000),
+      undefined,
+      remoteHost,
     );
 
     if (reachable) {
@@ -1020,6 +1029,9 @@ export async function processRuntimeJob(
     const requestedHostPort = trustedLocal
       ? payload.requestedHostPort ?? 0
       : 0;
+    if (requestedHostPort !== 0) {
+      assertRuntimeHostPort(requestedHostPort);
+    }
 
     stage = "runtime environment resolution";
     let env: Record<string, string> = {};
@@ -1127,7 +1139,7 @@ export async function processRuntimeJob(
         networkName,
         containerPort,
         hostPort: requestedHostPort,
-        bindHost: workerEnv.RUNTIME_BIND_HOST,
+        bindHost: runtimeBindHost(),
         env,
         cpuLimit: workerEnv.RUNTIME_CPU_LIMIT,
         memoryLimitMb: workerEnv.RUNTIME_MEMORY_LIMIT_MB,
@@ -1185,6 +1197,7 @@ export async function processRuntimeJob(
       );
     }
     assertValidContainerPort(inspection.hostPort);
+    assertRuntimeHostPort(inspection.hostPort);
 
     // ==============================================
     // Startup readiness (loopback liveness)
@@ -1192,7 +1205,7 @@ export async function processRuntimeJob(
 
     stage = "loopback readiness check";
     const ready = await waitForReadiness(
-      workerEnv.RUNTIME_BIND_HOST,
+      runtimeBindHost(),
       inspection.hostPort,
       workerEnv.RUNTIME_STARTUP_TIMEOUT_MS,
       workerEnv.RUNTIME_HEALTH_CHECK_INTERVAL_MS,
@@ -1426,6 +1439,9 @@ async function processRuntimeLifecycle(
       !lifecycleEffectObserved(action, observation.inspection, sourceStartedAt)) return review();
   if (action !== "stop" && (observation.inspection.imageId !== instance.imageId ||
       observation.inspection.hostPort === null)) return review();
+  if (action !== "stop" && observation.inspection.hostPort !== null) {
+    assertRuntimeHostPort(observation.inspection.hostPort);
+  }
 
   const settledAt = await prisma.$transaction(async (tx) => {
     const { now, instance: current, currentTarget } = await fence(tx);

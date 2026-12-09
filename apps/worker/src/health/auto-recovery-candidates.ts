@@ -14,6 +14,7 @@ import { inspectAutomaticRecoveryCircuit, Prisma, prisma, recoveryPolicy } from 
 import { workerEnv } from "../config/env.js";
 import { healthDefaults } from "./health-state.js";
 import { evaluateAutoRecovery, type AutoRecoveryDecision } from "./auto-recovery-policy.js";
+import { healthProbeBindHosts } from "../runtime/execution-target.js";
 
 type CircuitSnapshot = Awaited<ReturnType<typeof inspectAutomaticRecoveryCircuit>>;
 
@@ -154,6 +155,7 @@ export async function discoverAutoRecoveryCandidates(limit: number, deploymentId
   if (!workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY || repositories.length === 0) return [];
 
   const deploymentFilter = deploymentId ? Prisma.sql`AND h."deploymentId" = ${deploymentId}::uuid` : Prisma.empty;
+  const bindHosts = Prisma.join(healthProbeBindHosts());
   const rows = await prisma.$queryRaw<Array<Record<string, unknown>>>(Prisma.sql`
     WITH db_clock AS MATERIALIZED (SELECT clock_timestamp() AT TIME ZONE 'UTC' AS now)
     SELECT
@@ -184,7 +186,7 @@ export async function discoverAutoRecoveryCandidates(limit: number, deploymentId
       AND h."lastCheckedAt" > db_clock.now - (${healthDefaults.checkIntervalMs * 2}::bigint * interval '1 millisecond')
       AND d."status" = 'RUNNING' AND r."status" = 'RUNNING'
       AND r."readyAt" IS NOT NULL AND r."containerId" ~ '^[0-9a-f]{64}$' AND r."imageId" ~ '^sha256:[0-9a-f]{64}$'
-      AND r."hostBindingAddress" IN ('127.0.0.1','::1') AND r."hostPort" BETWEEN 1 AND 65535
+      AND r."hostBindingAddress" IN (${bindHosts}) AND r."hostPort" BETWEEN 1 AND 65535
       AND lower(repo."fullName") IN (${Prisma.join(repositories)})
       AND NOT EXISTS (
         SELECT 1 FROM "deployment_recovery_attempts" a

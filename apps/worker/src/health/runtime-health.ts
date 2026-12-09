@@ -4,6 +4,7 @@ import {
 } from "@cloudpilot/database";
 import { workerEnv } from "../config/env.js";
 import { isHealthBinding, isHealthPath } from "./http-health.js";
+import { runtimeRemoteProbeHost } from "../runtime/execution-target.js";
 import { healthDefaults, transitionHealth, type HealthEvent } from "./health-state.js";
 import {
   inspectHealthRuntime, matchesHealthRuntime, probeRuntime,
@@ -73,7 +74,7 @@ function verifiedRuntime(runtime: RuntimeRecord | null): HealthRuntime | null {
     !runtime.readyAt || !runtime.containerId || !runtime.imageId ||
     !/^[a-f0-9]{64}$/.test(runtime.containerId) || !/^sha256:[a-f0-9]{64}$/.test(runtime.imageId) ||
     !runtime.hostBindingAddress || runtime.hostPort === null ||
-    !isHealthBinding(runtime.hostBindingAddress, runtime.hostPort)) return null;
+    !isHealthBinding(runtime.hostBindingAddress, runtime.hostPort, runtimeRemoteProbeHost())) return null;
   const repository = runtime.deployment.project.repository?.fullName?.toLowerCase();
   if (!repository || !workerEnv.BUILD_TRUSTED_REPOSITORIES.some((item) => item.toLowerCase() === repository)) return null;
   return {
