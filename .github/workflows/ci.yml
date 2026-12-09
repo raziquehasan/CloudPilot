@@ -140,6 +140,12 @@ jobs:
           cache-dependency-path: package-lock.json
       - name: Install dependencies
         run: npm ci
+      - name: Generate Prisma client and build internal workspace packages
+        run: |
+          npm run db:generate
+          npm run db:build
+          npm run queue:build
+          npm run build:runtime-packages
       - name: Run isolated-backend tests (includes Linux Python verifier tests)
         run: npm test -w @cloudpilot/isolated-backend
       - name: Typecheck isolated backend
