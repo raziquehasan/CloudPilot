@@ -13,6 +13,9 @@ OLD_SHA=<currently running approved commit>
 REVIEWED_RUN_ID=<github actions run id that produced the envelope>
 APPROVED_ENVELOPE_DIGEST=<sha256 of the signed envelope>
 TRUSTED_SIGNING_KEY_DIGEST=<sha256 of the offline signing public key>
+SIGNED_STAGE=<private path of the transferred signed stage on the EC2>
+MATERIALIZED=<new private materialization directory on the EC2>
+OFFLINE_SIGNING_KEY=<operator-held offline signing key reference, never echoed>
 TAG="phase6-${PHASE6_COMMIT:0:7}"
 TOOL="/usr/local/libexec/cloudpilot/release-$TAG"
 INPUTS="/etc/cloudpilot/release-$TAG"
@@ -39,7 +42,7 @@ git rev-parse HEAD   # must equal $PHASE6_COMMIT
 $private = Join-Path $env:LOCALAPPDATA "CloudPilot-Phase6-$PHASE6_COMMIT"
 & '.\infrastructure\aws\ConsoleRelease.ps1' -Action Download -Phase6Commit $PHASE6_COMMIT -ToolkitCommit $TOOLKIT_COMMIT -RunId $REVIEWED_RUN_ID -EnvelopeSha256 $APPROVED_ENVELOPE_DIGEST -PrivateDirectory $private
 & '.\infrastructure\aws\ConsoleRelease.ps1' -Action Stage -Phase6Commit $PHASE6_COMMIT -ToolkitCommit $TOOLKIT_COMMIT -EnvelopeSha256 $APPROVED_ENVELOPE_DIGEST -Envelope (Join-Path $private 'cloudpilot-console.cms') -TransportKey (Join-Path $private 'transport.key') -StageDirectory (Join-Path $private 'stage')
-& '.\infrastructure\aws\ConsoleRelease.ps1' -Action Sign -Phase6Commit $PHASE6_COMMIT -StageDirectory (Join-Path $private 'stage') -OfflineSigningKey $offlineSigningKey -TrustedSigningKeySha256 $TRUSTED_SIGNING_KEY_DIGEST
+& '.\infrastructure\aws\ConsoleRelease.ps1' -Action Sign -Phase6Commit $PHASE6_COMMIT -StageDirectory (Join-Path $private 'stage') -OfflineSigningKey $OFFLINE_SIGNING_KEY -TrustedSigningKeySha256 $TRUSTED_SIGNING_KEY_DIGEST
 ```
 
 Transfer the signed stage to the EC2 over the approved private channel, then on the EC2:
