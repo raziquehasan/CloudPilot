@@ -113,6 +113,8 @@ const imageVerificationSchema = z
   .object({
     exists: z.boolean(),
     imageId: z.string().nullable(),
+    imageSizeBytes: z.number().int().nonnegative().nullable().optional(),
+    digest: z.string().nullable().optional(),
   })
   .strict();
 

@@ -33,9 +33,27 @@ const ownershipLabels = {
 let inspectionBody: Record<string, unknown> | null = null;
 let inspectionStatus = 200;
 let requestCount = 0;
+let imageInspectionBody: Record<string, unknown> = {};
+let imageInspectionStatus = 200;
 
 const fakeBackend: Server = createServer((req, res) => {
   requestCount++;
+
+  if (
+    req.method === "GET" &&
+    req.url === `/v1/images/${encodeURIComponent(IMAGE_ID)}`
+  ) {
+    if (req.headers.authorization !== "Bearer test-runtime-token") {
+      res.writeHead(401).end("{}");
+      return;
+    }
+
+    res.writeHead(imageInspectionStatus, {
+      "content-type": "application/json",
+    });
+    res.end(JSON.stringify(imageInspectionBody));
+    return;
+  }
   const match = /^\/v1\/containers\/([0-9a-f]{64})$/u.exec(req.url ?? "");
   if (!match || req.method !== "GET") {
     res.writeHead(404).end("{}");
@@ -317,4 +335,114 @@ test("samePeer detects published port changes after restart", () => {
 test("inspectPeer returns null when the executor cannot verify a peer", async () => {
   const executor = { inspectHostingPeer: undefined };
   assert.equal(await inspectPeer(executor, hostingRuntime, new AbortController().signal), null);
+});
+
+
+test("inspectImage accepts the production four-field response", async () => {
+  imageInspectionStatus = 200;
+  imageInspectionBody = {
+    exists: true,
+    imageId: IMAGE_ID,
+    imageSizeBytes: 73701904,
+    digest: IMAGE_ID,
+  };
+
+  const executor = new IsolatedRuntimeExecutor();
+
+  assert.deepEqual(await executor.inspectImage(IMAGE_ID), {
+    exists: true,
+    imageId: IMAGE_ID,
+  });
+});
+
+test("inspectImage preserves legacy response compatibility", async () => {
+  imageInspectionStatus = 200;
+  imageInspectionBody = {
+    exists: true,
+    imageId: IMAGE_ID,
+  };
+
+  const executor = new IsolatedRuntimeExecutor();
+
+  assert.deepEqual(await executor.inspectImage(IMAGE_ID), {
+    exists: true,
+    imageId: IMAGE_ID,
+  });
+});
+
+test("inspectImage accepts nullable artifact metadata", async () => {
+  imageInspectionStatus = 200;
+  imageInspectionBody = {
+    exists: true,
+    imageId: IMAGE_ID,
+    imageSizeBytes: null,
+    digest: null,
+  };
+
+  const executor = new IsolatedRuntimeExecutor();
+
+  assert.deepEqual(await executor.inspectImage(IMAGE_ID), {
+    exists: true,
+    imageId: IMAGE_ID,
+  });
+});
+
+test("inspectImage rejects malformed or unknown response fields", async () => {
+  imageInspectionStatus = 200;
+  const executor = new IsolatedRuntimeExecutor();
+
+  for (const invalid of [
+    { imageSizeBytes: -1 },
+    { imageSizeBytes: 1.5 },
+    { imageSizeBytes: "73701904" },
+    { digest: 123 },
+    { unexpectedField: true },
+    { exists: "true" },
+    { imageId: 123 },
+  ]) {
+    imageInspectionBody = {
+      exists: true,
+      imageId: IMAGE_ID,
+      ...invalid,
+    };
+
+    assert.deepEqual(await executor.inspectImage(IMAGE_ID), {
+      exists: false,
+      imageId: null,
+    });
+  }
+});
+
+test("inspectImage preserves the returned immutable identity", async () => {
+  imageInspectionStatus = 200;
+  const differentId = `sha256:${"c".repeat(64)}`;
+
+  imageInspectionBody = {
+    exists: true,
+    imageId: differentId,
+    imageSizeBytes: 73701904,
+    digest: differentId,
+  };
+
+  const executor = new IsolatedRuntimeExecutor();
+  const result = await executor.inspectImage(IMAGE_ID);
+
+  assert.equal(result.imageId, differentId);
+  assert.notEqual(result.imageId, IMAGE_ID);
+});
+
+test("inspectImage fails closed on HTTP 404", async () => {
+  imageInspectionStatus = 404;
+  imageInspectionBody = { error: "not_found" };
+
+  try {
+    const executor = new IsolatedRuntimeExecutor();
+
+    assert.deepEqual(await executor.inspectImage(IMAGE_ID), {
+      exists: false,
+      imageId: null,
+    });
+  } finally {
+    imageInspectionStatus = 200;
+  }
 });
