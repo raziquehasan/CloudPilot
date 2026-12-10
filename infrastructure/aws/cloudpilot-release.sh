@@ -10,6 +10,7 @@ old_sha=b41e226c7605e6431f2116c01ad250b690537789
 new_sha=0a4afa180bb5a4481548b619606fac031800b4b0
 state=/var/lib/cloudpilot-release-0a4afa1
 inputs=/etc/cloudpilot/release-0a4afa1
+ops_manifest=/etc/cloudpilot/operational-overlays
 release_tag=0a4afa1
 console=no
 phase6=no
@@ -174,9 +175,38 @@ wait_for_idle_systemd() {
   return 1
 }
 
+unit_property_dump() {
+  local unit=$1 service=org.freedesktop.systemd1 object interface
+  object="/org/freedesktop/systemd1/unit/${unit//-/_2d}"
+  object="${object//./_2e}"
+  for interface in Unit Service; do
+    bounded 8s busctl --system --json=short call "$service" "$object" \
+      org.freedesktop.DBus.Properties GetAll s "$service.$interface" || return 1
+  done
+}
+
+unit_env_files() {
+  unit_property_dump "$1" | python3 -I -c '
+import json
+import sys
+
+properties = {}
+for line in sys.stdin:
+    reply = json.loads(line)
+    if reply["type"] != "a{sv}" or len(reply["data"]) != 1:
+        raise ValueError("unexpected properties signature")
+    properties.update(reply["data"][0])
+entries = properties["EnvironmentFiles"]
+if entries["type"] != "a(sb)":
+    raise ValueError("unexpected environment file signature")
+for path, _optional in entries["data"]:
+    print(path)
+'
+}
+
 # Keep the allowlist explicit. WorkingDirectory is checked separately.
 settings_fingerprints() {
-  local unit=$1 verify_flags=${2:-no} transition=${3:-legacy} object service=org.freedesktop.systemd1
+  local unit=$1 verify_flags=${2:-no} transition=${3:-legacy}
   local -a properties=(
     FragmentPath User Group SupplementaryGroups DynamicUser Type
     Environment EnvironmentFiles PassEnvironment UnsetEnvironment ExecSearchPath
@@ -190,23 +220,17 @@ settings_fingerprints() {
   )
   local -a commands=(ExecConditionEx ExecStartPreEx ExecStartEx ExecStartPostEx
     ExecReloadEx ExecStopEx ExecStopPostEx)
-  local interface previous_overlay=
+  local previous_overlay=
   if [[ $transition == baseline ]]; then
     previous_overlay=$(approved_previous_overlay "$unit") || return 1
   fi
-  object="/org/freedesktop/systemd1/unit/${unit//-/_2d}"
-  object="${object//./_2e}"
-  (
-    for interface in Unit Service; do
-      bounded 8s busctl --system --json=short call "$service" "$object" \
-        org.freedesktop.DBus.Properties GetAll s "$service.$interface" || exit 1
-    done
-  ) | python3 -I -c '
+  unit_property_dump "$unit" | python3 -I -c '
 import hashlib
 import hmac
 import json
 import os
 import re
+import runpy
 import sys
 
 with open(sys.argv[1], encoding="ascii") as key_file:
@@ -216,7 +240,13 @@ if len(key) != 32:
 override = sys.argv[2]
 release_roots = set(sys.argv[3:5])
 unit, verify_flags, transition, inputs, phase6, previous_overlay = sys.argv[5:11]
-expected = set(sys.argv[11:])
+ops_manifest, ops_policy_path = sys.argv[11:13]
+expected = set(sys.argv[13:])
+ops_policy = runpy.run_path(ops_policy_path)
+try:
+    approved_ops = frozenset(ops_policy["operational_overlays"](ops_manifest))
+except (OSError, ValueError) as error:
+    raise ValueError("unapproved operational overlay") from error
 dependencies = set("Requires Wants After Before BindsTo PartOf Requisite Conflicts Upholds RequiresMountsFor OnFailure OnSuccess PropagatesReloadTo PropagatesStopTo".split())
 properties = {}
 for line in sys.stdin:
@@ -273,19 +303,33 @@ settings["EnvironmentFileContents"] = []
 environment_files = properties["EnvironmentFiles"]
 if environment_files["type"] != "a(sb)":
     raise ValueError("unexpected environment file signature")
+if approved_ops:
+    # Approved operational overlays may only carry WORKLOAD_* assignments.
+    # Validate content before any ordering decision so unsafe policy fails
+    # at the earliest fingerprint check.
+    ops_policy["operational_assignments"](
+        [path for path, _optional in environment_files["data"] if path in approved_ops])
 if console_file:
     entries = environment_files["data"]
-    if transition == "target":
-        if entries[-1:] != [[console_file, False]] or any(path == console_file for path, _ in entries[:-1]):
+    anchor = console_file if transition == "target" else previous_overlay
+    if anchor:
+        positions = [index for index, entry in enumerate(entries) if entry[0] == anchor]
+        if len(positions) != 1 or entries[positions[0]][1] is not False:
             raise ValueError("unapproved console environment order")
-        settings["EnvironmentFiles"] = entries[:-1]
-    else:
-        if previous_overlay:
-            if entries[-1:] != [[previous_overlay, False]] or any(path == previous_overlay for path, _ in entries[:-1]):
-                raise ValueError("unapproved previous console environment order")
-            settings["EnvironmentFiles"] = entries[:-1]
-        if any(path == console_file for path, _ in entries):
+        anchor_index = positions[0]
+        # Operational overlays keep top precedence: they may only follow the
+        # release overlay, and only when explicitly approved by the manifest.
+        for index, (path, _optional) in enumerate(entries):
+            if path in approved_ops and index < anchor_index:
+                raise ValueError("unapproved operational overlay precedence")
+        for path, _optional in entries[anchor_index + 1:]:
+            if path not in approved_ops:
+                raise ValueError("unapproved console environment order")
+        settings["EnvironmentFiles"] = entries[:anchor_index] + entries[anchor_index + 1:]
+        if transition != "target" and any(path == console_file for path, _ in entries):
             raise ValueError("console environment present at baseline")
+    elif any(path == console_file for path, _ in entries):
+        raise ValueError("console environment present at baseline")
 disabled = {
     "cloudpilot-api.service": {"AWS_INVENTORY_ENABLED", "AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED"},
     "cloudpilot-web.service": {"PERSONA_ASSISTANT_READ_ONLY"},
@@ -334,7 +378,7 @@ if disabled:
 for name, value in sorted(settings.items()):
     payload = json.dumps([name, value], ensure_ascii=True, separators=(",", ":"))
     print(name, hmac.new(key, payload.encode(), hashlib.sha256).hexdigest())
-' "$state/fingerprint-key" "$(override "$unit")" "$old" "$new" "$unit" "$verify_flags" "$transition" "$inputs" "$phase6" "$previous_overlay" "${properties[@]}" "${commands[@]}"
+' "$state/fingerprint-key" "$(override "$unit")" "$old" "$new" "$unit" "$verify_flags" "$transition" "$inputs" "$phase6" "$previous_overlay" "$ops_manifest" "$toolkit/cloudpilot-release-console-config.py" "${properties[@]}" "${commands[@]}"
 }
 
 verify_settings() {
@@ -426,15 +470,17 @@ migration() {
 }
 
 verify_disabled_features() {
-  local unit=$1 pid
+  local unit=$1 pid env_list
   pid=$(property "$unit" MainPID) || return 1
   [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+  env_list=$(unit_env_files "$unit") || return 1
   bounded 8s python3 -I -c '
 import sys
 from pathlib import Path
 import runpy
 
-unit, pid, console, inputs, toolkit, phase6_commit = sys.argv[1:]
+unit, pid, console, inputs, toolkit, phase6_commit, ops_manifest, env_paths = sys.argv[1:9]
+env_paths = env_paths.splitlines()
 keys = {
     "cloudpilot-api.service": {b"AWS_INVENTORY_ENABLED", b"MANUAL_RECOVERY_ENABLED", b"AUTO_RECOVERY_ENABLED"},
     "cloudpilot-web.service": {b"PERSONA_ASSISTANT_READ_ONLY"},
@@ -451,6 +497,10 @@ if console == "yes":
     api, web = policy["validate"](directory, phase6_commit or None)
     worker = policy["worker_values"](directory) if phase6_commit else {}
     expected = {"api": api, "web": web, "worker": worker}[role]
+    approved = set(policy["operational_overlays"](ops_manifest))
+    ops = policy["operational_assignments"](
+        [path for path in env_paths if path in approved])
+    expected = dict(expected, **ops)
     for name, value in expected.items():
         if [entry for key, _, entry in entries if key == name.encode()] != [value.encode()]:
             raise SystemExit(1)
@@ -460,7 +510,7 @@ if console == "yes":
         values = [entry.lower() for key, _, entry in entries if key == name]
         if values != [b"true"]:
             raise SystemExit(1)
-' "$unit" "$pid" "$console" "$inputs" "$toolkit" "$([[ $phase6 == yes ]] && printf '%s' "$new_sha")" || return 1
+' "$unit" "$pid" "$console" "$inputs" "$toolkit" "$([[ $phase6 == yes ]] && printf '%s' "$new_sha")" "$ops_manifest" "$env_list" || return 1
   [[ $(property "$unit" MainPID) == "$pid" ]] || return 1
 }
 

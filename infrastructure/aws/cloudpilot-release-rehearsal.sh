@@ -420,6 +420,29 @@ CLOUDPILOT_READINESS_API_PORT=8101
 PERSONA_PUBLIC_AGENT_ID=
 NEXT_PUBLIC_PERSONA_PUBLIC_AGENT_ID=
 ENV
+  if [[ $profile == phase6 ]]; then
+    # Production-shaped persistent operational overlay: approved manifest,
+    # root-owned env file, and zzzzz drop-ins that sort after the release
+    # overlay so operational policy keeps top EnvironmentFile precedence.
+    install -d -m 0700 /etc/cloudpilot
+    cat >"/etc/cloudpilot/multitenant-hosting.env" <<'ENV'
+WORKLOAD_HOSTING_ENABLED=true
+WORKLOAD_MULTI_TENANT_ENABLED=true
+WORKLOAD_AUTO_PUBLISH_SINCE=2026-12-09T18:26:07Z
+ENV
+    chmod 0600 /etc/cloudpilot/multitenant-hosting.env
+    printf '%s\n' /etc/cloudpilot/multitenant-hosting.env >"/etc/cloudpilot/operational-overlays"
+    chmod 0600 /etc/cloudpilot/operational-overlays
+    for role in api worker; do
+      install -d -m 0755 "/etc/systemd/system/cloudpilot-$role.service.d"
+      cat >"/etc/systemd/system/cloudpilot-$role.service.d/zzzzz-cloudpilot-ops.conf" <<'CONF'
+[Service]
+EnvironmentFile=/etc/cloudpilot/multitenant-hosting.env
+CONF
+      chmod 0644 "/etc/systemd/system/cloudpilot-$role.service.d/zzzzz-cloudpilot-ops.conf"
+    done
+    systemctl daemon-reload
+  fi
 fi
 printf '%s\n' "$origin" >"$inputs/frontend-origin"
 printf '{"platform":"linux","node":"22","npm":"ci","build":"pinned","tests":"isolated","frontend_inputs":"%s"}\n' "$origin" >"$scratch/provenance.json"

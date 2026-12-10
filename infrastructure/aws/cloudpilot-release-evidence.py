@@ -899,13 +899,23 @@ def console_firewall(mode, scope):
     return containers
 
 
-def unit_dependency_environment(unit):
+def service_properties(unit):
     service = "org.freedesktop.systemd1"
     name = unit.replace("-", "_2d").replace(".", "_2e")
     reply = json.loads(run(["busctl", "--system", "--json=short", "call", service, f"/org/freedesktop/systemd1/unit/{name}",
                             "org.freedesktop.DBus.Properties", "GetAll", "s", f"{service}.Service"]))
     require(reply["type"] == "a{sv}" and len(reply["data"]) == 1, "invalid-service-environment")
-    properties = reply["data"][0]
+    return reply["data"][0]
+
+
+def unit_environment_files(unit):
+    properties = service_properties(unit)
+    require(properties["EnvironmentFiles"]["type"] == "a(sb)", "invalid-service-environment")
+    return properties["EnvironmentFiles"]["data"]
+
+
+def unit_dependency_environment(unit):
+    properties = service_properties(unit)
 
     def value(key, signature):
         require(properties[key]["type"] == signature, "invalid-service-environment")
@@ -1007,6 +1017,7 @@ def console_effective_flags(mode, scope):
     allowed = scope.get("approved_repositories")
     require(isinstance(allowed, list) and all(isinstance(item, str) and re.fullmatch(r"[a-z0-9_.-]+/[a-z0-9_.-]+", item)
                                               for item in allowed), "unapproved-repository-policy")
+    approved_ops = set(config["operational_overlays"]())
     snapshot = []
     pg = postgres_target()
     for role in ("api", "web", "worker"):
@@ -1029,6 +1040,9 @@ def console_effective_flags(mode, scope):
                           Path(f"/proc/{pid}/environ").read_bytes().split(b"\0") if entry)
             if root == NEW_ROOT:
                 expected = {"api": api, "web": web, "worker": worker}[role]
+                ops = config["operational_assignments"](
+                    [path for path, _optional in unit_environment_files(unit) if path in approved_ops])
+                expected = dict(expected, **ops)
                 require(all(values.get(key) == value for key, value in expected.items()), "console-process-configuration-mismatch")
         else:
             require(mode in STOPPED_MODES and state in {"failed", "inactive"} and pid == "0",
