@@ -247,6 +247,9 @@ jobs:
       - name: Run deployment fixtures
         if: success() || failure()
         run: sudo python3 infrastructure/aws/cloudpilot-release.test.py -v
+      - name: Test operational overlay policy validation
+        if: success() || failure()
+        run: sudo python3 -B infrastructure/aws/cloudpilot-release-console-config.test.py -v
       - name: Test target migration and rollback gates
         if: success() || failure()
         run: python3 -B infrastructure/aws/cloudpilot-release-migrate.test.py -v

@@ -22,6 +22,92 @@ WORKLOAD_OPTIONAL = {"WORKLOAD_CONTROL_DOMAIN", "WORKLOAD_HEALTH_PATH", "WORKLOA
                      "WORKLOAD_MULTI_TENANT_ENABLED"}
 RATE_LIMIT = {"RATE_LIMIT_WINDOW_MS": (1000, 2147483647), "RATE_LIMIT_MAX": (1, 100000)}
 
+# Approved persistent operational overlays. The manifest lives beside the
+# overlay files it approves; every listed path must stay inside that same
+# directory, end in .env, and contain only WORKLOAD_* assignments so an
+# operational override can never weaken release-controlled security flags.
+OPS_MANIFEST = "/etc/cloudpilot/operational-overlays"
+OPS_KEY = re.compile(r"WORKLOAD_[A-Z0-9_]+")
+OPS_FILE_MAX = 1024 * 1024
+OPS_MANIFEST_MAX = 64 * 1024
+
+
+def _ops_safe(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == 0
+            and not info.st_mode & 0o022 and info.st_nlink == 1)
+
+
+def operational_overlays(manifest=OPS_MANIFEST):
+    """Approved persistent operational EnvironmentFile paths.
+
+    Returns an empty list when no manifest exists. Any unsafe manifest,
+    unsafe listed file, duplicate entry or out-of-root path fails closed.
+    """
+    try:
+        descriptor = os.open(manifest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        raise ValueError("unsafe operational overlay manifest") from error
+    with os.fdopen(descriptor, "rb") as file:
+        info = os.fstat(file.fileno())
+        if not (_ops_safe(info) and info.st_size <= OPS_MANIFEST_MAX):
+            raise ValueError("unsafe operational overlay manifest")
+        raw = file.read(OPS_MANIFEST_MAX + 1)
+    if len(raw) > OPS_MANIFEST_MAX:
+        raise ValueError("oversized operational overlay manifest")
+    ops_root = os.path.join(os.path.dirname(os.fspath(manifest)), "")
+    if ops_root == "/":
+        raise ValueError("unsafe operational overlay root")
+    approved = []
+    for line in raw.decode("utf-8").splitlines():
+        entry = line.strip()
+        if not entry or entry.startswith("#"):
+            continue
+        if not entry.startswith(ops_root):
+            raise ValueError("operational overlay outside approved root")
+        rest = entry[len(ops_root):]
+        if (not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.env", rest)
+                or ".." in rest.split("/") or "//" in rest or entry in approved):
+            raise ValueError("unapproved operational overlay entry")
+        try:
+            info = os.lstat(entry)
+        except FileNotFoundError:
+            raise ValueError("missing operational overlay file")
+        if not (_ops_safe(info) and info.st_size <= OPS_FILE_MAX):
+            raise ValueError("unsafe operational overlay file")
+        approved.append(entry)
+    return approved
+
+
+def operational_assignments(paths):
+    """Merged WORKLOAD_* assignments from approved operational overlays.
+
+    Files are applied in the given (systemd) order so the last assignment
+    wins, matching EnvironmentFile precedence. Every file must be a safe
+    regular file and may only define WORKLOAD_* keys.
+    """
+    values = {}
+    for path in paths:
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            raise ValueError("missing operational overlay file")
+        except OSError as error:
+            raise ValueError("unsafe operational overlay file") from error
+        with os.fdopen(descriptor, "rb") as file:
+            info = os.fstat(file.fileno())
+            if not (_ops_safe(info) and info.st_size <= OPS_FILE_MAX):
+                raise ValueError("unsafe operational overlay file")
+            raw = file.read(OPS_FILE_MAX + 1)
+        if len(raw) > OPS_FILE_MAX:
+            raise ValueError("oversized operational overlay file")
+        for key, value in assignments(raw.decode("utf-8")).items():
+            if not OPS_KEY.fullmatch(key):
+                raise ValueError("operational overlay key outside workload policy")
+            values[key] = value
+    return values
+
 
 def read_private(path):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), encoding="ascii") as file:

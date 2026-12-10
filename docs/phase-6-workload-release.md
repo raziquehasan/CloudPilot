@@ -133,6 +133,18 @@ The code validates `WORKLOAD_DOMAIN` as a lowercase registrable ICANN domain sep
 
 `WORKLOAD_MULTI_TENANT_ENABLED` is an optional operator flag, disabled unless set to exactly `true`. When enabled, `WORKLOAD_APPROVED_PROJECTS` may be empty: any project whose repository is GitHub-connected through an ACTIVE installation and whose runtime verifiably executed on the isolated backend (non-loopback private bind host, immutable commit/image identity) may publish public routes under the workload domain. Static approvals remain honored when present. Multi-tenant mode additionally requires the worker to run `BUILD_EXECUTOR=isolated` and `RUNTIME_EXECUTOR=isolated` with both backends probing verified strong, resource-limit and network isolation; otherwise the hosting gateway refuses to start. Untrusted repositories still require all three isolation capabilities at build and runtime admission — the flag never authorizes local execution or falsifies capabilities.
 
+### Approved operational overlays
+
+Persistent operational policy may live outside the signed release inputs in root-owned `EnvironmentFile` drop-ins that sort after the release overlay (for example `zzzzz-cloudpilot-multitenant.conf`). The release runner recognizes them only through an explicit approval manifest at `/etc/cloudpilot/operational-overlays`:
+
+- The manifest is a root-owned mode-0600 regular file (single link, no group/other write) listing one approved `.env` path per line. Every listed path must resolve inside `/etc/cloudpilot/`, contain no `..` or duplicate entries, and point to a root-owned mode-0600-or-stricter regular file of at most 1 MiB.
+- Each approved file may contain only `WORKLOAD_*` assignments in the restricted `KEY=value` syntax. Operational overlays can never set or weaken release-controlled security flags such as executor, recovery, admission, or trusted-local-only settings.
+- Ordering is enforced in both directions: an approved overlay may only appear after the previous-release overlay at baseline recording and after the candidate overlay at target verification. Any other trailing `EnvironmentFile` — approved or not — fails `record-settings`/`verify-settings`. An approved overlay placed before the release overlay fails as an precedence violation.
+- Overlay contents are folded into `EnvironmentFileContents` fingerprints, so drift between transaction preparation and activation fails closed. Effective process environment checks merge approved `WORKLOAD_*` assignments over the release values, preserving operational precedence without weakening flag verification.
+- A missing manifest approves nothing: any trailing overlay then fails the ordering check. Rollback never touches operator-owned drop-ins or the manifest.
+
+To approve or rotate an operational overlay, update the env file and manifest together under the same root-owned permissions, then run `systemctl daemon-reload`. Removing a manifest entry while its drop-in remains loaded makes the next fingerprint check fail until the drop-in is removed and systemd is reloaded.
+
 ## Backup and release
 
 Record the current service identities, running commit, loopback listeners, environment and unit fingerprints, signed artifact inputs, Docker and firewall invocation IDs, maintenance epoch, and previous public Nginx configuration. Reconcile the live values before preparing approval evidence. Keep the recovery features disabled. Verify public traffic enters only through Nginx and that the approved workload bridge cannot route to PostgreSQL, Redis, the control plane, or metadata. Keep existing EC2 security group ports unchanged.

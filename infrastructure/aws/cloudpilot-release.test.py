@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shutil
 import subprocess
 import tempfile
 import time
@@ -93,7 +94,20 @@ ctl() {
     touch "$sandbox/environment-changed"
     printf 'INTRUDER=1\n' >>"$sandbox/environment"
   fi
-  local unit dropin
+  if [[ $fault == ops-changed && ! -e $sandbox/ops-changed ]]; then
+    touch "$sandbox/ops-changed"
+    printf 'WORKLOAD_AUTO_PUBLISH_SINCE=2020-01-01T00:00:00Z\n' \
+      >>"$sandbox/cloudpilot-config/multitenant-hosting.env"
+  fi
+  if [[ $fault == extra-dropin && ! -e $sandbox/extra-dropin ]]; then
+    touch "$sandbox/extra-dropin"
+    local intruder_unit
+    for intruder_unit in "${units[@]}"; do
+      printf '[Service]\nEnvironmentFile=%s\n' "$sandbox/environment" \
+        >"$sandbox/$intruder_unit/extra.conf"
+    done
+  fi
+  local unit dropin conf
   for unit in "${units[@]}"; do
     dropin=$(override "$unit")
     if [[ -f $dropin && ! -L $dropin ]]; then
@@ -107,6 +121,14 @@ ctl() {
     else
       rm -f "$sandbox/$unit.loaded"
     fi
+    # systemd only reparses drop-ins at daemon-reload: record which *.conf
+    # files were loaded so later additions stay invisible until the next
+    # reload, while contents are still read live like the real unit files.
+    : >"$sandbox/$unit.dropins"
+    for conf in "$sandbox/$unit"/*.conf; do
+      [[ -e $conf ]] || continue
+      basename -- "$conf" >>"$sandbox/$unit.dropins"
+    done
   done
 }
 bounded() {
@@ -170,6 +192,14 @@ interface = sys.argv[-1].rsplit(".", 1)[-1]
 unit = sys.argv[5].rsplit("/", 1)[-1].replace("_2d", "-").replace("_2e", ".")
 loaded_conf = root / f"{unit}.loaded-conf"
 loaded = loaded_conf.is_file()
+# Drop-ins present before the first observation model the already-loaded
+# boot state; ctl daemon-reload refreshes the name list for later changes.
+dropins_file = root / f"{unit}.dropins"
+if not dropins_file.exists():
+    with dropins_file.open("w") as out:
+        for conf in sorted((root / unit).glob("*.conf")):
+            print(conf.name, file=out)
+loaded_dropins = dropins_file.read_text().splitlines()
 stopped = (root / f"{unit}.stopped").exists()
 phase6 = os.getenv("phase6_fixture") == "yes"
 names = json.loads((root / "properties").read_text())
@@ -190,18 +220,19 @@ props["DropInPaths"] = {"type": "as", "data": [str(root / "unrelated.conf")]}
 props["EnvironmentFiles"] = {"type": "a(sb)", "data": [[str(root / "environment"), False]]}
 if loaded:
     candidate = working_directory == str(root / "new")
-    for line in loaded_conf.read_text().splitlines():
+# systemd merges drop-ins in lexical order at daemon-reload time, so every
+# loaded *.conf contributes its EnvironmentFile lines at its sorted position.
+for name in loaded_dropins:
+    dropin = root / unit / name
+    props["DropInPaths"]["data"].append(str(dropin))
+    for line in dropin.read_text().splitlines():
         if line.startswith("EnvironmentFile="):
             props["EnvironmentFiles"]["data"].append([line.split("=", 1)[1], False])
-    if candidate and os.environ["fault"] == "overlay-duplicate":
-        props["EnvironmentFiles"]["data"].append(list(props["EnvironmentFiles"]["data"][-1]))
-    if candidate and os.environ["fault"] == "overlay-order" and len(props["EnvironmentFiles"]["data"]) > 1:
-        props["EnvironmentFiles"]["data"][-2], props["EnvironmentFiles"]["data"][-1] = \
-            props["EnvironmentFiles"]["data"][-1], props["EnvironmentFiles"]["data"][-2]
-    name = "zz-cloudpilot-phase6.conf" if phase6 else "99-cloudpilot-release.conf"
-    props["DropInPaths"]["data"].append(str(root / unit / name))
-if loaded and working_directory == str(root / "new") and os.environ["fault"] == "extra-dropin":
-    props["DropInPaths"]["data"].append(str(root / unit / "extra.conf"))
+if loaded and candidate and os.environ["fault"] == "overlay-duplicate":
+    props["EnvironmentFiles"]["data"].append(list(props["EnvironmentFiles"]["data"][-1]))
+if loaded and candidate and os.environ["fault"] == "overlay-order" and len(props["EnvironmentFiles"]["data"]) > 1:
+    props["EnvironmentFiles"]["data"][-2], props["EnvironmentFiles"]["data"][-1] = \
+        props["EnvironmentFiles"]["data"][-1], props["EnvironmentFiles"]["data"][-2]
 props["Environment"] = {"type": "as", "data": [f"{key}=false" for key in (
     "AWS_INVENTORY_ENABLED", "AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED", "PERSONA_ASSISTANT_READ_ONLY"
 )]}
@@ -276,6 +307,8 @@ class ReleaseTests(unittest.TestCase):
             (self.root / name).write_text("# fixture\n")
         (self.root / "bus.py").write_text(BUS)
         (self.root / "properties").write_text(json.dumps(PROPERTY_NAMES))
+        (self.root / "cloudpilot-release-console-config.py").write_text(
+            Path(__file__).with_name("cloudpilot-release-console-config.py").read_text())
         script = LIBRARY + FIXTURE + ENTRY + MAIN
         replacements = {
             "/var/lib/cloudpilot-release-0a4afa1": str(self.state),
@@ -365,6 +398,27 @@ class ReleaseTests(unittest.TestCase):
         self.script.write_text(script.replace(ENTRY, launch + ENTRY, 1))
         self.previous_state = previous_state
         self.previous_inputs = previous_inputs
+
+    def enable_operational_overlay(self, units=(API, WORKER), env_text=None, manifest=True):
+        """Install an approved persistent operational overlay like production's
+        zzzzz-cloudpilot-multitenant.conf drop-ins."""
+        config_dir = self.root / "cloudpilot-config"
+        config_dir.mkdir(exist_ok=True)
+        env = config_dir / "multitenant-hosting.env"
+        env.write_text(env_text if env_text is not None else
+                       "WORKLOAD_HOSTING_ENABLED=true\n"
+                       "WORKLOAD_MULTI_TENANT_ENABLED=true\n"
+                       "WORKLOAD_AUTO_PUBLISH_SINCE=2026-12-09T18:26:07Z\n")
+        env.chmod(0o600)
+        if manifest:
+            manifest_path = config_dir / "operational-overlays"
+            manifest_path.write_text(f"{env}\n")
+            manifest_path.chmod(0o600)
+        for unit in units:
+            (self.root / unit / "zzzzz-cloudpilot-ops.conf").write_text(
+                f"[Service]\nEnvironmentFile={env}\n")
+        self.ops_env = env
+        self.ops_manifest = config_dir / "operational-overlays"
 
     def evidence_for(self, mode, stale_gate=None, attestation_gate=None):
         for gate in ("release-provenance", "effective-flags", "identity-permissions", "dependency-health",
@@ -481,9 +535,112 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(fault=fault):
                 self.setUp()
                 self.enable_phase6_upgrade()
-                (self.root / API / "extra.conf").write_text("[Service]\nEnvironmentFile=/tmp/x\n")
                 self.release("deploy", fault, stage)
+                if fault == "extra-dropin":
+                    # The unauthorized drop-in persists on disk like a real
+                    # intruder file; rollback stays fail-closed until an
+                    # operator removes it and reloads systemd.
+                    for unit in (API, WEB, WORKER):
+                        intruder = self.root / unit / "extra.conf"
+                        if intruder.exists():
+                            intruder.unlink()
+                        dropins = self.root / f"{unit}.dropins"
+                        if dropins.exists():
+                            dropins.write_text("".join(
+                                line for line in dropins.read_text().splitlines(keepends=True)
+                                if line.strip() != "extra.conf"))
                 self.release("rollback")
+
+    def test_phase6_upgrade_with_operational_overlay_records_and_restores(self):
+        # Production shape: previous release overlay, then the approved
+        # persistent operational overlay as the final EnvironmentFile.
+        self.enable_phase6_upgrade()
+        self.enable_operational_overlay()
+        self.release("deploy")
+        self.assertTrue((self.state / "migration-verified").is_file())
+        for unit in (API, WEB, WORKER):
+            self.assertTrue(self.override(unit).is_file())
+        self.release("rollback")
+        self.assertTrue((self.state / "rollback-verified").is_file())
+        for unit in (API, WEB, WORKER):
+            self.assertTrue(self.override(unit).samefile(self.previous_state / f"{unit}.conf"))
+            self.assertFalse((self.root / f"{unit}.stopped").exists())
+        # The operational overlay is operator-owned and survives rollback.
+        self.assertTrue(self.ops_env.is_file())
+        self.assertIn("WORKLOAD_MULTI_TENANT_ENABLED=true", self.ops_env.read_text())
+
+    def test_operational_overlay_first_deploy_and_repeat_upgrade(self):
+        self.enable_phase6()
+        self.enable_operational_overlay()
+        self.release("deploy")
+        self.release("rollback")
+        self.assert_restored()
+        # A repeated upgrade against the same approved previous overlay passes.
+        shutil.rmtree(self.state)
+        self.release("deploy")
+        self.assertTrue((self.state / "migration-verified").is_file())
+
+    def test_operational_overlay_drift_between_preparation_and_activation(self):
+        self.enable_phase6_upgrade()
+        self.enable_operational_overlay()
+        self.release("deploy", "ops-changed", "verify-settings")
+        self.enable_operational_overlay()
+        self.release("rollback")
+        self.assertTrue((self.state / "rollback-verified").is_file())
+        for unit in (API, WEB, WORKER):
+            self.assertTrue(self.override(unit).samefile(self.previous_state / f"{unit}.conf"))
+
+    def test_operational_overlay_rejects_unauthorized_and_unsafe_entries(self):
+        scenarios = []
+        # Unapproved trailing environment file after the operational overlay.
+        scenarios.append(("extra-env", lambda: (
+            (self.root / "cloudpilot-config" / "intruder.env").write_text("WORKLOAD_X=1\n"),
+            (self.root / API / "zzzzzz-intruder.conf").write_text(
+                f"[Service]\nEnvironmentFile={self.root / 'cloudpilot-config' / 'intruder.env'}\n"))))
+        # Operational overlay before the release overlay changes precedence.
+        scenarios.append(("early-ops", lambda: (
+            (self.root / API / "aa-ops.conf").write_text(
+                f"[Service]\nEnvironmentFile={self.ops_env}\n"),
+            (self.root / API / "zzzzz-cloudpilot-ops.conf").unlink())))
+        # Operational overlay content outside the WORKLOAD_* policy.
+        scenarios.append(("foreign-key", lambda: self.enable_operational_overlay(
+            env_text="DATABASE_URL=postgresql://evil\n")))
+        # Unsafe overlay file permissions.
+        scenarios.append(("unsafe-mode", lambda: self.ops_env.chmod(0o666)))
+        # Symlink substitution.
+        scenarios.append(("symlink", lambda: (
+            self.ops_env.rename(self.root / "cloudpilot-config" / "real.env"),
+            self.ops_env.symlink_to(self.root / "cloudpilot-config" / "real.env"))))
+        # Manifest entry for a missing file.
+        scenarios.append(("missing-file", lambda: (
+            self.ops_manifest.write_text(f"{self.root / 'cloudpilot-config' / 'gone.env'}\n"))))
+        # Duplicate manifest entries.
+        scenarios.append(("duplicate-entry", lambda: (
+            self.ops_manifest.write_text(f"{self.ops_env}\n{self.ops_env}\n"))))
+        # Manifest listing a path outside the approved root.
+        scenarios.append(("outside-root", lambda: (
+            self.ops_manifest.write_text("/etc/passwd.env\n"))))
+        for fault, apply in scenarios:
+            with self.subTest(fault=fault):
+                self.setUp()
+                self.enable_phase6_upgrade()
+                self.enable_operational_overlay()
+                apply()
+                self.release("deploy", failure="record-settings")
+                self.assertFalse((self.state / "interruption-started").exists())
+
+    def test_operational_overlay_requires_manifest_approval(self):
+        self.enable_phase6_upgrade()
+        self.enable_operational_overlay(manifest=False)
+        self.release("deploy", failure="record-settings")
+        self.assertFalse((self.state / "interruption-started").exists())
+
+    def test_operational_overlay_rejects_tampered_previous_fingerprint(self):
+        self.enable_phase6_upgrade()
+        self.enable_operational_overlay()
+        self.release("deploy")
+        (self.previous_inputs / "api.env").write_text("TAMPERED=1\n")
+        self.release("rollback", failure="verify-settings")
 
     def test_phase6_gateway_failure_blocks_cutover_and_allows_verified_resume(self):
         self.enable_phase6()
