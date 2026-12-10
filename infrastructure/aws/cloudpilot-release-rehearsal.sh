@@ -424,10 +424,12 @@ ENV
     # Production-shaped persistent operational overlay: approved manifest,
     # root-owned env file, and zzzzz drop-ins that sort after the release
     # overlay so operational policy keeps top EnvironmentFile precedence.
+    # WORKLOAD_MULTI_TENANT_ENABLED stays unset here: multi-tenant admission
+    # requires verified isolated executors the rehearsal worker does not
+    # provide, while the override cutoff still proves precedence.
     install -d -m 0700 /etc/cloudpilot
     cat >"/etc/cloudpilot/multitenant-hosting.env" <<'ENV'
 WORKLOAD_HOSTING_ENABLED=true
-WORKLOAD_MULTI_TENANT_ENABLED=true
 WORKLOAD_AUTO_PUBLISH_SINCE=2026-12-09T18:26:07Z
 ENV
     chmod 0600 /etc/cloudpilot/multitenant-hosting.env
