@@ -25,6 +25,10 @@ cleanup() {
 trap cleanup EXIT
 mkdir -- "$dropin" "$scratch/old" "$scratch/new"
 sed '/^case \${1:-} in$/,$d' "$source_script" >"$scratch/library"
+# The sourced library resolves toolkit-relative helpers from its own
+# directory; provide the operational overlay policy next to it.
+cp -- "$(dirname -- "$source_script")/cloudpilot-release-console-config.py" \
+  "$scratch/cloudpilot-release-console-config.py"
 # shellcheck source=/dev/null
 source "$scratch/library"
 # Both pins come from the dynamically sourced runner library.
