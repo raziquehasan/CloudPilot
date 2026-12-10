@@ -18,7 +18,8 @@ cleanup() {
   rm -f -- "$dropin/99-cloudpilot-release.conf" "$fragment"
   rmdir -- "$dropin"
   systemctl daemon-reload
-  rm -f -- "$scratch/library" "$scratch/fingerprint-key"
+  rm -f -- "$scratch/library" "$scratch/fingerprint-key" \
+    "$scratch/cloudpilot-release-console-config.py"
   rmdir -- "$scratch/old" "$scratch/new" "$scratch"
   exit "$status"
 }
