@@ -40,7 +40,6 @@
     ["application_routes_runtimeGeneration_check", "CHECK ((\"runtimeGeneration\" > 0))", true],
     ["application_routes_upstreamPort_check", "CHECK (((\"upstreamPort\" >= 1) AND (\"upstreamPort\" <= 65535)))", true]
   ],
-  "customTriggers": 0,
   "enums": {"ApplicationRouteKind": ["STABLE", "PREVIEW"], "ApplicationRouteStatus": ["PENDING", "PROVISIONING", "VERIFYING", "ACTIVE", "FAILED", "DISABLED"]},
   "github": [
     ["githubAppId", "bigint", false, null, "", ""],
