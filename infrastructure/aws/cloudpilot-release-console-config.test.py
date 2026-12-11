@@ -64,6 +64,30 @@ class OperationalOverlayTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.overlays()
 
+    def test_submission_credentials_are_private_phase6_overlays_bound_to_service_role(self):
+        path = self.root / "submission-api.env"
+        db = "postgresql://cloudpilot_api:pw@127.0.0.1:5433/fixture?schema=public"
+        redis = "redis://cloudpilot-api:pw@127.0.0.1:6379/0"
+        content = f"DATABASE_URL={db}\nREDIS_URL={redis}\n"
+        path.write_text(content)
+        path.chmod(0o600)
+        approved = POLICY["approved_unit_overlays"]
+        merge = POLICY["unit_overlay_assignments"]
+        self.assertEqual(approved("api", True, self.manifest), [str(self.env), str(path)])
+        self.assertEqual(approved("worker", True, self.manifest), [str(self.env)])
+        self.assertEqual(approved("api", False, self.manifest), [str(self.env)])
+        self.assertEqual(merge([str(self.env), str(path)], "api", True, self.manifest)["DATABASE_URL"], db)
+        for bad in (content.replace("cloudpilot_api", "postgres"),
+                    content.replace("cloudpilot-api", "default"),
+                    content + "AUTO_RECOVERY_ENABLED=true\n"):
+            path.write_text(bad)
+            with self.assertRaises(ValueError):
+                merge([str(path)], "api", True, self.manifest)
+        path.write_text(content)
+        path.chmod(0o644)
+        with self.assertRaises(ValueError):
+            merge([str(path)], "api", True, self.manifest)
+
     def test_assignments_merge_in_order_and_enforce_workload_keys(self):
         second = self.root / "second.env"
         second.write_text("WORKLOAD_AUTO_PUBLISH_SINCE=2026-12-10T00:00:00Z\n")

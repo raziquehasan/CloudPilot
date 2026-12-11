@@ -87,6 +87,11 @@ def main(archive_path):
         for name in ("access-closed.conf", "access-restricted.conf", "console-proxy.conf", "console-allowlist.conf",
                      "persona-public-proxy.conf"):
             (root / name).write_text(read_template(name))
+        ingress_marker = root / "ingress.open"
+        barrier = (templates.parent / "aws" / "submission-ingress.nginx.inc").read_text()
+        (root / "submission-ingress.inc").write_text(
+            barrier.replace("/var/lib/cloudpilot-submission/ingress.open", str(ingress_marker))
+        )
         vhost = (read_template("cloudpilot-site.conf").replace("listen 443 ssl", f"listen 127.0.0.1:{port} ssl")
                  .replace("/srv/cloudpilot/landing/current", str(site))
                  .replace("/etc/letsencrypt/live/getcloudpilot.in/fullchain.pem", str(root / "cert.pem"))
@@ -102,14 +107,17 @@ def main(archive_path):
 
         blocked = ("/api/persona/public", "/api/persona/public/chat", "/api/persona/public/threads/other",
                    "/api/persona/agents", "/api/persona/architect", "/health", "/metrics", "/api/v1/health/ready")
-        for mode in ("closed", "restricted", "denied"):
+        for mode in ("closed", "restricted", "maintenance", "denied"):
             include = "closed" if mode == "closed" else "restricted"
             if mode == "denied":
                 (root / "console-allowlist.conf").write_text("deny all;\n")
             config = root / "nginx.conf"
             temp_paths = " ".join(f"{name}_temp_path {root}/{name};" for name in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
+            site_config = vhost.replace("access-closed.conf", f"access-{include}.conf")
+            if mode == "maintenance":
+                site_config = site_config.replace("server {", f"server {{ include {root}/submission-ingress.inc;", 1)
             config.write_text(f"master_process off; pid {root}/nginx.pid; error_log stderr; events {{}} http {{ access_log off; {temp_paths} "
-                              f"{vhost.replace('access-closed.conf', f'access-{include}.conf')} }}")
+                              f"{site_config} }}")
             command = ["nginx", "-p", f"{root}/", "-c", str(config), "-e", "stderr"]
             subprocess.run([*command, "-t"], check=True)
             with subprocess.Popen([*command, "-g", "daemon off;"]) as nginx:
@@ -126,6 +134,8 @@ def main(archive_path):
                     for path in blocked:
                         request(path, 404)
                     workspace_path = "/api/persona/workspace/fixture/agents"
+                    guest = {"Cookie": "__Host-cloudpilot_session=fixture; cloudpilot_public_guest=fixture-guest",
+                             "Authorization": "Bearer dashboard-fixture"}
                     if mode == "closed":
                         request("/api/persona/public/agents", 404)
                         request("/api/persona/public/chat", 404, method="POST")
@@ -148,13 +158,20 @@ def main(archive_path):
                                      "/api/v1/github/installations/authorize/callback?code=fixture"):
                             assert request(path, 200)[1] == path.encode("ascii")
                         request("/socket.io/", 101, Upgrade="websocket", Connection="Upgrade")
+                    elif mode == "maintenance":
+                        request(workspace_path, 401)
+                        request(workspace_path, 200, Cookie="__Host-cloudpilot_session=fixture")
+                        request("/api/persona/public/agents", 200, **guest)
+                        for path in ("/api/persona/public/chat", "/api/persona/public/threads",
+                                     "/api/persona/workspace/fixture/chat", "/api/v1/projects/fixture/deployments",
+                                     "/api/v1/github/webhook"):
+                            assert request(path, 503, method="POST", **guest)[1] == b"cloudpilot submission ingress sealed\n"
+                        ingress_marker.touch()
                     else:
                         request(workspace_path, 403)
                         for path in ("/login", "/dashboard", "/api/v1/auth/github/start", "/socket.io/"):
                             request(path, 403)
                     if mode != "closed":
-                        guest = {"Cookie": "__Host-cloudpilot_session=fixture; cloudpilot_public_guest=fixture-guest",
-                                 "Authorization": "Bearer dashboard-fixture"}
                         headers, body = request("/api/persona/public/agents", 200, **guest)
                         assert headers["Cache-Control"] == "no-store" and body == b"public discovery"
                         for path in ("/api/persona/public/chat", "/api/persona/public/threads"):

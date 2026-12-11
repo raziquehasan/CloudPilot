@@ -36,3 +36,5 @@ redis-data
 *.cer
 __pycache__/
 *.py[cod]
+# Disposable local PostgreSQL cluster
+/.fixture-postgres/

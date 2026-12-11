@@ -12,6 +12,7 @@ import re
 import runpy
 import select
 import shlex
+import socket
 import stat
 import subprocess
 import sys
@@ -273,7 +274,8 @@ def load_scope(identity, mode, gate):
     require(isinstance(reference, str) and re.fullmatch(REFER, reference), "invalid-reference")
     interval = scope.get("interval_seconds")
     require(type(interval) is int and 1 <= interval <= 90, "unverified-observation-interval")
-    if gate in ("queue-drain", "dependency-health") or (PHASE6 and mode in STOPPED_MODES):
+    if gate in ("queue-drain", "dependency-health") or (PHASE6 and
+            (mode in STOPPED_MODES or gate == "submission-barrier")):
         require(type(scope.get("redis_port")) is int and 1 <= scope["redis_port"] <= 65535
                 and type(scope.get("redis_db")) is int and 0 <= scope["redis_db"] <= 2147483647
                 and isinstance(scope.get("redis_prefix"), str)
@@ -914,7 +916,7 @@ def unit_environment_files(unit):
     return properties["EnvironmentFiles"]["data"]
 
 
-def unit_dependency_environment(unit):
+def unit_dependency_environment(unit, keys=DEPENDENCY_ENV):
     properties = service_properties(unit)
 
     def value(key, signature):
@@ -928,7 +930,7 @@ def unit_dependency_environment(unit):
     values = {}
     for entry in value("Environment", "as"):
         key, _, configured = entry.partition("=")
-        if key in DEPENDENCY_ENV:
+        if key in keys:
             require(key not in values, "ambiguous-service-dependency-environment")
             values[key] = configured
     for path, optional in value("EnvironmentFiles", "a(sb)"):
@@ -953,7 +955,7 @@ def unit_dependency_environment(unit):
             entry = re.fullmatch(r"([A-Za-z_][A-Za-z_0-9]*)=([A-Za-z0-9_.,:/@%+?&=~-]*)", line)
             require(entry is not None, "ambiguous-service-environment-file")
             key, configured = entry.groups()
-            if key in DEPENDENCY_ENV:
+            if key in keys:
                 require(key not in assigned, "ambiguous-service-dependency-environment")
                 assigned.add(key)
                 values[key] = configured
@@ -1017,7 +1019,6 @@ def console_effective_flags(mode, scope):
     allowed = scope.get("approved_repositories")
     require(isinstance(allowed, list) and all(isinstance(item, str) and re.fullmatch(r"[a-z0-9_.-]+/[a-z0-9_.-]+", item)
                                               for item in allowed), "unapproved-repository-policy")
-    approved_ops = set(config["operational_overlays"]())
     snapshot = []
     pg = postgres_target()
     for role in ("api", "web", "worker"):
@@ -1040,8 +1041,9 @@ def console_effective_flags(mode, scope):
                           Path(f"/proc/{pid}/environ").read_bytes().split(b"\0") if entry)
             if root == NEW_ROOT:
                 expected = {"api": api, "web": web, "worker": worker}[role]
-                ops = config["operational_assignments"](
-                    [path for path, _optional in unit_environment_files(unit) if path in approved_ops])
+                approved = set(config["approved_unit_overlays"](role, PHASE6))
+                ops = config["unit_overlay_assignments"](
+                    [path for path, _optional in unit_environment_files(unit) if path in approved], role, PHASE6)
                 expected = dict(expected, **ops)
                 require(all(values.get(key) == value for key, value in expected.items()), "console-process-configuration-mismatch")
         else:
@@ -1124,6 +1126,78 @@ def collect(mode, gate, write):
     return {"gate": gate, "verdict": "pass", "counts": second, "published": write}
 
 
+def live_submission_barrier(mode, scope):
+    """Observe the independent enforcement points while retaining operator attestation."""
+    if not PHASE6 or rehearsal_run_id() is not None:
+        return
+    target = migration_target(postgres_target())
+    roles = {"api": "cloudpilot_api", "worker": "cloudpilot_worker"}
+    require(all(target[f"{role}_db_role"] == name for role, name in roles.items()),
+            "submission-database-role-mismatch")
+    sql = Path(__file__).with_name("submission-database-check.sql").read_text(encoding="ascii")
+    counts = postgres(sql)
+    epoch = counts.get("admission_epoch")
+    require(type(epoch) is int and epoch >= target["admission_epoch"]
+            and (mode == "rollback" or epoch == target["admission_epoch"])
+            and counts == {"admission_epoch": epoch, "isolated_app_roles": 2, "enabled_guards": 16},
+            "database-submission-fence-unverified")
+
+    tool = Path(__file__).with_name("cloudpilot-submission-redis.py")
+    profile = Path("/etc/cloudpilot/submission-redis.json")
+    redis_tool = runpy.run_path(str(tool))
+    config, redis_target = redis_tool["load_config"](profile)
+    require(redis_target[:2] == ("127.0.0.1", scope["redis_port"])
+            and config["queue_prefix"] == scope["redis_prefix"] and config["observer"] == scope["redis_username"],
+            "redis-submission-target-mismatch")
+    run(["python3", "-I", str(tool), "check", "sealed", str(profile)], deadline=25)
+
+    backend_keys = {"BUILD_EXECUTOR", "RUNTIME_EXECUTOR", "ISOLATED_BUILD_BACKEND_URL",
+                    "ISOLATED_RUNTIME_BACKEND_URL"}
+    backend_url = None
+    docker_gid = run(["getent", "-s", "files", "group", "docker"]).split(":")[2]
+    for role in roles:
+        unit = f"cloudpilot-{role}.service"
+        keys = DEPENDENCY_ENV | (backend_keys if role == "worker" else set())
+        configured = unit_dependency_environment(unit, keys)
+        check_application_dependencies(configured, role, target, scope)
+        require(urlsplit(configured["REDIS_URL"]).username == f"cloudpilot-{role}",
+                "submission-redis-role-mismatch")
+        pid = unit_property(unit, "MainPID")
+        if pid != "0":
+            require(re.fullmatch(UID, pid), "unverified-submission-process")
+            values = dict(entry.decode().split("=", 1) for entry in
+                          Path(f"/proc/{pid}/environ").read_bytes().split(b"\0") if entry)
+            require(all(values.get(key) == configured.get(key) for key in keys),
+                    "submission-process-configuration-mismatch")
+            if role == "worker":
+                groups = next(line.split()[1:] for line in
+                              Path(f"/proc/{pid}/status").read_text().splitlines() if line.startswith("Groups:"))
+                require(docker_gid not in groups, "worker-has-docker-group")
+            require(unit_property(unit, "MainPID") == pid, "submission-process-changed")
+        if role == "worker":
+            run(["runuser", "-u", "cloudpilot-worker", "--", "test", "!", "-w", "/run/docker.sock"])
+            require(configured.get("BUILD_EXECUTOR") == configured.get("RUNTIME_EXECUTOR") == "isolated"
+                    and configured.get("ISOLATED_BUILD_BACKEND_URL") == configured.get("ISOLATED_RUNTIME_BACKEND_URL"),
+                    "submission-worker-executor-mismatch")
+            backend_url = configured.get("ISOLATED_RUNTIME_BACKEND_URL", "").rstrip("/")
+            require(re.fullmatch(r"http://172\.31\.14\.213:[0-9]{1,5}", backend_url),
+                    "unverified-submission-backend-target")
+
+    curl = ["curl", "-q", "--noproxy", "*", "--silent", "--show-error", "--max-time", "4", "--write-out", "%{http_code}"]
+    ingress = run([*curl, "--resolve", "getcloudpilot.in:443:127.0.0.1",
+                   "-X", "POST", "https://getcloudpilot.in/api/v1/submission-barrier-probe"])
+    require(ingress == "cloudpilot submission ingress sealed\n503", "submission-ingress-unsealed")
+    for method, path in (("POST", "/v1/builds"), ("PUT", "/v1/networks/submission-barrier-probe"),
+                         ("DELETE", "/v1/images/submission-barrier-probe")):
+        result = run([*curl, "-X", method, backend_url + path])
+        require(result == "cloudpilot isolated dispatch sealed\n503", "isolated-dispatch-unsealed")
+    try:
+        with socket.create_connection(("172.31.14.213", 18090), timeout=2):
+            raise Refusal("isolated-dispatch-upstream-reachable")
+    except (ConnectionRefusedError, TimeoutError):
+        pass
+
+
 def attest(mode, gate):
     require(mode != "recover-migration" or PHASE6, "migration-recovery-requires-phase6")
     require(CONSOLE and os.geteuid() == 0 and sys.stdin.isatty()
@@ -1132,11 +1206,15 @@ def attest(mode, gate):
     identity = scope_identity()
     scope = load_scope(identity, mode, gate)
     binding = recovery_binding(mode, scope)
+    if gate == "submission-barrier":
+        live_submission_barrier(mode, scope)
     token = f"approve {gate} {scope['reference']}"
     print("Confirm the independently reviewed evidence for this pinned gate. Type " + token, file=sys.stderr)
     require(input() == token and scope_identity() == identity and load_scope(identity, mode, gate) == scope
             and recovery_binding(mode, scope) == binding,
             "operator-attestation-not-confirmed")
+    if gate == "submission-barrier":
+        live_submission_barrier(mode, scope)
     record = evidence(gate, mode, identity, scope["reference"], int(time.time()), binding)
     record["source"] = "operator-attestation"
     publish(evidence_directory(), record, identity, binding)
@@ -1157,7 +1235,7 @@ def recovery_scope(mode):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=MODES)
-    parser.add_argument("gate", choices=(*GATES, "recovery-scope"))
+    parser.add_argument("gate", choices=(*GATES, "recovery-scope", "check-submission-barrier"))
     write = parser.add_mutually_exclusive_group()
     write.add_argument("--publish", action="store_true")
     write.add_argument("--attest", action="store_true")
@@ -1173,6 +1251,13 @@ def main():
         if args.gate == "recovery-scope":
             require(not args.publish and not args.attest, "invalid-recovery-scope-query")
             print(*recovery_scope(args.mode))
+            return 0
+        if args.gate == "check-submission-barrier":
+            require(PHASE6 and os.geteuid() == 0 and args.mode != "preflight"
+                    and not args.publish and not args.attest, "invalid-submission-barrier-check")
+            identity = scope_identity()
+            live_submission_barrier(args.mode, load_scope(identity, args.mode, "submission-barrier"))
+            print("Submission barrier check passed")
             return 0
         result = attest(args.mode, args.gate) if args.attest else collect(args.mode, args.gate, args.publish)
     except Refusal as error:

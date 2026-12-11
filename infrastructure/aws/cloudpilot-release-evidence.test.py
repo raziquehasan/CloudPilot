@@ -128,8 +128,8 @@ class EvidenceTests(unittest.TestCase):
             "validate": lambda *_: ({"WORKLOAD_AUTO_PUBLISH_SINCE": "release-value",
                                      "WORKLOAD_DOMAIN": "example.com"}, {}),
             "worker_values": lambda _directory: {"WORKLOAD_AUTO_PUBLISH_SINCE": "release-value"},
-            "operational_overlays": lambda _manifest=None: [ops_path],
-            "operational_assignments": lambda paths: (
+            "approved_unit_overlays": lambda _role, _phase6: [ops_path],
+            "unit_overlay_assignments": lambda paths, _role, _phase6: (
                 {"WORKLOAD_AUTO_PUBLISH_SINCE": "ops-value"} if paths == [ops_path] else {}),
         }
         units = {

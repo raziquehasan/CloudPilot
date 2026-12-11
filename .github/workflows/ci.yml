@@ -424,3 +424,57 @@ jobs:
         run: |
           env CLOUDPILOT_DISPOSABLE_FIXTURE=yes FIXTURE_POSTGRES_PORT="$FIXTURE_POSTGRES_PORT" \
             FIXTURE_REDIS_PORT="$FIXTURE_REDIS_PORT" python3 -B infrastructure/aws/cloudpilot-durable-dispatch.test.py -v
+
+  submission-containment:
+    name: Submission containment PG ${{ matrix.postgres }} Redis ${{ matrix.redis }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        include:
+          - postgres: '15'
+            redis: '7.0'
+          - postgres: '16'
+            redis: '7.4'
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_PASSWORD: fixture-admin
+          POSTGRES_DB: fixture
+        ports:
+          - 5432/tcp
+        options: --health-cmd "pg_isready -U postgres -d fixture" --health-interval 5s --health-timeout 3s --health-retries 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --workspace @cloudpilot/database --workspace @cloudpilot/queue --workspace @cloudpilot/worker
+      - name: Ensure local PostgreSQL client is present
+        run: |
+          if ! command -v psql >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+      - name: Test submission roles, Redis sealing, and Persona storage isolation
+        env:
+          FIXTURE_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+          REDIS_FIXTURE_VERSION: ${{ matrix.redis }}
+        run: |
+          set -euo pipefail
+          redis=cloudpilot-submission-fixture
+          docker run -d --name "$redis" -p 127.0.0.1::6379 "redis:$REDIS_FIXTURE_VERSION" \
+            sh -c 'touch /data/users.acl && exec redis-server --aclfile /data/users.acl'
+          trap 'docker rm -fv "$redis"' EXIT
+          for attempt in {1..15}; do
+            if docker exec "$redis" redis-cli ping | grep -qx PONG; then break; fi
+            sleep 1
+          done
+          docker exec "$redis" redis-cli ping | grep -qx PONG
+          binding=$(docker port "$redis" 6379/tcp)
+          CLOUDPILOT_DISPOSABLE_FIXTURE=yes CONTAINMENT_REDIS_CONTAINER="$redis" \
+            CONTAINMENT_REDIS_PORT="${binding##*:}" python3 -B infrastructure/aws/cloudpilot-submission-containment.test.py -v

@@ -95,6 +95,7 @@ check_evidence() {
       max_age=900
       ;;
     drain)
+      check_submission_barrier
       gates=(submission-barrier queue-drain database-outbox-drain recovery-drain)
       max_age=120
       ;;
@@ -158,6 +159,14 @@ if not isinstance(reference, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-
 ' "$directory/$gate.json" "$gate" "$old_sha" "$new_sha" "$mode" "$max_age" \
       "$docker_invocation" "$firewall_invocation" "$reference" "$binding" || fail
   done
+}
+
+check_submission_barrier() {
+  if [[ $phase6 == yes ]]; then
+    step='live-submission-barrier'
+    bounded 55s python3 -I "$toolkit/cloudpilot-release-evidence.py" \
+      --phase6 "$new_sha" "$mode" check-submission-barrier >/dev/null || fail
+  fi
 }
 
 no_jobs() {
@@ -243,8 +252,9 @@ unit, verify_flags, transition, inputs, phase6, previous_overlay = sys.argv[5:11
 ops_manifest, ops_policy_path = sys.argv[11:13]
 expected = set(sys.argv[13:])
 ops_policy = runpy.run_path(ops_policy_path)
+role = unit.removeprefix("cloudpilot-").removesuffix(".service")
 try:
-    approved_ops = frozenset(ops_policy["operational_overlays"](ops_manifest))
+    approved_ops = frozenset(ops_policy["approved_unit_overlays"](role, phase6 == "yes", ops_manifest))
 except (OSError, ValueError) as error:
     raise ValueError("unapproved operational overlay") from error
 dependencies = set("Requires Wants After Before BindsTo PartOf Requisite Conflicts Upholds RequiresMountsFor OnFailure OnSuccess PropagatesReloadTo PropagatesStopTo".split())
@@ -281,7 +291,6 @@ for name in expected:
         value = sorted(value)
     settings[name] = value
 
-role = unit.removeprefix("cloudpilot-").removesuffix(".service")
 overlay_roles = {"api", "web", "worker"} if phase6 == "yes" else {"api", "web"}
 console_file = f"{inputs}/{role}.env" if transition != "legacy" and role in overlay_roles else None
 if console_file and role == "web":
@@ -304,11 +313,9 @@ environment_files = properties["EnvironmentFiles"]
 if environment_files["type"] != "a(sb)":
     raise ValueError("unexpected environment file signature")
 if approved_ops:
-    # Approved operational overlays may only carry WORKLOAD_* assignments.
-    # Validate content before any ordering decision so unsafe policy fails
-    # at the earliest fingerprint check.
-    ops_policy["operational_assignments"](
-        [path for path, _optional in environment_files["data"] if path in approved_ops])
+    ops_policy["unit_overlay_assignments"](
+        [path for path, _optional in environment_files["data"] if path in approved_ops],
+        role, phase6 == "yes", ops_manifest)
 if console_file:
     entries = environment_files["data"]
     anchor = console_file if transition == "target" else previous_overlay
@@ -497,9 +504,9 @@ if console == "yes":
     api, web = policy["validate"](directory, phase6_commit or None)
     worker = policy["worker_values"](directory) if phase6_commit else {}
     expected = {"api": api, "web": web, "worker": worker}[role]
-    approved = set(policy["operational_overlays"](ops_manifest))
-    ops = policy["operational_assignments"](
-        [path for path in env_paths if path in approved])
+    approved = set(policy["approved_unit_overlays"](role, bool(phase6_commit), ops_manifest))
+    ops = policy["unit_overlay_assignments"](
+        [path for path in env_paths if path in approved], role, bool(phase6_commit), ops_manifest)
     expected = dict(expected, **ops)
     for name, value in expected.items():
         if [entry for key, _, entry in entries if key == name.encode()] != [value.encode()]:
@@ -1287,7 +1294,9 @@ elif [[ $mode != rollback && $mode != resume ]]; then
   step=deploy-daemon-reload
   ctl daemon-reload >/dev/null
   verify_config "$new"
+  check_submission_barrier
   start_units "$new"
+  check_submission_barrier
   step=confirm-new-runtime
   ask "HEALTH-$release_tag-VERIFIED" 'Confirm the private post-start worker, dependency, flag, firewall and workload evidence.'
   for unit in "${units[@]}"; do live_unit "$unit" "$new" || fail; done
@@ -1367,6 +1376,7 @@ elif [[ $mode == resume ]]; then
     install_recovered_overrides
   fi
 
+  check_submission_barrier
   step='resume-prestart-migration'
   migration closed || fail
   for unit in "${start_order[@]}"; do
@@ -1396,6 +1406,7 @@ elif [[ $mode == resume ]]; then
   done
 
   step=resume-postconditions
+  check_submission_barrier
   if [[ $phase6 == yes ]]; then verify_hosting_gateway; fi
   migration closed || fail
   no_jobs || fail
@@ -1469,7 +1480,9 @@ else
   step=rollback-daemon-reload
   ctl daemon-reload >/dev/null
   verify_config "$old"
+  check_submission_barrier
   start_units "$old"
+  check_submission_barrier
   step=confirm-old-runtime
   ask OLD-HEALTH-VERIFIED 'Confirm old worker, dependency, flag, firewall and workload evidence before completing rollback.'
   for unit in "${units[@]}"; do live_unit "$unit" "$old" || fail; done

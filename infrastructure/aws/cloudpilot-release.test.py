@@ -147,6 +147,10 @@ bounded() {
           printf '%s %064d\n' "${10}" 1 >"$state/trust-rotation"
           cat "$state/trust-rotation" ;;
         *)
+          if [[ ${!#} == check-submission-barrier ]]; then
+            [[ $fault != live-submission-barrier ]]
+            return
+          fi
           [[ ${!#} == recovery-scope ]] || return 1
           cat "$sandbox/approved-scope" ;;
       esac ;;
@@ -460,6 +464,11 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue((self.state / "migration-verified").is_file())
         self.release("rollback")
         self.assert_restored()
+
+    def test_phase6_requires_the_live_barrier_in_addition_to_attestation(self):
+        self.enable_phase6()
+        self.release("deploy", "live-submission-barrier", "live-submission-barrier")
+        self.assertFalse((self.state / "interruption-started").exists())
 
     def test_phase6_checks_nginx_before_interrupting_services(self):
         self.enable_phase6()
