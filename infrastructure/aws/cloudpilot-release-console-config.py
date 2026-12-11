@@ -118,6 +118,46 @@ def read_private(path):
         return file.read(16385)
 
 
+def credential_overlay(role, manifest=OPS_MANIFEST):
+    if role not in {"api", "worker"}:
+        return None
+    return os.path.join(os.path.dirname(os.fspath(manifest)), f"submission-{role}.env")
+
+
+def approved_unit_overlays(role, phase6, manifest=OPS_MANIFEST):
+    approved = operational_overlays(manifest)
+    path = credential_overlay(role, manifest) if phase6 else None
+    if path is not None and os.path.lexists(path):
+        if path in approved:
+            raise ValueError("credential overlay cannot be a workload overlay")
+        approved.append(path)
+    return approved
+
+
+def unit_overlay_assignments(paths, role, phase6, manifest=OPS_MANIFEST):
+    from urllib.parse import urlsplit
+
+    path = credential_overlay(role, manifest) if phase6 else None
+    values = operational_assignments([item for item in paths if item != path])
+    if path in paths:
+        if paths.count(path) != 1:
+            raise ValueError("duplicate credential overlay")
+        credentials = assignments(read_private(path))
+        if set(credentials) != {"DATABASE_URL", "REDIS_URL"}:
+            raise ValueError("unexpected credential overlay keys")
+        database = urlsplit(credentials["DATABASE_URL"])
+        redis = urlsplit(credentials["REDIS_URL"])
+        if not (database.scheme in {"postgres", "postgresql"} and database.username == f"cloudpilot_{role}"
+                and database.hostname == "127.0.0.1" and database.password and database.path
+                and database.query in {"", "schema=public"} and not database.fragment
+                and redis.scheme == "redis" and redis.username == f"cloudpilot-{role}"
+                and redis.hostname == "127.0.0.1" and redis.password and re.fullmatch(r"/[0-9]+", redis.path)
+                and not redis.query and not redis.fragment):
+            raise ValueError("unapproved application database or Redis credential")
+        values.update(credentials)
+    return values
+
+
 def assignments(text):
     values = {}
     for line in text.splitlines():

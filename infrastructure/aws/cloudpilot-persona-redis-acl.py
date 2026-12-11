@@ -14,11 +14,12 @@ from urllib.parse import unquote, urlsplit
 
 ALLOWED = {
     "+auth", "+hello", "+ping", "+info", "+select",
-    "+client|setinfo", "+client|setname",
+    "+client|setname",
     "+get", "+set", "+incr", "+expire", "+eval",
 }
 
 NAMESPACE = "~cloudpilot:persona:public:*"
+SETINFO = "+client|setinfo"
 
 
 def require(condition):
@@ -94,6 +95,19 @@ def redis_call(target, *commands):
     return json.loads(result.stdout)
 
 
+def supports_setinfo(call):
+    reply = call("COMMAND", "INFO", "client|setinfo")
+    require(isinstance(reply, list) and len(reply) == 1)
+    if reply[0] is None:
+        return False
+    require(isinstance(reply[0], list) and reply[0] and reply[0][0] == "client|setinfo")
+    return True
+
+
+def allowed_commands(setinfo):
+    return ALLOWED | ({SETINFO} if setinfo else set())
+
+
 def verify_acl(application, administrator):
     require(application[:2] == administrator[:2])
     require(application[2] != administrator[2])
@@ -131,10 +145,11 @@ def verify_acl(application, administrator):
     require(policy["selectors"] == [])
 
     commands = policy["commands"].split()
+    allowed = allowed_commands(supports_setinfo(lambda *args: redis_call(administrator, *args)))
 
     require(commands[0] == "-@all")
-    require(set(commands[1:]) == ALLOWED)
-    require(len(commands) == len(ALLOWED) + 1)
+    require(set(commands[1:]) == allowed)
+    require(len(commands) == len(allowed) + 1)
 
     for command in [
         ("GET", "cloudpilot:persona:public:thread:verification"),

@@ -28,7 +28,11 @@ export async function checkPublicRateLimit(
       60
     );
 
-    return Number(count) <= 20
+    if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 1) {
+      return "unavailable";
+    }
+
+    return count <= 20
       ? "allowed"
       : "limited";
   } catch {

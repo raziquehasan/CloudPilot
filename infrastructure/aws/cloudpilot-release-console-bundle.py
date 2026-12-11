@@ -50,6 +50,14 @@ PHASE6_TOOLKIT = (
     "docs/phase-6-migration-recovery.md",
     "infrastructure/aws/cloudpilot-persona-activation.sh",
     "infrastructure/aws/cloudpilot-persona-redis-acl.py",
+    "infrastructure/aws/cloudpilot-submission-redis.py",
+    "infrastructure/aws/submission-database-roles.sql",
+    "infrastructure/aws/submission-database-fence.sql",
+    "infrastructure/aws/submission-database-seal.sql",
+    "infrastructure/aws/submission-database-check.sql",
+    "infrastructure/aws/submission-backend.nginx.conf",
+    "infrastructure/aws/submission-ingress.nginx.inc",
+    "infrastructure/aws/workload-security/worker-isolated-only.conf",
     "docs/ai-assistant.md",
 )
 ARCHIVES = ("application.tar.gz", "toolkit.tar.gz", "landing-assets.tar.gz")

@@ -80,16 +80,29 @@ esac
 pid=$(systemctl show "$unit" -p MainPID --value)
 [[ $pid =~ ^[1-9][0-9]*$ && $(readlink "/proc/$pid/cwd") == "$application" &&
    $(stat -c %u "/proc/$pid") == "$(id -u cloudpilot-web)" ]]
-python3 -I - "$pid" "$release" <<'PY'
+verify_web_environment() {
+  python3 -I - "$pid" "$release" <<'PY'
 import sys
 from pathlib import Path
 
 pid, release = sys.argv[1:]
 entries = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
-prefix = b"CLOUDPILOT_RELEASE_ID="
-if [item[len(prefix):] for item in entries if item.startswith(prefix)] != [release.encode("ascii")]:
-    raise SystemExit(1)
+required = {
+    b"CLOUDPILOT_RELEASE_ID": release.encode("ascii"),
+    b"NODE_ENV": b"production",
+    b"NEXT_PUBLIC_EDGE": b"true",
+    b"API_INTERNAL_URL": b"http://127.0.0.1:8101",
+    b"PERSONA_ASSISTANT_READ_ONLY": b"false",
+    b"PERSONA_PUBLIC_AGENT_ID": b"",
+    b"NEXT_PUBLIC_PERSONA_PUBLIC_AGENT_ID": b"",
+}
+for name, value in required.items():
+    prefix = name + b"="
+    if [item[len(prefix):] for item in entries if item.startswith(prefix)] != [value]:
+        raise SystemExit(1)
 PY
+}
+verify_web_environment
 
 step=signed-release-verification
 receipt=$(timeout --kill-after=3s 180s python3 -I "$toolkit/cloudpilot-release-verify.py" verify \
@@ -184,6 +197,8 @@ chown root:cloudpilot-web "$stage/receipt"
 chmod 0640 "$stage/receipt"
 runuser -u cloudpilot-web -- test -r "$destination/$audience.credential"
 [[ $(systemctl show "$unit" -p MainPID --value) == "$pid" && $(readlink "/proc/$pid/cwd") == "$application" ]]
+step=running-web
+verify_web_environment
 step=publish
 mv -T -- "$stage/receipt" "$destination/$audience.enabled"
 sync -f "$destination"
