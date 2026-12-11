@@ -4,6 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   QUEUE_NAMES,
   QueueManager,
+  QueueManagerClosedError,
   createWorkerConnection,
   publishWorkerHeartbeat,
   type DiagnosticJob,
@@ -213,17 +214,18 @@ const queueManager = new QueueManager(
 // Build queue manager
 // ==================================================
 //
-// Builds are long-running and use a dedicated execution
-// timeout derived from BUILD_TIMEOUT_MS. The build queue
-// is only created when build execution is enabled.
+// Reserve budget for the maximum project deadline,
+// source downloading, preparation and settlement.
 // ==================================================
 
-const BUILD_QUEUE_TIMEOUT_MARGIN_MS = 120_000;
+const MAX_PROJECT_BUILD_TIMEOUT_MS = 3_600_000;
+const BUILD_QUEUE_TIMEOUT_MARGIN_MS = 300_000;
 
 const buildExecutionTimeoutMs = Math.max(
   workerEnv.QUEUE_EXECUTION_TIMEOUT_MS,
 
-  workerEnv.BUILD_TIMEOUT_MS +
+  MAX_PROJECT_BUILD_TIMEOUT_MS +
+    workerEnv.SOURCE_DOWNLOAD_TIMEOUT_MS +
     BUILD_QUEUE_TIMEOUT_MARGIN_MS,
 );
 
@@ -247,7 +249,13 @@ const buildQueueManager = workerEnv.BUILD_ENABLED
           workerEnv.QUEUE_FAILED_RETENTION,
 
         executionTimeoutMs:
-          buildExecutionTimeoutMs,
+          workerEnv.QUEUE_EXECUTION_TIMEOUT_MS,
+
+        queueOverrides: {
+          [QUEUE_NAMES.build]: {
+            executionTimeoutMs: buildExecutionTimeoutMs,
+          },
+        },
 
         backoffJitter:
           workerEnv.QUEUE_BACKOFF_JITTER,
@@ -1781,7 +1789,7 @@ function validateWorkerConfiguration(): void {
     (
       !Number.isSafeInteger(buildExecutionTimeoutMs) ||
       buildExecutionTimeoutMs <= 0 ||
-      buildExecutionTimeoutMs > 2_147_483_647
+      buildExecutionTimeoutMs > 4_500_000
     )
   ) {
     throw new Error(
@@ -2249,7 +2257,7 @@ function shutdown(
       // Signal active processors so they can stop
       // downloads and extraction cooperatively.
 
-      shutdownController.abort();
+      shutdownController.abort(new QueueManagerClosedError());
       await shutdownStep("close-metrics-listener", async () => { await closeMetrics?.(); });
 
       /**

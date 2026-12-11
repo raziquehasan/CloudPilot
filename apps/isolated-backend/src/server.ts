@@ -89,6 +89,7 @@ const createContainerSchema = z
   .strict();
 
 const NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u;
+const NETWORK_SCOPE_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
 
 /** Express 5 param values may be arrays; normalize. */
 function param(value: unknown): string {
@@ -639,6 +640,18 @@ export function createServer(
 
         let logBytes = 0;
         const maxLogBytes = 16 * 1024 * 1024;
+        const maxBufferedBytes = 1024 * 1024;
+        // BuildKit can be quiet while a long command runs. Blank NDJSON
+        // lines keep the response active without adding tenant log entries.
+        const heartbeat = setInterval(() => {
+          if (controller.signal.aborted || res.destroyed || res.writableEnded) return;
+          if (res.writableLength > maxBufferedBytes) {
+            controller.abort();
+            return;
+          }
+          res.write("\n");
+        }, 15_000);
+        heartbeat.unref();
 
         try {
           const result = await runBuildKit(
@@ -670,7 +683,7 @@ export function createServer(
                   stream: "stdout",
                   data: line,
                 });
-                if (res.writableLength > 1024 * 1024) {
+                if (res.writableLength > maxBufferedBytes) {
                   controller.abort();
                 }
               },
@@ -777,6 +790,7 @@ export function createServer(
           res.end();
           return;
         } finally {
+          clearInterval(heartbeat);
           res.off("close", onClose);
         }
       } catch (error) {
@@ -990,23 +1004,27 @@ export function createServer(
    * BOTH backend ownership labels. Foreign or spoofed
    * networks are never adopted.
    */
-  async function ownedNetwork(name: string): Promise<string | null> {
+  function networkScope(name: string, labels: Record<string, string>) {
+    const projectId = labels["cloudpilot.projectId"];
+    const workspaceId = labels["cloudpilot.workspaceId"];
+    if (
+      !projectId || projectId.length !== 36 || !NETWORK_SCOPE_ID.test(projectId) ||
+      !workspaceId || workspaceId.length !== 36 || !NETWORK_SCOPE_ID.test(workspaceId) ||
+      name !== `${env.RUNTIME_NETWORK_PREFIX}-net-${projectId.toLowerCase()}`
+    ) {
+      return null;
+    }
+    return { projectId, workspaceId };
+  }
+
+  async function inspectNetwork(name: string): Promise<DockerNetwork | null> {
     try {
       const result = await docker.json<DockerNetwork>(
         "GET",
         `/networks/${encodeURIComponent(name)}`,
       );
-      const network = result.data;
-      if (
-        !network?.Id ||
-        network.Name !== name ||
-        network.Driver !== "bridge" ||
-        network.Labels?.["cloudpilot.managed"] !== "true" ||
-        network.Labels?.["cloudpilot.backend"] !== env.BACKEND_ID
-      ) {
-        return null;
-      }
-      return network.Id;
+      if (!result.data) throw new Error("Invalid Docker network inspection");
+      return result.data;
     } catch (error) {
       if (error instanceof DockerApiError && error.status === 404) {
         return null;
@@ -1015,16 +1033,30 @@ export function createServer(
     }
   }
 
+  function ownedNetworkId(
+    network: DockerNetwork | null,
+    name: string,
+    scope: NonNullable<ReturnType<typeof networkScope>>,
+  ): string | null {
+    if (
+      !network?.Id ||
+      network.Name !== name ||
+      network.Driver !== "bridge" ||
+      network.Labels?.["cloudpilot.managed"] !== "true" ||
+      network.Labels?.["cloudpilot.backend"] !== env.BACKEND_ID ||
+      network.Labels["cloudpilot.projectId"] !== scope.projectId ||
+      network.Labels["cloudpilot.workspaceId"] !== scope.workspaceId
+    ) {
+      return null;
+    }
+    return network.Id;
+  }
+
   app.put(
     "/v1/networks/:name",
     requireRole(env, "runtime"),
     async (req, res) => {
       const name = param(req.params.name);
-      if (!NAME_PATTERN.test(name) || !name.startsWith(env.NETWORK_PREFIX)) {
-        res.status(400).json({ error: "invalid_network" });
-        return;
-      }
-
       const body = z
         .object({ labels: z.record(z.string(), z.string()).default({}) })
         .strict()
@@ -1035,11 +1067,21 @@ export function createServer(
         return;
       }
 
+      const scope = networkScope(name, body.data.labels);
+      if (!scope) {
+        res.status(400).json({ error: "invalid_network" });
+        return;
+      }
+
       await withNetworkLock(name, async () => {
         try {
-          const existing = await ownedNetwork(name);
+          const existing = await inspectNetwork(name);
           if (existing) {
-            res.status(200).json({ ok: true });
+            if (ownedNetworkId(existing, name, scope)) {
+              res.status(200).json({ ok: true });
+            } else {
+              res.status(409).json({ error: "network_ownership_conflict" });
+            }
             return;
           }
 
@@ -1066,7 +1108,7 @@ export function createServer(
             return;
           }
 
-          const verified = await ownedNetwork(name);
+          const verified = ownedNetworkId(await inspectNetwork(name), name, scope);
           if (!verified || verified !== created.data.Id) {
             res.status(409).json({
               error: "network_ownership_conflict",
@@ -1083,7 +1125,7 @@ export function createServer(
             (error.status === 403 || error.status === 409)
           ) {
             try {
-              if (await ownedNetwork(name)) {
+              if (ownedNetworkId(await inspectNetwork(name), name, scope)) {
                 res.status(200).json({ ok: true });
                 return;
               }
@@ -1182,10 +1224,8 @@ export function createServer(
         res.status(400).json({ error: "invalid_name" });
         return;
       }
-      if (
-        !NAME_PATTERN.test(input.networkName) ||
-        !input.networkName.startsWith(env.NETWORK_PREFIX)
-      ) {
+      const scope = networkScope(input.networkName, input.labels);
+      if (!scope) {
         res.status(400).json({ error: "invalid_network" });
         return;
       }
@@ -1194,7 +1234,7 @@ export function createServer(
       // foreign or spoofed network is never adopted.
       let networkId: string;
       try {
-        const owned = await ownedNetwork(input.networkName);
+        const owned = ownedNetworkId(await inspectNetwork(input.networkName), input.networkName, scope);
         if (!owned) {
           res.status(409).json({
             error: "network_ownership_conflict",

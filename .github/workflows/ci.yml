@@ -20,6 +20,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     services:
+      pipeline-redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
       hosting-postgres:
         image: postgres:17
         env:
@@ -75,6 +84,11 @@ jobs:
           npm run worker:typecheck
           npm run typecheck -w @cloudpilot/api
 
+      - name: Verify queue deadlines and terminal outcomes against disposable Redis
+        env:
+          CLOUDPILOT_QUEUE_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.pipeline-redis.ports[6379] }}
+        run: npm test -w @cloudpilot/queue
+
       - name: Run API unit tests
         working-directory: apps/api
         shell: bash
@@ -99,10 +113,11 @@ jobs:
         working-directory: apps/worker
         run: node --import tsx --test test/runtime-lifecycle-policy.test.ts test/application-hosting.test.ts test/isolated-trusted-execution.test.ts test/isolated-runtime.test.ts test/isolated-backend-streaming.test.ts
 
-      - name: Run hosting API and worker integration against disposable PostgreSQL
+      - name: Run hosting and build settlement integration against disposable PostgreSQL
         env:
           NODE_ENV: test
           LOG_LEVEL: silent
+          CLOUDPILOT_QUEUE_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.pipeline-redis.ports[6379] }}
           PGHOST: 127.0.0.1
           PGPORT: ${{ job.services.hosting-postgres.ports[5432] }}
           PGUSER: postgres
@@ -121,6 +136,7 @@ jobs:
           for pass in 1 2; do
             node --import tsx --test apps/worker/test/application-hosting.integration.test.ts
           done
+          npm run test:build-settlement -w @cloudpilot/worker
 
       - name: Build API for production
         run: npm run build -w @cloudpilot/api

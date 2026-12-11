@@ -25,6 +25,15 @@ import { importVerifiedArtifact } from "../src/artifact-importer.js";
 
 const BUILD_TOKEN = "build-token-0123456789abcdef";
 const RUNTIME_TOKEN = "runtime-token-0123456789abcdef";
+const PROJECT_ID = "02dda312-fd33-4a81-a0c0-4a97bc0a6080";
+const OTHER_PROJECT_ID = "934ca7a0-293d-4531-a478-a28268eac929";
+const WORKSPACE_ID = "63f80524-a4b7-4409-8ce6-b7ac4c0f72eb";
+const OTHER_WORKSPACE_ID = "18af4f5d-5d96-4df2-bfbe-ec069901ee27";
+const NETWORK_NAME = `cloudpilot-net-${PROJECT_ID}`;
+const NETWORK_LABELS = {
+  "cloudpilot.projectId": PROJECT_ID,
+  "cloudpilot.workspaceId": WORKSPACE_ID,
+};
 
 function imageId(seed: string): string {
   return `sha256:${seed.repeat(64).slice(0, 64)}`;
@@ -77,7 +86,7 @@ class FakeDocker implements DockerApi {
       Name: name,
       Driver: "bridge",
       Labels: owned
-        ? { "cloudpilot.managed": "true", "cloudpilot.backend": "test-backend" }
+        ? { ...NETWORK_LABELS, "cloudpilot.managed": "true", "cloudpilot.backend": "test-backend" }
         : {},
     };
     this.networks.set(name, network);
@@ -320,7 +329,7 @@ function testEnv(stateRoot: string, workRoot: string): BackendEnv {
     RUNTIME_TOKEN: RUNTIME_TOKEN,
     WORK_ROOT: workRoot,
     STATE_ROOT: stateRoot,
-    NETWORK_PREFIX: "cp-tenant-",
+    RUNTIME_NETWORK_PREFIX: "cloudpilot",
     HOST_BIND_ADDRESS: "0.0.0.0",
     MAX_CONTEXT_BYTES: 1024 * 1024,
     MAX_CONTEXT_FILES: 1000,
@@ -382,7 +391,7 @@ function fixture(): { env: BackendEnv; docker: FakeDocker; stateRoot: string } {
   const workRoot = join(root, "work");
   mkdirSync(workRoot, { recursive: true });
   const docker = new FakeDocker();
-  docker.addNetwork("cp-tenant-net1");
+  docker.addNetwork(NETWORK_NAME);
   return { env: testEnv(stateRoot, workRoot), docker, stateRoot };
 }
 
@@ -418,12 +427,13 @@ const BUILD_METADATA = {
 };
 
 function createContainerBody(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const { labels = {}, ...fields } = overrides;
   return {
     imageId: MANAGED_ID,
     imageTag: "cp/test/app:attempt-1",
     name: "cp-tenant-test-web",
-    labels: {},
-    networkName: "cp-tenant-net1",
+    labels: { ...NETWORK_LABELS, ...(labels as Record<string, string>) },
+    networkName: NETWORK_NAME,
     containerPort: 8080,
     hostPort: 0,
     bindHost: "0.0.0.0",
@@ -431,7 +441,7 @@ function createContainerBody(overrides: Record<string, unknown> = {}): Record<st
     cpuLimit: 1,
     memoryLimitMb: 256,
     pidsLimit: 128,
-    ...overrides,
+    ...fields,
   };
 }
 
@@ -853,13 +863,13 @@ function secureBuildDeps(
   };
 }
 
-function postBuild(base: string): Promise<Response> {
+function postBuild(base: string, metadata = BUILD_METADATA): Promise<Response> {
   return fetch(`${base}/v1/builds`, {
     method: "POST",
     headers: {
       ...auth(BUILD_TOKEN),
       "content-type": "application/x-tar",
-      "x-cloudpilot-build": JSON.stringify(BUILD_METADATA),
+      "x-cloudpilot-build": JSON.stringify(metadata),
     },
     body: tarWithFile("Dockerfile", "FROM scratch\n"),
   });
@@ -872,13 +882,19 @@ test("secure build: BuildKit -> verified import -> registry -> lifecycle", async
   const deps = secureBuildDeps({
     executeBuildKit: async (request, options) => {
       buildRequests.push(request);
+      assert.equal(options.timeoutMs, env.BUILD_TIMEOUT_MS);
       options.onLog?.("#1 building");
       return { exitCode: 0, status: "SUCCESS" };
+    },
+    importVerifiedArtifact: async (client, request) => {
+      assert.equal(request.timeoutMs, 120_000);
+      return secureBuildDeps().importVerifiedArtifact!(client, request);
     },
   });
 
   await withServer(env, docker, async (base) => {
-    const buildRes = await postBuild(base);
+    const metadata = { ...BUILD_METADATA, timeoutMs: env.BUILD_TIMEOUT_MS + 10_000 };
+    const buildRes = await postBuild(base, metadata);
     assert.equal(buildRes.status, 200);
     const ndjson = await buildRes.text();
     const records = ndjson
@@ -962,6 +978,43 @@ test("secure build accepts actual worker image tag format", async () => {
     );
     assert.equal(inspect.status, 200);
   }, secureBuildDeps());
+});
+
+test("quiet BuildKit sends an empty NDJSON heartbeat until execution settles", { timeout: 5_000 }, async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { env, docker } = fixture();
+  env.VERIFIED_ARTIFACT_IMPORT_ENABLED = true;
+  const release = Promise.withResolvers<void>();
+  const deps = secureBuildDeps({
+    async executeBuildKit() {
+      await release.promise;
+      return { exitCode: 0, status: "SUCCESS" };
+    },
+  });
+  await withServer(env, docker, async base => {
+    const response = await postBuild(base);
+    assert.equal(response.status, 200);
+    const reader = response.body!.getReader();
+    try {
+      t.mock.timers.tick(15_000);
+      const heartbeat = await reader.read();
+      assert.equal(new TextDecoder().decode(heartbeat.value), "\n");
+      release.resolve();
+      const decoder = new TextDecoder();
+      let terminal = "";
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        terminal += decoder.decode(chunk.value, { stream: true });
+      }
+      terminal += decoder.decode();
+      assert.match(terminal, /"type":"result"/u);
+    } finally {
+      release.resolve();
+      await reader.cancel().catch(() => undefined);
+      reader.releaseLock();
+    }
+  }, deps);
 });
 
 test("build fails closed when verified import is disabled", async () => {
@@ -1251,15 +1304,15 @@ test("network create verifies backend ownership labels", async () => {
   docker.networks.clear();
 
   await withServer(env, docker, async (base) => {
-    const res = await fetch(`${base}/v1/networks/cp-tenant-new`, {
+    const res = await fetch(`${base}/v1/networks/${NETWORK_NAME}`, {
       method: "PUT",
       headers: { ...auth(RUNTIME_TOKEN), "content-type": "application/json" },
-      body: JSON.stringify({ labels: { "cloudpilot.backend": "evil" } }),
+      body: JSON.stringify({ labels: { ...NETWORK_LABELS, "cloudpilot.backend": "evil" } }),
     });
     // Caller tried to spoof the backend label — the
     // backend's own value must win and verification passes.
     assert.equal(res.status, 201);
-    const net = docker.networks.get("cp-tenant-new")!;
+    const net = docker.networks.get(NETWORK_NAME)!;
     assert.equal(net.Labels["cloudpilot.backend"], "test-backend");
     assert.equal(net.Labels["cloudpilot.managed"], "true");
   });
@@ -1268,10 +1321,10 @@ test("network create verifies backend ownership labels", async () => {
 test("network PUT is idempotent for owned networks", async () => {
   const { env, docker } = fixture();
   await withServer(env, docker, async (base) => {
-    const res = await fetch(`${base}/v1/networks/cp-tenant-net1`, {
+    const res = await fetch(`${base}/v1/networks/${NETWORK_NAME}`, {
       method: "PUT",
       headers: { ...auth(RUNTIME_TOKEN), "content-type": "application/json" },
-      body: "{}",
+      body: JSON.stringify({ labels: NETWORK_LABELS }),
     });
     assert.equal(res.status, 200);
   });
@@ -1280,18 +1333,58 @@ test("network PUT is idempotent for owned networks", async () => {
 test("container create rejects foreign network", async () => {
   const { env, docker, stateRoot } = fixture();
   docker.addImage(MANAGED_ID, ["cp/test/app:attempt-1"]);
-  docker.addNetwork("cp-tenant-foreign", false);
+  const foreign = docker.addNetwork(NETWORK_NAME, false);
   seedRegistry(stateRoot, [{ id: MANAGED_ID, tags: [] }]);
 
   await withServer(env, docker, async (base) => {
     const res = await fetch(`${base}/v1/containers`, {
       method: "POST",
       headers: { ...auth(RUNTIME_TOKEN), "content-type": "application/json" },
-      body: JSON.stringify(createContainerBody({ networkName: "cp-tenant-foreign" })),
+      body: JSON.stringify(createContainerBody()),
     });
     assert.equal(res.status, 409);
     const body = (await res.json()) as { error: string };
     assert.equal(body.error, "network_ownership_conflict");
+    assert.equal(docker.createdContainers.length, 0);
+    assert.equal(docker.networks.get(NETWORK_NAME), foreign);
+  });
+});
+
+test("network create rejects malformed names and mismatched prefixes or projects", async () => {
+  const { env, docker } = fixture();
+  await withServer(env, docker, async (base) => {
+    for (const name of ["cloudpilot-net-typo", `cp-tenant-net-${PROJECT_ID}`, `cloudpilot-net-${OTHER_PROJECT_ID}`]) {
+      const res = await fetch(`${base}/v1/networks/${name}`, {
+        method: "PUT",
+        headers: { ...auth(RUNTIME_TOKEN), "content-type": "application/json" },
+        body: JSON.stringify({ labels: NETWORK_LABELS }),
+      });
+      assert.equal(res.status, 400);
+      await res.body?.cancel();
+    }
+    assert.equal(docker.networks.size, 1);
+  });
+});
+
+test("a conflicting workspace cannot reuse, attach to, or delete an owned network", async () => {
+  const { env, docker } = fixture();
+  const original = docker.networks.get(NETWORK_NAME);
+  const labels = { ...NETWORK_LABELS, "cloudpilot.workspaceId": OTHER_WORKSPACE_ID };
+  await withServer(env, docker, async (base) => {
+    for (const [method, path, body, status] of [
+      ["PUT", `/v1/networks/${NETWORK_NAME}`, { labels }, 409],
+      ["POST", "/v1/containers", createContainerBody({ labels }), 409],
+      ["DELETE", `/v1/networks/${NETWORK_NAME}`, undefined, 404],
+    ] as const) {
+      const res = await fetch(base + path, {
+        method,
+        headers: { ...auth(RUNTIME_TOKEN), "content-type": "application/json" },
+        body: body && JSON.stringify(body),
+      });
+      assert.equal(res.status, status);
+      await res.body?.cancel();
+    }
+    assert.equal(docker.networks.get(NETWORK_NAME), original);
     assert.equal(docker.createdContainers.length, 0);
   });
 });

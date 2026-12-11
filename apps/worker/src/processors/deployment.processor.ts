@@ -69,7 +69,6 @@ export interface ProcessDeploymentOptions {
 export interface ProcessDeploymentResult {
   status:
     | "skipped"
-    | "failed"
     | "cancelled"
     | "prepared";
 }
@@ -1310,6 +1309,29 @@ function normalizeSourceError(
 // Main deployment processor
 // ==================================================
 
+async function sourceJobState(payload: DeploymentJob) {
+  const deployment = await prisma.deployment.findFirst({
+    where: deploymentScope(payload),
+    select: {
+      status: true,
+      failureCode: true,
+      sourcePreparation: { select: { status: true } },
+    },
+  });
+  if (
+    deployment?.status === "FAILED" &&
+    deployment.failureCode === "UNKNOWN" &&
+    deployment.sourcePreparation?.status !== "READY"
+  ) {
+    throw new UnrecoverableError("Deployment source preparation failed.");
+  }
+  if (!deployment || deployment.sourcePreparation?.status === "READY" ||
+      TERMINAL_STATUSES.has(deployment.status)) {
+    return null;
+  }
+  return deployment;
+}
+
 export async function processDeploymentJob(
   job: Job<QueueJob>,
   payload: DeploymentJob,
@@ -1354,22 +1376,9 @@ export async function processDeploymentJob(
   // Validate deployment lifecycle
   // ================================================
 
-  const deployment =
-    await prisma.deployment.findFirst({
-      where: deploymentScope(payload),
-
-      select: {
-        status: true,
-      },
-    });
-
-  if (
-    !deployment ||
-    TERMINAL_STATUSES.has(deployment.status)
-  ) {
-    return {
-      status: "skipped",
-    };
+  const deployment = await sourceJobState(payload);
+  if (!deployment) {
+    return { status: "skipped" };
   }
 
   if (deployment.status === "CANCELLING") {
@@ -1412,27 +1421,11 @@ export async function processDeploymentJob(
       );
 
     if (exhausted) {
-      return {
-        status: "failed",
-      };
+      throw new UnrecoverableError("Deployment source preparation exhausted its execution attempts.");
     }
 
-    const current =
-      await prisma.deployment.findFirst({
-        where: deploymentScope(payload),
-
-        select: {
-          status: true,
-        },
-      });
-
-    if (
-      !current ||
-      TERMINAL_STATUSES.has(current.status)
-    ) {
-      return {
-        status: "skipped",
-      };
+    if (!await sourceJobState(payload)) {
+      return { status: "skipped" };
     }
 
     throw new TransientJobError(
@@ -1868,22 +1861,8 @@ export async function processDeploymentJob(
         "Stale deployment execution was fenced",
       );
 
-      const current =
-        await prisma.deployment.findFirst({
-          where: deploymentScope(payload),
-
-          select: {
-            status: true,
-          },
-        });
-
-      if (
-        !current ||
-        TERMINAL_STATUSES.has(current.status)
-      ) {
-        return {
-          status: "skipped",
-        };
+      if (!await sourceJobState(payload)) {
+        return { status: "skipped" };
       }
 
       throw new TransientJobError(

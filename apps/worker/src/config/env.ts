@@ -1212,10 +1212,8 @@ const envSchema = z
       }
     }
 
-    // The build queue uses a dedicated execution timeout
-    // derived from BUILD_TIMEOUT_MS in worker.ts, so the
-    // build timeout is not constrained by the shared queue
-    // execution timeout here.
+    // The build queue budgets for the maximum project
+    // timeout independently of the shared queue deadline.
 
     for (const repository of value.BUILD_TRUSTED_REPOSITORIES) {
       if (

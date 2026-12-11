@@ -113,7 +113,6 @@ async function initializeHealthAfterStart(payload: RuntimeJob, readyAt: Date, ex
 export type ProcessRuntimeResultStatus =
   | "skipped"
   | "succeeded"
-  | "failed"
   | "cancelled";
 
 export interface ProcessRuntimeResult {
@@ -516,6 +515,18 @@ async function persistContainerIdentity(
 // Settlement
 // ==================================================
 
+async function lockRuntimeDeployment(tx: Prisma.TransactionClient, claim: ExecutionClaim) {
+  const { deploymentId, workspaceId, projectId } = runtimeScope(claim.payload);
+  const [deployment] = await tx.$queryRaw<Array<{ status: string }>>`
+    SELECT "status" FROM "deployments"
+    WHERE "id" = ${deploymentId}::uuid
+      AND "workspaceId" = ${workspaceId}::uuid
+      AND "projectId" = ${projectId}::uuid
+    FOR UPDATE
+  `;
+  return deployment?.status;
+}
+
 async function settleSuccess(
   claim: ExecutionClaim,
   metadata: {
@@ -527,39 +538,14 @@ async function settleSuccess(
     imageTag: string | null;
     readyAt: Date;
   },
-): Promise<SettlementResult> {
+): Promise<"succeeded" | "stale"> {
   return prisma.$transaction(async (tx) => {
+    if (await lockRuntimeDeployment(tx, claim) !== "DEPLOYING") return "stale";
     const now = new Date();
 
     const fence = fencedRuntimeScope(claim, now);
 
     const scope = runtimeScope(claim.payload);
-
-    const cancelled = await tx.deployment.updateMany({
-      where: { ...deploymentScope(scope), status: "CANCELLING" },
-
-      data: {
-        status: "CANCELLED",
-        failureCode: "CANCELLED",
-        failureMessage:
-          "Deployment cancellation was acknowledged by the runtime worker.",
-        finishedAt: now,
-      },
-    });
-
-    if (cancelled.count === 1) {
-      await tx.deploymentRuntimeInstance.updateMany({
-        where: fence,
-        data: {
-          status: "CANCELLED",
-          executionLeaseToken: null,
-          executionLeaseExpiresAt: null,
-          stoppedAt: now,
-        },
-      });
-
-      return "cancelled";
-    }
 
     const updated =
       await tx.deploymentRuntimeInstance.updateMany({
@@ -597,7 +583,7 @@ async function settleSuccess(
     });
 
     if (checking.count !== 1) {
-      return "stale";
+      throw new RuntimeClaimConflict();
     }
 
     const running = await tx.deployment.updateMany({
@@ -611,7 +597,7 @@ async function settleSuccess(
     });
 
     if (running.count !== 1) {
-      return "stale";
+      throw new RuntimeClaimConflict();
     }
 
     await tx.auditLog.create({
@@ -641,8 +627,15 @@ async function settleFailure(
   code: RuntimeFailureCode,
   retryable: boolean,
   containerName: string | null,
+  containerCreationStarted: boolean,
 ): Promise<SettlementResult> {
   return prisma.$transaction(async (tx) => {
+    const status = await lockRuntimeDeployment(tx, claim);
+    // A dispatched container operation requires reconciliation before
+    // acknowledging cancellation. Retain the existing execution fence.
+    if (status !== "DEPLOYING" && (status !== "CANCELLING" || containerCreationStarted)) {
+      return "stale";
+    }
     const now = new Date();
 
     const scope = runtimeScope(claim.payload);
@@ -650,7 +643,11 @@ async function settleFailure(
     const fence = fencedRuntimeScope(claim, now);
 
     const cancelled = await tx.deployment.updateMany({
-      where: { ...deploymentScope(scope), status: "CANCELLING" },
+      where: {
+        ...deploymentScope(scope),
+        status: "CANCELLING",
+        runtimeInstances: { some: fence },
+      },
 
       data: {
         status: "CANCELLED",
@@ -662,7 +659,7 @@ async function settleFailure(
     });
 
     if (cancelled.count === 1) {
-      await tx.deploymentRuntimeInstance.updateMany({
+      const cancelledRuntime = await tx.deploymentRuntimeInstance.updateMany({
         where: fence,
         data: {
           status: "CANCELLED",
@@ -674,8 +671,10 @@ async function settleFailure(
         },
       });
 
+      if (cancelledRuntime.count !== 1) throw new RuntimeClaimConflict();
       return "cancelled";
     }
+    if (status === "CANCELLING") return "stale";
 
     const updated =
       await tx.deploymentRuntimeInstance.updateMany({
@@ -698,7 +697,7 @@ async function settleFailure(
     }
 
     if (!retryable) {
-      await tx.deployment.updateMany({
+      const failed = await tx.deployment.updateMany({
         where: { ...deploymentScope(scope), status: "DEPLOYING" },
         data: {
           status: "FAILED",
@@ -707,6 +706,7 @@ async function settleFailure(
           finishedAt: now,
         },
       });
+      if (failed.count !== 1) throw new RuntimeClaimConflict();
     }
 
     await tx.auditLog.create({
@@ -726,6 +726,7 @@ async function settleFailure(
           failureCode: code,
           retryable,
           containerName,
+          reconciliationRequired: containerCreationStarted,
         },
       },
     });
@@ -798,6 +799,34 @@ async function waitForReadiness(
 // Main runtime processor
 // ==================================================
 
+async function runtimeJobState(payload: RuntimeJob) {
+  const deployment = await prisma.deployment.findFirst({
+    where: deploymentScope(runtimeScope(payload)),
+    select: {
+      status: true,
+      runtimeInstances: {
+        where: { id: payload.runtimeInstanceId, buildId: payload.buildId },
+        select: { status: true, executionLeaseToken: true, executionLeaseExpiresAt: true },
+      },
+    },
+  });
+  const instance = deployment?.runtimeInstances[0];
+  if (instance?.status === "FAILED") {
+    throw new UnrecoverableError("Container deployment failed.");
+  }
+  if ((instance?.status === "CREATING" || instance?.status === "STARTING") && (
+    !instance.executionLeaseToken ||
+    !instance.executionLeaseExpiresAt ||
+    instance.executionLeaseExpiresAt.getTime() <= Date.now()
+  )) {
+    throw new UnrecoverableError("Runtime execution requires reconciliation.");
+  }
+  if (!deployment || RUNTIME_TERMINAL_DEPLOYMENT_STATUSES.has(deployment.status)) {
+    return null;
+  }
+  return deployment;
+}
+
 export async function processRuntimeJob(
   job: Job<QueueJob>,
   payload: RuntimeJob,
@@ -808,7 +837,13 @@ export async function processRuntimeJob(
   // Lifecycle actions operate on an existing instance
   // ================================================
 
-  if (payload.action === "recover") return processRecoveryJob(job.id, payload, options.executor, signal);
+  if (payload.action === "recover") {
+    const recovery = await processRecoveryJob(job.id, payload, options.executor, signal);
+    if (recovery.status === "failed") {
+      throw new UnrecoverableError("Runtime recovery failed.");
+    }
+    return { status: recovery.status };
+  }
   if (payload.action !== "deploy") {
     if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(payload.correlationId) ||
         job.id !== `runtime-intent-${payload.correlationId}`) return { status: "skipped" };
@@ -842,15 +877,7 @@ export async function processRuntimeJob(
   // Skip terminal deployments
   // ================================================
 
-  const existing = await prisma.deployment.findFirst({
-    where: deploymentScope(runtimeScope(payload)),
-    select: { status: true },
-  });
-
-  if (
-    !existing ||
-    RUNTIME_TERMINAL_DEPLOYMENT_STATUSES.has(existing.status)
-  ) {
+  if (!await runtimeJobState(payload)) {
     return { status: "skipped" };
   }
 
@@ -861,45 +888,13 @@ export async function processRuntimeJob(
   }
 
   // ================================================
-  // Resolve and verify the build artifact
-  // ================================================
-
-  const artifact = await resolveBuildArtifact(payload);
-
-  if (!artifact) {
-    throw new UnrecoverableError(
-      "No verified image artifact is available.",
-    );
-  }
-
-  assertValidImageId(artifact.imageId);
-
-  const image = await options.executor.inspectImage(
-    artifact.imageId,
-  );
-
-  if (!image.exists || image.imageId !== artifact.imageId) {
-    throw new UnrecoverableError(
-      "The verified image artifact is unavailable.",
-    );
-  }
-
-  // ================================================
   // Claim the runtime instance (fenced)
   // ================================================
 
   const claimed = await claimRuntime(payload);
 
   if (!claimed) {
-    const current = await prisma.deployment.findFirst({
-      where: deploymentScope(runtimeScope(payload)),
-      select: { status: true },
-    });
-
-    if (
-      !current ||
-      RUNTIME_TERMINAL_DEPLOYMENT_STATUSES.has(current.status)
-    ) {
+    if (!await runtimeJobState(payload)) {
       return { status: "skipped" };
     }
 
@@ -920,9 +915,19 @@ export async function processRuntimeJob(
 
   let containerName: string | null = null;
   let containerCreationStarted = false;
-  let stage = "runtime configuration";
+  let settlingSuccess = false;
+  let stage = "image verification";
 
   try {
+    const artifact = await resolveBuildArtifact(payload);
+    if (!artifact) throw new RuntimeDeploymentError("IMAGE_UNAVAILABLE");
+    assertValidImageId(artifact.imageId);
+    const image = await options.executor.inspectImage(artifact.imageId);
+    if (!image.exists || image.imageId !== artifact.imageId) {
+      throw new RuntimeDeploymentError("IMAGE_UNAVAILABLE");
+    }
+
+    stage = "runtime configuration";
     // ==============================================
     // Validate runtime configuration
     // ==============================================
@@ -1250,6 +1255,7 @@ export async function processRuntimeJob(
 
     stage = "runtime settlement";
     const readyAt = new Date();
+    settlingSuccess = true;
     const settled = await settleSuccess(claim, {
       containerId: createdContainer.containerId,
       containerName: createdContainer.containerName,
@@ -1275,15 +1281,14 @@ export async function processRuntimeJob(
       return { status: "succeeded" };
     }
 
-    if (settled === "cancelled") {
-      return { status: "cancelled" };
-    }
-
-    throw new TransientJobError(
+    throw new UnrecoverableError(
       "Runtime execution ownership was lost.",
     );
   } catch (error) {
     await monitor.stop();
+    if (settlingSuccess) {
+      throw new UnrecoverableError("Runtime success settlement requires reconciliation.");
+    }
 
     const runtimeError =
       error instanceof RuntimeDeploymentError
@@ -1322,8 +1327,12 @@ export async function processRuntimeJob(
         runtimeError.code,
         retryable,
         containerName,
+        containerCreationStarted,
       );
     } catch {
+      if (containerCreationStarted) {
+        throw new UnrecoverableError("Runtime failure settlement requires reconciliation.");
+      }
       throw new TransientJobError(
         "Runtime settlement is unavailable.",
       );
@@ -1355,7 +1364,7 @@ export async function processRuntimeJob(
     }
 
     if (settled === "stale") {
-      return { status: "skipped" };
+      throw new UnrecoverableError("Runtime execution ownership requires reconciliation.");
     }
 
     throw new UnrecoverableError(
@@ -1386,7 +1395,8 @@ async function processRuntimeLifecycle(
     action: payload.action as "start" | "stop" | "restart",
   };
   const work = await prisma.runtimeLifecycleIntent.findFirst({ where: intent });
-  if (!work || work.state === "SUCCEEDED" || work.state === "REVIEW") return { status: "skipped" };
+  if (!work || work.state === "SUCCEEDED") return { status: "skipped" };
+  if (work.state === "REVIEW") throw new UnrecoverableError("Runtime lifecycle operation requires reconciliation.");
 
   async function fence(tx: Prisma.TransactionClient) {
     if (signal.aborted || !await lockRecoveryRuntime(tx, scope)) {
@@ -1404,14 +1414,14 @@ async function processRuntimeLifecycle(
   }
 
   const { instance, currentTarget } = await prisma.$transaction(fence);
-  async function review(): Promise<ProcessRuntimeResult> {
+  async function review(): Promise<never> {
     await prisma.$transaction(async (tx) => {
       await fence(tx);
       await tx.runtimeLifecycleIntent.updateMany({
         where: { ...intent, state: { in: ["PENDING", "ISSUING"] } }, data: { state: "REVIEW" },
       });
     });
-    return { status: "failed" };
+    throw new UnrecoverableError("Runtime lifecycle operation requires reconciliation.");
   }
 
   const id = instance.containerId;

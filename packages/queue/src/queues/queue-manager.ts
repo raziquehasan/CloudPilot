@@ -60,6 +60,12 @@ const MIN_EXECUTION_TIMEOUT_MS = 100;
 
 const MAX_EXECUTION_TIMEOUT_MS = 3_600_000;
 
+// Build jobs include source preparation and settlement.
+const MAX_BUILD_EXECUTION_TIMEOUT_MS = 4_500_000;
+
+// Keep build crash recovery independent of execution deadlines.
+const BUILD_QUEUE_LOCK_DURATION_MS = 120_000;
+
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000;
 
 const MAX_SHUTDOWN_TIMEOUT_MS = 300_000;
@@ -302,6 +308,7 @@ function validateQueuePrefix(
  */
 function validateResolvedPolicy(
   policy: ResolvedQueuePolicy,
+  name?: QueueName,
 ): void {
   assertIntegerInRange(
     policy.attempts,
@@ -334,7 +341,9 @@ function validateResolvedPolicy(
   assertIntegerInRange(
     policy.executionTimeoutMs,
     MIN_EXECUTION_TIMEOUT_MS,
-    MAX_EXECUTION_TIMEOUT_MS,
+    name === QUEUE_NAMES.build
+      ? MAX_BUILD_EXECUTION_TIMEOUT_MS
+      : MAX_EXECUTION_TIMEOUT_MS,
     "Execution timeout",
   );
 
@@ -389,15 +398,16 @@ function resolveQueuePolicy(
         basePolicy.failedRetention,
 
       executionTimeoutMs:
-        override?.executionTimeoutMs ??
-        defaultExecutionTimeoutMs,
+        override?.executionTimeoutMs === undefined
+          ? defaultExecutionTimeoutMs
+          : override.executionTimeoutMs,
 
       backoffJitter:
         override?.backoffJitter ??
         basePolicy.backoffJitter,
     });
 
-  validateResolvedPolicy(resolved);
+  validateResolvedPolicy(resolved, name);
 
   return resolved;
 }
@@ -1081,7 +1091,8 @@ export class QueueManager {
         autorun: options.autorun ?? true,
 
         /**
-         * Preserve the existing lock policy.
+         * Build lock renewal uses a fixed interval even
+         * when project execution deadlines are long.
          *
          * BullMQ lock renewal and database execution
          * leases remain separate mechanisms.
@@ -1090,10 +1101,13 @@ export class QueueManager {
          * authorize changes to deployment state or
          * external Docker resources.
          */
-        lockDuration: Math.max(
-          30_000,
-          policy.executionTimeoutMs * 2,
-        ),
+        lockDuration:
+          name === QUEUE_NAMES.build
+            ? BUILD_QUEUE_LOCK_DURATION_MS
+            : Math.max(
+                30_000,
+                policy.executionTimeoutMs * 2,
+              ),
 
         prefix: this.prefix,
 

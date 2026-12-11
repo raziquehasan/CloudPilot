@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 
 import { createServer } from "../src/server.js";
-import type { BackendEnv } from "../src/env.js";
+import { loadEnv, type BackendEnv } from "../src/env.js";
 
 function testEnv(overrides: Partial<BackendEnv> = {}): BackendEnv {
   return {
@@ -17,7 +17,7 @@ function testEnv(overrides: Partial<BackendEnv> = {}): BackendEnv {
     RUNTIME_TOKEN: "runtime-token-0123456789abcdef",
     WORK_ROOT: "/tmp/cp-isolated-test",
     STATE_ROOT: join(tmpdir(), "cp-isolated-test-state"),
-    NETWORK_PREFIX: "cp-tenant-",
+    RUNTIME_NETWORK_PREFIX: "cloudpilot",
     HOST_BIND_ADDRESS: "0.0.0.0",
     MAX_CONTEXT_BYTES: 1024 * 1024,
     MAX_CONTEXT_FILES: 1000,
@@ -48,6 +48,34 @@ async function withServer(
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }
+
+test("backend uses the worker prefix by default and rejects conflicting configured prefixes", t => {
+  const keys = ["NETWORK_PREFIX", "RUNTIME_NETWORK_PREFIX", "BACKEND_ID", "BUILD_TOKEN", "RUNTIME_TOKEN"] as const;
+  const previous = keys.map(key => [key, process.env[key]] as const);
+  t.after(() => {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  Object.assign(process.env, {
+    BACKEND_ID: "test",
+    BUILD_TOKEN: "build-token-0123456789abcdef",
+    RUNTIME_TOKEN: "runtime-token-0123456789abcdef",
+  });
+  delete process.env.NETWORK_PREFIX;
+  delete process.env.RUNTIME_NETWORK_PREFIX;
+  assert.equal(loadEnv().RUNTIME_NETWORK_PREFIX, "cloudpilot");
+
+  process.env.NETWORK_PREFIX = "cp-tenant-";
+  assert.equal(loadEnv().RUNTIME_NETWORK_PREFIX, "cp-tenant");
+  process.env.RUNTIME_NETWORK_PREFIX = "cp-tenant-";
+  assert.equal(loadEnv().RUNTIME_NETWORK_PREFIX, "cp-tenant-");
+  process.env.RUNTIME_NETWORK_PREFIX = "cloudpilot";
+  assert.throws(() => loadEnv(), /incompatible runtime network prefixes/);
+  process.env.RUNTIME_NETWORK_PREFIX = "invalid/prefix";
+  assert.throws(() => loadEnv(), /RUNTIME_NETWORK_PREFIX/);
+});
 
 test("healthz rejects missing credentials", async () => {
   await withServer(testEnv(), async (base) => {

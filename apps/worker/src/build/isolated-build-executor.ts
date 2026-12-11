@@ -44,6 +44,7 @@ import { z } from "zod";
 import { BuildError, type BuildArtifactType } from "@cloudpilot/queue";
 
 import type { BuildLogStream } from "./build-logs.js";
+import { buildAbortError } from "./build-engine.js";
 import type {
   BuildExecutor,
   BuildExecutorRequest,
@@ -124,7 +125,14 @@ function unavailableCapabilities(): BuilderCapabilities {
   };
 }
 
-function toBuildError(error: unknown): BuildError {
+function toBuildError(
+  error: unknown,
+  signal?: AbortSignal,
+): BuildError {
+  if (signal?.aborted) {
+    return buildAbortError(signal);
+  }
+
   if (error instanceof BuildError) {
     return error;
   }
@@ -144,59 +152,106 @@ function toBuildError(error: unknown): BuildError {
   );
 }
 
+/**
+ * Accept only failure codes defined by the remote build
+ * protocol. Never expose remote error messages directly.
+ */
+function remoteBuildError(code: string): BuildError {
+  switch (code) {
+    case "BUILD_TIMEOUT":
+      return new BuildError(
+        "BUILD_TIMEOUT",
+        "The isolated build exceeded its execution deadline.",
+      );
+
+    case "BUILD_CANCELLED":
+      return new BuildError(
+        "BUILD_CANCELLED",
+        "The isolated build was cancelled.",
+      );
+
+    case "BUILDER_UNAVAILABLE":
+      return new BuildError(
+        "BUILDER_UNAVAILABLE",
+        "The isolated build backend is unavailable.",
+      );
+
+    case "BUILD_FAILED":
+    default:
+      return new BuildError(
+        "BUILD_FAILED",
+        "The isolated build backend reported a build failure.",
+      );
+  }
+}
+
 async function* ndjsonLines(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
 ): AsyncGenerator<string> {
   const reader = body.getReader();
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
   let buffer = "";
+  let recordBytes = 0;
 
   try {
     for (;;) {
-      if (signal.aborted) {
+      if (signal.aborted) throw buildAbortError(signal);
+
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunk = await reader.read();
+      } catch {
         throw new BuildError(
-          "BUILD_CANCELLED",
-          "The build was cancelled.",
+          "UNEXPECTED_BUILD_FAILURE",
+          "The isolated build backend disconnected before the response completed.",
         );
       }
+      if (signal.aborted) throw buildAbortError(signal);
+      if (chunk.done) break;
 
-      const { done, value } = await reader.read();
-
-      if (done) {
-        break;
-      }
-
-      buffer += decoder.decode(value, { stream: true });
-
-      if (buffer.length > NDJSON_LINE_LIMIT * 4) {
-        throw new BuildError(
-          "BUILD_FAILED",
-          "The isolated build backend emitted an oversized log record.",
-        );
-      }
-
-      let newline = buffer.indexOf("\n");
-      while (newline !== -1) {
-        const line = buffer.slice(0, newline).trim();
-        buffer = buffer.slice(newline + 1);
-
-        if (line.length > 0) {
-          yield line;
+      const bytes = chunk.value;
+      let start = 0;
+      while (start < bytes.length) {
+        const newline = bytes.indexOf(0x0a, start);
+        const end = newline === -1 ? bytes.length : newline;
+        recordBytes += end - start;
+        if (recordBytes > NDJSON_LINE_LIMIT * 4) {
+          throw new BuildError(
+            "BUILD_FAILED",
+            "The isolated build backend emitted an oversized record.",
+          );
         }
 
-        newline = buffer.indexOf("\n");
+        try {
+          buffer += decoder.decode(bytes.subarray(start, end), { stream: newline === -1 });
+        } catch {
+          throw new BuildError(
+            "BUILD_FAILED",
+            "The isolated build backend emitted invalid UTF-8.",
+          );
+        }
+        if (newline === -1) break;
+
+        const line = buffer.trim();
+        buffer = "";
+        recordBytes = 0;
+        start = end + 1;
+        if (line.length > 0) {
+          yield line;
+          if (signal.aborted) throw buildAbortError(signal);
+        }
       }
     }
-
-    buffer += decoder.decode();
-    const tail = buffer.trim();
-    if (tail.length > 0) {
-      yield tail;
+    if (recordBytes !== 0) {
+      throw new BuildError(
+        "BUILD_FAILED",
+        "The isolated build backend returned an incomplete record.",
+      );
     }
   } finally {
+    await reader.cancel().catch(() => undefined);
     reader.releaseLock();
-    reader.cancel().catch(() => undefined);
   }
 }
 
@@ -237,6 +292,7 @@ export class IsolatedBuildExecutor implements BuildExecutor {
   async build(
     request: BuildExecutorRequest,
   ): Promise<BuildExecutorResult> {
+    const startedAt = performance.now();
     // Re-verify backend capabilities before every build.
     // Cached probes are bypassed so a revoked or degraded
     // backend cannot be used based on stale health.
@@ -261,11 +317,20 @@ export class IsolatedBuildExecutor implements BuildExecutor {
             capabilities.resourceLimits === true,
           )));
 
+    if (request.signal.aborted) {
+      throw buildAbortError(request.signal);
+    }
+
     if (!verified) {
       throw new BuildError(
         "BUILDER_UNAVAILABLE",
         "The isolated build backend could not be verified.",
       );
+    }
+
+    const timeoutMs = request.timeoutMs - Math.floor(performance.now() - startedAt);
+    if (timeoutMs <= 0) {
+      throw new BuildError("BUILD_TIMEOUT", "The build exceeded its execution deadline.");
     }
 
     const metadata = JSON.stringify({
@@ -275,7 +340,7 @@ export class IsolatedBuildExecutor implements BuildExecutor {
         request.dockerfileRelativePath,
       buildArgs: request.buildArgs,
       target: request.target,
-      timeoutMs: request.timeoutMs,
+      timeoutMs,
     });
 
     if (Buffer.byteLength(metadata, "utf8") > 8 * 1024) {
@@ -288,34 +353,26 @@ export class IsolatedBuildExecutor implements BuildExecutor {
     // Stream the validated context as a ustar archive.
     // The async generator is consumed by the fetch body
     // via a ReadableStream bridge.
+    const uploadController = new AbortController();
+    const uploadSignal = AbortSignal.any([request.signal, uploadController.signal]);
     const tarChunks = packContextTar(request.contextDir, {
       maxBytes: workerEnv.BUILD_MAX_CONTEXT_BYTES,
-      signal: request.signal,
+      signal: uploadSignal,
     });
 
     const body = new ReadableStream<Uint8Array>({
-      async start(controller) {
-        try {
-          for await (const chunk of tarChunks) {
-            if (request.signal.aborted) {
-              throw new BuildError(
-                "BUILD_CANCELLED",
-                "The build was cancelled.",
-              );
-            }
-
-            controller.enqueue(
-              new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength),
-            );
-          }
-
+      async pull(controller) {
+        const chunk = await tarChunks.next();
+        if (chunk.done) {
           controller.close();
-        } catch (error) {
-          controller.error(error);
+        } else {
+          const bytes = chunk.value;
+          controller.enqueue(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
         }
       },
-      cancel() {
-        // The generator observes request.signal.
+      async cancel() {
+        uploadController.abort();
+        await tarChunks.return(undefined).catch(() => undefined);
       },
     });
 
@@ -333,26 +390,38 @@ export class IsolatedBuildExecutor implements BuildExecutor {
             [BUILD_METADATA_HEADER]: metadata,
           },
           signal: request.signal,
+          buildTimeoutMs: timeoutMs,
         },
       );
     } catch (error) {
-      throw toBuildError(error);
+      uploadController.abort();
+      await tarChunks.return(undefined).catch(() => undefined);
+      throw toBuildError(error, request.signal);
     }
 
-    if (!response.body) {
+    const contentType = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+    if (!response.body || contentType !== "application/x-ndjson") {
+      await response.body?.cancel().catch(() => undefined);
       throw new BuildError(
         "BUILD_FAILED",
-        "The isolated build backend returned no log stream.",
+        "The isolated build backend did not return an NDJSON stream.",
       );
     }
 
     let result: BuildExecutorResult | null = null;
+    let remoteFailure: BuildError | null = null;
 
     try {
       for await (const line of ndjsonLines(
         response.body,
         request.signal,
       )) {
+        if (result || remoteFailure) {
+          throw new BuildError(
+            "BUILD_FAILED",
+            "The isolated build backend emitted records after a terminal record.",
+          );
+        }
         let json: unknown;
         try {
           json = JSON.parse(line);
@@ -374,10 +443,8 @@ export class IsolatedBuildExecutor implements BuildExecutor {
 
         const failure = errorLineSchema.safeParse(json);
         if (failure.success) {
-          throw new BuildError(
-            "BUILD_FAILED",
-            "The isolated build backend reported a build failure.",
-          );
+          remoteFailure = remoteBuildError(failure.data.code);
+          continue;
         }
 
         const terminal = resultLineSchema.safeParse(json);
@@ -399,8 +466,10 @@ export class IsolatedBuildExecutor implements BuildExecutor {
         );
       }
     } catch (error) {
-      throw toBuildError(error);
+      throw toBuildError(error, request.signal);
     }
+
+    if (remoteFailure) throw remoteFailure;
 
     if (!result) {
       throw new BuildError(

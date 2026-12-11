@@ -37,6 +37,8 @@ import { performance } from "node:perf_hooks";
 
 import {
   BuildError,
+  QueueExecutionTimeoutError,
+  QueueManagerClosedError,
   type BuildArtifactType,
 } from "@cloudpilot/queue";
 
@@ -444,11 +446,17 @@ function validateRegisteredLogSecrets(
 // Cancellation and deadline helpers
 // ==================================================
 
-function cancellationError(
+export function buildAbortError(
   signal: AbortSignal,
 ): BuildError {
   if (signal.reason instanceof BuildError) {
     return signal.reason;
+  }
+  if (signal.reason instanceof QueueExecutionTimeoutError) {
+    return new BuildError("BUILD_TIMEOUT", "The build queue execution deadline was exceeded.");
+  }
+  if (signal.reason instanceof QueueManagerClosedError) {
+    return new BuildError("UNEXPECTED_BUILD_FAILURE", "The build worker was interrupted by shutdown.");
   }
 
   return new BuildError(
@@ -461,7 +469,7 @@ function assertActive(
   signal: AbortSignal,
 ): void {
   if (signal.aborted) {
-    throw cancellationError(signal);
+    throw buildAbortError(signal);
   }
 }
 
@@ -524,7 +532,7 @@ function awaitReadOperation<T>(
 
       cleanup();
 
-      reject(cancellationError(signal));
+      reject(buildAbortError(signal));
     };
 
     signal.addEventListener(
@@ -713,6 +721,11 @@ function normalizeFailure(
   error: unknown,
   signal: AbortSignal,
 ): BuildError {
+  if (signal.aborted && error instanceof BuildError && error.code === "BUILD_CANCELLED" &&
+      (signal.reason instanceof QueueExecutionTimeoutError || signal.reason instanceof QueueManagerClosedError)) {
+    return buildAbortError(signal);
+  }
+
   /**
    * Preserve explicit typed failures, including
    * timeout, cancellation and lease-loss errors.
@@ -722,7 +735,7 @@ function normalizeFailure(
   }
 
   if (signal.aborted) {
-    return cancellationError(signal);
+    return buildAbortError(signal);
   }
 
   return new BuildError(
