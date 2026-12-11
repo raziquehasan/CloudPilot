@@ -76,6 +76,10 @@ test("public visibility is allowed only for reviewed public product agents", () 
     plan, { ...agent, visibility: "unlisted" },
     version, deploy, scope, principal, auditor, "public",
   ));
+  assert.throws(() => reviewPersonaAgent(
+    plan, { ...agent, visibility: "unlisted" },
+    version, deploy, scope, principal, auditor, "dashboard",
+  ));
 
   assert.throws(() => reviewPersonaAgent(
     plan, publicAgent,
@@ -373,6 +377,8 @@ test("restricted DeepAgents chat accepts compatible deployed metadata", () => {
   for (const extra of [
     { harness: "unknown" },
     { harnessConfig: { tools: ["shell"] } },
+    { builtinTools: undefined },
+    { builtinTools: null },
     { sandboxEnabled: true },
     { webSearchEnabled: true },
     { memoryEnabled: true },
@@ -425,6 +431,10 @@ test("review binds public key ID to authenticated internal credential ID", () =>
   assert.throws(() => reviewPersonaAgent(
     plan, agent, version, deploy, scope, principal,
     { ...auditor, credentialId: principal.credentialId },
+  ));
+  assert.throws(() => reviewPersonaAgent(
+    plan, agent, version, deploy, scope, principal,
+    { ...auditor, credentialId: "" },
   ));
 });
 

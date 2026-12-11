@@ -10,6 +10,8 @@ From the repository root, run `npm ci` and `npm run dev -w web`. Open `/assistan
 
 Both dashboard and public assistants are disabled by default.
 
+Production activation follows the coordinated release procedure. [Persona Dashboard and Persona Public activation](production-persona-activation.md)
+
 Production activation requires:
 
 - An immutable, signed CloudPilot console release.
@@ -17,13 +19,14 @@ Production activation requires:
 - A reviewed Persona project agent with an exact production version.
 - Dashboard agents must remain private.
 - Public homepage agents may use private or public visibility.
+- Unlisted agents are refused for both audiences because Persona can serve them by ID.
 - Public agents must contain only public product information and must not receive private workspace evidence.
 - Direct Persona access to a public agent is outside CloudPilot gateway rate limits.
 - The review script accepts an optional audience argument (`dashboard` or `public`); it defaults to `dashboard`.
 - Review references are audience-prefixed by the review script and validated by both release verifiers.
 - A dedicated invocation-only credential.
 - No hosted tools, integrations, connectors, memory, sandbox or frontend tools.
-- Separate agents, projects, credentials and review references for dashboard and public audiences.
+- Separate agents, credentials and review references for dashboard and public audiences. Any shared Persona project requires explicit review of the project-scoped trust boundary.
 - Root-owned protected policy and credential files.
 - Explicit operator approval before activation.
 
@@ -109,8 +112,10 @@ and audience-bound approval references must remain distinct.
 
 DeepAgents chat snapshots may include empty harness configuration,
 known voice metadata with telephony disabled, and recognized file
-operation approval settings. Missing webSearchEnabled is accepted
-for DeepAgents snapshots, while explicit enablement is rejected.
+operation approval settings. An omitted legacy `webSearchEnabled` is accepted
+for DeepAgents only when `builtinTools` is explicitly present and empty.
+Persona documents this list as the replacement for the legacy flag.
+Any explicit legacy value other than `false` fails review.
 
 This is a restricted chat configuration, not proof of a completely
 tool-free runtime. Persona-managed internal tools and persistence

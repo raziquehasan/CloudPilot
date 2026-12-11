@@ -40,11 +40,12 @@ function restrictedChatConfiguration(snapshot: Record<string, unknown>): boolean
     )) return false;
   }
 
-  return disabled.every(key =>
-    snapshot[key] === false ||
-    (deepAgents && key === "webSearchEnabled" &&
-     !Object.prototype.hasOwnProperty.call(snapshot, key))
-  );
+  // Persona replaced the legacy web-search flag with the opt-in builtinTools
+  // list. A DeepAgents snapshot that omits the flag must attest an empty list.
+  return disabled.every(key => snapshot[key] === false ||
+    (deepAgents && key === "webSearchEnabled" && !Object.hasOwn(snapshot, key) &&
+      Object.hasOwn(snapshot, "builtinTools") && Array.isArray(snapshot.builtinTools) &&
+      snapshot.builtinTools.length === 0));
 }
 
 function canonical(value: unknown): string {
@@ -76,11 +77,10 @@ export function reviewPersonaAgent(
   if (audience !== "dashboard" && audience !== "public") {
     throw new Error("Invalid Persona review audience");
   }
-  const visibilityAllowed = agent.visibility === "private" ||
-    (audience === "public" && agent.visibility === "public");
+  const allowedVisibility = audience === "dashboard" ? ["private"] : ["private", "public"];
 
   if (!approvedBaseUrl(expected.baseUrl) || agent._id !== expected.agentId ||
-      !visibilityAllowed || agent.ownerType !== "Project" || agent.isActive !== true ||
+      !allowedVisibility.includes(agent.visibility) || agent.ownerType !== "Project" || agent.isActive !== true ||
       agent.domain !== expected.projectId || !production || production.environment !== "production" ||
       [version, production].some(record => record.agentId !== expected.agentId || record.version !== expected.version) ||
       version.id !== expected.versionId || production.versionId !== expected.versionId) {
@@ -90,7 +90,8 @@ export function reviewPersonaAgent(
       !Array.isArray(credential.scopes) || credential.scopes.length !== 1 || credential.scopes[0] !== "agent:invoke" ||
       typeof credential.internalCredentialId !== "string" || !credential.internalCredentialId || principal.credentialId !== credential.internalCredentialId || principal.principalType !== "ProjectRuntime" ||
       principal.domain !== expected.projectId || auditPrincipal.domain !== expected.projectId ||
-      auditPrincipal.principalType !== "ProjectMachine" || auditPrincipal.credentialId === credential.internalCredentialId) {
+      auditPrincipal.principalType !== "ProjectMachine" || typeof auditPrincipal.credentialId !== "string" ||
+      !auditPrincipal.credentialId.trim() || auditPrincipal.credentialId === credential.internalCredentialId) {
     throw new Error("Persona invocation credential is outside the approved scope");
   }
   const snapshot = version.snapshot;

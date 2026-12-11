@@ -98,6 +98,44 @@ const chatBody = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
+test("authorized Dashboard chat pins the agent version with the real Persona adapter", async (t) => {
+  const identity = assistantExternalIdentity(userId, workspaceId);
+  const upstream = t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    assert.equal(url.origin, approved.baseUrl);
+    assert.equal(init?.redirect, "error");
+    const headers = new Headers(init?.headers);
+    assert.equal(headers.get("x-persona-external-user-id"), identity);
+    assert.equal(headers.has("cookie"), false);
+    if (url.pathname.endsWith("/threads/thread_fixture")) {
+      return Response.json({ data: { agentId, subjectType: "ExternalUser", externalUserId: identity } });
+    }
+    assert.equal(url.pathname, "/api/v1/developer/agui");
+    assert.equal(headers.get("x-persona-agent-version"), String(approved.version));
+    assert.equal(headers.has("x-persona-environment"), false);
+    assert.doesNotMatch(String(init?.body), /fixture-secret|guest-agent|deployment-tool/);
+    return new Response(
+      'data: {"type":"TEXT_MESSAGE_CHUNK","delta":"Authorized read-only answer"}\n\ndata: {"type":"RUN_FINISHED"}\n\n',
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  });
+  const handler = createAssistantGatewayHandler({
+    approval: () => approved,
+    apiBaseUrl: "https://api.internal",
+    fetch: async (_input, init) => {
+      assert.equal(new Headers(init?.headers).get("cookie"), "cloudpilot_session=fixture-session");
+      return Response.json({ data: contextData });
+    },
+  });
+  const response = await handler(request(["chat"], {
+    method: "POST",
+    body: JSON.stringify(chatBody({ agentId: "guest-agent", agentVersion: 99, tools: ["deployment-tool"] })),
+  }), { params: { persona: ["workspace", workspaceId, "chat"] } });
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /Authorized read-only answer/);
+  assert.equal(upstream.mock.callCount(), 2);
+});
+
 test("a foreign Persona thread is refused before chat or deletion", async () => {
   const fixture = setup({ threadOwner: assistantExternalIdentity(userId, randomUUID()) });
   const chat = await fixture.handler(request(["chat"], { method: "POST", body: JSON.stringify(chatBody()) }),
