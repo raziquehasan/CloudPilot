@@ -20,6 +20,7 @@ const optionalString = () =>
   }, z.string().min(1).optional());
 
 const port = z.coerce.number().int().min(1).max(65_535);
+const networkPrefix = z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/u);
 
 const envSchema = z.object({
   NODE_ENV: z
@@ -62,8 +63,10 @@ const envSchema = z.object({
    */
   STATE_ROOT: z.string().trim().min(1).default("/var/lib/cloudpilot-isolated/state"),
 
-  /** Docker network prefix for tenant runtime networks. */
-  NETWORK_PREFIX: z.string().trim().min(1).max(64).default("cp-tenant-"),
+  /** Exact worker prefix before the "-net-" separator. */
+  RUNTIME_NETWORK_PREFIX: networkPrefix.optional(),
+  /** Previous backend-only startsWith prefix. */
+  NETWORK_PREFIX: z.string().trim().min(1).max(64).optional(),
 
   /**
    * Address tenant container ports bind to on this host.
@@ -169,7 +172,9 @@ const envSchema = z.object({
   LOG_LEVEL: optionalString(),
 });
 
-export type BackendEnv = z.infer<typeof envSchema>;
+export type BackendEnv = Omit<z.infer<typeof envSchema>, "NETWORK_PREFIX" | "RUNTIME_NETWORK_PREFIX"> & {
+  RUNTIME_NETWORK_PREFIX: string;
+};
 
 export function loadEnv(): BackendEnv {
   const parsed = envSchema.safeParse(process.env);
@@ -181,5 +186,10 @@ export function loadEnv(): BackendEnv {
     throw new Error(`Invalid isolated-backend environment: ${issues}`);
   }
 
-  return parsed.data;
+  const { NETWORK_PREFIX: legacy, RUNTIME_NETWORK_PREFIX: configured, ...data } = parsed.data;
+  const prefix = networkPrefix.safeParse(configured ?? legacy?.replace(/-$/u, "") ?? "cloudpilot");
+  if (!prefix.success || (legacy && !`${prefix.data}-net-`.startsWith(legacy))) {
+    throw new Error("Invalid isolated-backend environment: incompatible runtime network prefixes");
+  }
+  return { ...data, RUNTIME_NETWORK_PREFIX: prefix.data };
 }

@@ -64,3 +64,12 @@ test("deployment serialization never exposes a recorded Docker port as an applic
     assert.equal(runtime?.applicationUrl, null);
   }
 });
+
+test("project build timeout accepts only integer seconds from 30 to 3600 or null", () => {
+  for (const timeout of [undefined, null, 30, 600, 3600]) {
+    assert.ok(buildConfigurationSchema.safeParse({ buildTimeoutSeconds: timeout }).success);
+  }
+  for (const timeout of [0, -30, 29, 3601, 30.5, "30", NaN, Infinity]) {
+    assert.equal(buildConfigurationSchema.safeParse({ buildTimeoutSeconds: timeout }).success, false);
+  }
+});

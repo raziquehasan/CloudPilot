@@ -301,6 +301,10 @@ test("a container that exits during startup settles the runtime and deployment a
   const runtimeUpdate = t.mock.fn(async (_request: { where: object; data: object }) => ({ count: 1 }));
   const audit = t.mock.fn(async (_request: { data: object }) => ({}));
   const tx = {
+    $queryRaw: async (query: TemplateStringsArray) => {
+      assert.match(query.join("?"), /FOR UPDATE/u);
+      return [{ status: "DEPLOYING" }];
+    },
     deployment: { updateMany: deploymentUpdate },
     deploymentRuntimeInstance: {
       updateManyAndReturn: async () => [{ id: payload.runtimeInstanceId, runtimeAttempt: 1 }],
@@ -315,6 +319,7 @@ test("a container that exits during startup settles the runtime and deployment a
     deploymentBuild: { findFirst: async () => ({ id: payload.buildId, imageId, imageTag: null }) },
     deployment: { findFirst: async () => ({
       status: "BUILD_SUCCEEDED", environment: "test", commitSha: null,
+      runtimeInstances: [{ status: "QUEUED" }],
       project: { repository: { id: "repo-1", fullName: "o/r" } },
     }) },
     repository: { findFirst: async () => ({

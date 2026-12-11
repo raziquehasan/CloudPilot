@@ -345,18 +345,32 @@ export async function isolatedBackendRequest(
     body?: BodyInit;
     headers?: Record<string, string>;
     signal?: AbortSignal;
+    buildTimeoutMs?: number;
   },
 ): Promise<Response> {
-  const config = isolatedBackendConfig(kind);
-
-  if (!config) {
-    throw new IsolatedBackendError(
-      0,
-      "Isolated execution backend is not configured.",
-    );
+  const buildTimeoutMs = options?.buildTimeoutMs;
+  if (buildTimeoutMs !== undefined && (
+    kind !== "build" ||
+    method !== "POST" ||
+    path !== "/v1/builds" ||
+    !Number.isSafeInteger(buildTimeoutMs) ||
+    buildTimeoutMs < 1 ||
+    buildTimeoutMs > 3_600_000
+  )) {
+    throw new RangeError("Invalid isolated build timeout.");
   }
 
-  const timeout = AbortSignal.timeout(config.timeoutMs);
+  const config = isolatedBackendConfig(kind);
+  if (!config) {
+    throw new IsolatedBackendError(0, "Isolated execution backend is not configured.");
+  }
+
+  // The caller's absolute build deadline governs upload,
+  // execution and import. The HTTP watchdog allows the
+  // remaining budget while preserving caller aborts.
+  const transportTimeoutMs = Math.max(config.timeoutMs, buildTimeoutMs ?? 0);
+
+  const timeout = AbortSignal.timeout(transportTimeoutMs);
   const signal = options?.signal
     ? AbortSignal.any([options.signal, timeout])
     : timeout;
@@ -402,6 +416,7 @@ export async function isolatedBackendRequest(
   }
 
   if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => undefined);
     throw new IsolatedBackendError(
       response.status,
       "Isolated backend attempted a redirect.",
@@ -411,6 +426,7 @@ export async function isolatedBackendRequest(
   if (!response.ok) {
     // Do not read or log the response body; it may
     // contain tenant-controlled content.
+    await response.body?.cancel().catch(() => undefined);
     throw new IsolatedBackendError(
       response.status,
       `Isolated backend rejected the request (HTTP ${response.status}).`,

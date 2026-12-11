@@ -147,15 +147,14 @@ Containers:
   (10 MB × 3), `RestartPolicy no`.
 - tmpfs `/tmp`, `/run`, `/var/tmp` (mode 1777) so
   non-root workloads can write pid/temp files.
-- Per-tenant bridge networks named `cp-tenant-*`; the
-  backend rejects network names outside its prefix.
-  `PUT /v1/networks/{name}` creates the network with
-  backend-owned labels (`cloudpilot.managed`,
-  `cloudpilot.backend` — caller labels cannot override
-  them) and then re-inspects: name, bridge driver and
-  BOTH labels must match this backend's identity before
-  the network is accepted. Foreign or spoofed networks
-  yield `409 network_ownership_conflict`.
+- Each project uses a bridge named
+  `<RUNTIME_NETWORK_PREFIX>-net-<lowercase-project-UUID>`.
+  The worker sends project and workspace UUID labels on network
+  creation and container attachment. The backend verifies the exact
+  name, bridge driver, both scope labels, and its own
+  `cloudpilot.managed` and `cloudpilot.backend` labels before using
+  the Docker network ID. Caller labels cannot override backend
+  provenance. A conflicting network returns HTTP 409 and stays untouched.
 - Every container lifecycle endpoint (create, start,
   stop, restart, inspect, labels, logs, delete) first
   resolves the reference to the canonical container ID
@@ -434,11 +433,97 @@ viability**, not production isolation.
 | `RUNTIME_EXECUTOR=isolated` | Route container lifecycle to the isolated backend |
 | `ISOLATED_RUNTIME_BACKEND_URL` / `ISOLATED_RUNTIME_BACKEND_TOKEN` | Runtime-scoped API endpoint + bearer token |
 | `ISOLATED_BACKEND_ID` | Expected `backendId` advertised by `/healthz` |
-| `ISOLATED_BACKEND_TIMEOUT_MS` / `ISOLATED_BACKEND_PROBE_TTL_MS` | Request timeout / capability probe cache TTL |
+| `ISOLATED_BACKEND_TIMEOUT_MS` / `ISOLATED_BACKEND_PROBE_TTL_MS` | Shared HTTP watchdog / capability probe cache TTL |
+| `RUNTIME_NETWORK_PREFIX` | Project bridge name prefix. Set the same value on the backend. Both default to `cloudpilot`. |
 
 The API service needs no executor variables — it only
 enqueues jobs; executor selection is worker-side. Redis
 queue contracts are unchanged.
+
+### Build deadlines and settlement
+
+The dashboard stores 30–3,600 integer seconds or null. A missing value
+uses the worker's `BUILD_TIMEOUT_MS` (default 900,000 ms). The worker
+looks up the setting within the deployment's workspace and project.
+An out-of-range persisted value fails with `BUILD_POLICY_VIOLATION`.
+
+The project deadline starts at build-engine entry and includes context
+and Dockerfile validation, backend checks, context upload, BuildKit,
+verified import and registration, image inspection, and final build
+verification. The deadline uses a monotonic clock. Source download and
+database settlement have outer queue budgets. The authenticated
+`POST /v1/builds` HTTP watchdog uses the larger of the shared timeout
+and the remaining engine budget. The caller's signal still applies the
+earlier engine deadline. Probes and runtime endpoints use the shared
+watchdog. After response headers, the backend writes a blank NDJSON
+line every 15 seconds during silent execution. The heartbeat keeps an
+idle HTTP reader connected and consumes no tenant log entry.
+
+The backend caps BuildKit at the smaller of the requested execution
+budget and its own `BUILD_TIMEOUT_MS`. Verified artifact import has a
+separate 120-second backend cap and uses any time left under the worker
+deadline. For example, a 600-second project budget with BuildKit taking
+590 seconds leaves at most 10 seconds for upload, import, registration
+and verification combined. Size the project budget for the full operation.
+
+The build queue deadline is the larger of its shared queue setting and
+`3,600,000 + SOURCE_DOWNLOAD_TIMEOUT_MS + 300,000` ms. The source
+download allowance is conservative because initial downloads are handled
+by the source queue. The remaining five minutes allow preparation and
+fenced settlement outside the build engine. Build queue overrides are
+bounded at 75 minutes. The BullMQ build lock uses 120 seconds with
+renewal configured at 60 seconds. Database lease ownership remains
+authoritative for writes and external execution.
+
+The worker waits for exactly one newline-delimited terminal result or
+error and a clean response end. A transport disconnect leaves the remote
+outcome uncertain. After dispatch, reconcile the durable build record,
+owned artifacts, and backend execution evidence before authorizing any
+new build. A terminal build failure fails its queue delivery and creates
+no runtime outbox event. A pre-dispatch transient failure can retry only
+while both retry budgets and the database fence permit it.
+
+### Network configuration during rollout
+
+1. Read the worker's effective `RUNTIME_NETWORK_PREFIX`, the backend's
+   effective `RUNTIME_NETWORK_PREFIX` or legacy `NETWORK_PREFIX`, and
+   the names and scope labels of retained, database-referenced bridges.
+   The control-plane release runner manages API, web, and worker units.
+   Stage the dedicated backend through its approved release procedure.
+2. Set the backend's new `RUNTIME_NETWORK_PREFIX` to the worker's exact
+   prefix, including any existing trailing punctuation. Keep the worker
+   prefix stable for retained runtimes. Remove the legacy backend setting
+   when staging the canonical configuration. A legacy value such as
+   `cp-tenant-` alone resolves to `cp-tenant`; explicit configuration
+   is required if the worker previously used another prefix. Where both
+   variables are present, conflicting values fail startup.
+3. Drain build and runtime work before cutting over the backend, then
+   start the paired worker after backend identity, capabilities and
+   configuration have been checked. Reuse of a retained bridge requires
+   matching management, backend, project and workspace labels. Record
+   resources with missing or conflicting labels for operator review.
+   The backend has no network deletion endpoint and the rollout requires
+   no network renaming or pruning.
+4. Use the approved immutable application SHA and verified backend image
+   digest. Preserve the previous worker configuration, backend image,
+   backend identity and durable image registry. The rollback backend
+   prefix must accept the same retained names. Refresh the release and
+   drain evidence before using the existing runner's rollback mode.
+
+For a read-only inventory on the approved hosts, filter the effective
+configuration to the deadline and network keys. The backend example
+assumes the approved backend is deployed as a container.
+
+```sh
+worker_pid=$(systemctl show cloudpilot-worker.service --property=MainPID --value)
+sudo sh -c 'tr "\000" "\n" < "/proc/$1/environ" | grep -E "^(RUNTIME_NETWORK_PREFIX|BUILD_TIMEOUT_MS|SOURCE_DOWNLOAD_TIMEOUT_MS|ISOLATED_BACKEND_TIMEOUT_MS)=" | sort' sh "$worker_pid"
+sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$ISOLATED_BACKEND_CONTAINER" |
+  grep -E '^(RUNTIME_NETWORK_PREFIX|NETWORK_PREFIX|BUILD_TIMEOUT_MS|BACKEND_ID)='
+sudo docker network inspect --format '{{.Name}} {{.Driver}} {{index .Labels "cloudpilot.managed"}} {{index .Labels "cloudpilot.backend"}} {{index .Labels "cloudpilot.projectId"}} {{index .Labels "cloudpilot.workspaceId"}}' "$APPROVED_NETWORK_NAME"
+```
+
+Use the existing Phase 6 runbook for the release runner, evidence scope,
+and rollback commands. [EC2 Phase 6 runbook](ec2-phase6-release-runbook.md)
 
 ### Remote execution integration (implemented)
 

@@ -26,6 +26,7 @@ import {
   buildFailureMessage,
   getBuildFailureCode,
   isRetryableBuildFailure,
+  normalizeBuildFailureCode,
   type BuildFailureCode,
   type BuildJob,
   type QueueJob,
@@ -56,6 +57,7 @@ import {
 
 import {
   BuildEngineError,
+  buildAbortError,
   runBuild,
 } from "../build/build-engine.js";
 
@@ -110,7 +112,6 @@ export interface ProcessBuildOptions {
 export type ProcessBuildResultStatus =
   | "skipped"
   | "succeeded"
-  | "failed"
   | "cancelled";
 
 export interface ProcessBuildResult {
@@ -136,6 +137,7 @@ interface ExecutionClaim {
 }
 
 interface BuildSourceContext {
+  buildTimeoutMs: number;
   sourceDir: string;
   dockerfilePath: string | null;
   buildContextPath: string | null;
@@ -172,6 +174,10 @@ type ClaimResult =
     }
   | {
       status: "skipped" | "busy" | "uncertain";
+    }
+  | {
+      status: "failed";
+      code: BuildFailureCode;
     };
 
 // ==================================================
@@ -393,6 +399,24 @@ async function claimBuild(
           return { status: "skipped" };
         }
 
+        if (deployment.status === "FAILED" || deployment.status === "CANCELLING") {
+          const prior = await tx.deploymentBuild.findFirst({
+            where: {
+              ...scope,
+              id: payload.buildId,
+              sourcePreparationId: payload.sourcePreparationId,
+              resolvedCommitSha: payload.resolvedCommitSha,
+            },
+            select: { status: true, failureCode: true },
+          });
+          if (prior?.status === "FAILED") {
+            return { status: "failed", code: normalizeBuildFailureCode(prior.failureCode) };
+          }
+          if (prior?.status === "RUNNING") {
+            return { status: "uncertain" };
+          }
+        }
+
         if (
           BUILD_TERMINAL_DEPLOYMENT_STATUSES.has(
             deployment.status,
@@ -454,6 +478,7 @@ async function claimBuild(
             select: {
               id: true,
               status: true,
+              failureCode: true,
               buildAttempt: true,
               sourcePreparationId: true,
               resolvedCommitSha: true,
@@ -501,11 +526,10 @@ async function claimBuild(
             throw new InvalidBuildIdentityError();
           }
 
-          if (
-            existing.status === "SUCCEEDED" ||
-            existing.status === "CANCELLED" ||
-            existing.status === "FAILED"
-          ) {
+          if (existing.status === "FAILED") {
+            return { status: "failed", code: normalizeBuildFailureCode(existing.failureCode) };
+          }
+          if (existing.status === "SUCCEEDED" || existing.status === "CANCELLED") {
             return { status: "skipped" };
           }
 
@@ -628,6 +652,22 @@ async function claimBuild(
               });
 
             assertSingleUpdate(failed.count);
+            await tx.auditLog.create({
+              data: {
+                workspaceId: scope.workspaceId,
+                action: "DEPLOYMENT_BUILD_FAILED",
+                entityType: "Deployment",
+                entityId: scope.deploymentId,
+                metadata: {
+                  buildId: payload.buildId,
+                  buildAttempt: existing.buildAttempt,
+                  failureCode: "BUILDER_UNAVAILABLE",
+                  retryable: false,
+                  reconciliationRequired: false,
+                },
+              },
+            });
+            return { status: "failed", code: "BUILDER_UNAVAILABLE" };
           }
 
           return { status: "skipped" };
@@ -1020,6 +1060,8 @@ async function resolveBuildSource(
 
             buildConfiguration: {
               select: {
+                buildTimeoutSeconds: true,
+
                 dockerfilePath: true,
 
                 rootDirectory: true,
@@ -1274,6 +1316,26 @@ async function resolveBuildSource(
   const buildConfiguration =
     deployment.project.buildConfiguration;
 
+  const configuredTimeoutSeconds =
+    buildConfiguration?.buildTimeoutSeconds;
+
+  let buildTimeoutMs = workerEnv.BUILD_TIMEOUT_MS;
+
+  if (configuredTimeoutSeconds != null) {
+    if (
+      !Number.isSafeInteger(configuredTimeoutSeconds) ||
+      configuredTimeoutSeconds < 30 ||
+      configuredTimeoutSeconds > 3600
+    ) {
+      throw new BuildError(
+        "BUILD_POLICY_VIOLATION",
+        "Project build timeout configuration is invalid.",
+      );
+    }
+
+    buildTimeoutMs = configuredTimeoutSeconds * 1000;
+  }
+
   let dockerfilePath =
     buildConfiguration?.dockerfilePath ?? null;
 
@@ -1378,6 +1440,8 @@ async function resolveBuildSource(
   }
 
   return {
+    buildTimeoutMs,
+
     sourceDir,
 
     dockerfilePath,
@@ -2081,30 +2145,6 @@ export async function processBuildJob(
   }
 
   // ================================================
-  // Skip terminal deployments
-  // ================================================
-
-  const existing =
-    await prisma.deployment.findFirst({
-      where: deploymentScope(buildScope(payload)),
-
-      select: {
-        status: true,
-      },
-    });
-
-  if (
-    !existing ||
-    BUILD_TERMINAL_DEPLOYMENT_STATUSES.has(
-      existing.status,
-    )
-  ) {
-    return {
-      status: "skipped",
-    };
-  }
-
-  // ================================================
   // Claim the build (fenced)
   // ================================================
 
@@ -2113,6 +2153,9 @@ export async function processBuildJob(
 
     getMaximumBuildAttempts(job),
   );
+  if (claimed.status === "failed") {
+    throw new UnrecoverableError(`Build failed: ${claimed.code}`);
+  }
 
   if (claimed.status === "skipped") {
     return {
@@ -2227,11 +2270,7 @@ export async function processBuildJob(
         );
 
       if (monitor.signal.aborted) {
-        throw new BuildError(
-          monitor.state === "cancelling"
-            ? "BUILD_CANCELLED"
-            : "BUILD_LEASE_LOST",
-        );
+        throw buildAbortError(monitor.signal);
       }
 
       /**
@@ -2250,9 +2289,7 @@ export async function processBuildJob(
       }
 
       if (monitor.signal.aborted) {
-        throw new BuildError(
-          "BUILD_LEASE_LOST",
-        );
+        throw buildAbortError(monitor.signal);
       }
 
       // ==============================================
@@ -2331,15 +2368,11 @@ export async function processBuildJob(
         }
       }
 
-      if (
-        monitor.signal.aborted ||
-        logWriterOwnershipLost
-      ) {
-        throw new BuildError(
-          monitor.state === "cancelling"
-            ? "BUILD_CANCELLED"
-            : "BUILD_LEASE_LOST",
-        );
+      if (monitor.signal.aborted) {
+        throw buildAbortError(monitor.signal);
+      }
+      if (logWriterOwnershipLost) {
+        throw new BuildError("BUILD_LEASE_LOST");
       }
 
       /**
@@ -2384,7 +2417,7 @@ export async function processBuildJob(
 
         limits: {
           timeoutMs:
-            workerEnv.BUILD_TIMEOUT_MS,
+            source.buildTimeoutMs,
 
           maxContextBytes:
             workerEnv.BUILD_MAX_CONTEXT_BYTES,
@@ -2469,6 +2502,7 @@ export async function processBuildJob(
     } catch (error) {
       if (error instanceof BuildEngineError) {
         logs = error.details.logEntries;
+        executionMayHaveStarted = error.details.artifactMayExist;
       }
 
       const code =
