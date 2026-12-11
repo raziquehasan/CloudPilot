@@ -77,7 +77,13 @@ export function reviewPersonaAgent(
   if (audience !== "dashboard" && audience !== "public") {
     throw new Error("Invalid Persona review audience");
   }
-  const allowedVisibility = audience === "dashboard" ? ["private"] : ["private", "public"];
+  // Unlisted agents stay reachable by ID for the server-held invocation
+  // credential while remaining excluded from Persona's public discovery.
+  // Dashboard agents must never be publicly listed; the public agent may be
+  // explicitly approved as public, private or unlisted.
+  const allowedVisibility = audience === "dashboard"
+    ? ["private", "unlisted"]
+    : ["private", "unlisted", "public"];
 
   if (!approvedBaseUrl(expected.baseUrl) || agent._id !== expected.agentId ||
       !allowedVisibility.includes(agent.visibility) || agent.ownerType !== "Project" || agent.isActive !== true ||
