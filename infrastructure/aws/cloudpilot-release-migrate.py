@@ -92,11 +92,112 @@ SELECT jsonb_build_object(
   'indexes', (SELECT jsonb_agg(jsonb_build_array(c.relname, pg_get_indexdef(i.indexrelid), i.indisvalid, i.indisready)
                                ORDER BY c.relname) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
                WHERE i.indrelid = r.route),
-  'customTriggers', (SELECT count(*) FROM pg_trigger WHERE tgrelid = r.route AND NOT tgisinternal),
-  'rules', (SELECT count(*) FROM pg_rewrite WHERE ev_class = r.route)
+  'rules', (SELECT count(*) FROM pg_rewrite WHERE ev_class = r.route),
+  'containment', jsonb_build_object(
+    'fence', to_regclass('public.submission_fence') IS NOT NULL,
+    'fenceOwner', (SELECT pg_get_userbyid(c.relowner) FROM pg_class c
+                   WHERE c.oid = to_regclass('public.submission_fence') AND c.relkind = 'r'),
+    'triggers', (SELECT COALESCE(jsonb_agg(jsonb_build_object(
+        'name', t.tgname, 'enabled', t.tgenabled, 'type', t.tgtype,
+        'definition', pg_get_triggerdef(t.oid, true)) ORDER BY t.tgname), '[]'::jsonb)
+      FROM pg_trigger t WHERE t.tgrelid = r.route AND NOT t.tgisinternal),
+    'guard', (SELECT jsonb_build_object(
+        'owner', pg_get_userbyid(p.proowner),
+        'securityDefiner', p.prosecdef,
+        'config', p.proconfig,
+        'source', p.prosrc,
+        'publicExecute', EXISTS (
+          SELECT 1 FROM aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) AS a
+          WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'),
+        'roleExecute', (SELECT count(*) FROM (VALUES
+            (to_regrole('@api_role@')), (to_regrole('@worker_role@'))) AS approved(role)
+          WHERE approved.role IS NOT NULL
+            AND has_function_privilege(approved.role, p.oid, 'EXECUTE')))
+      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = 'public' AND p.proname = 'cloudpilot_guard_submission' AND p.pronargs = 0)
+  )
 )
 FROM relations r;
 """
+
+# Canonical deparsed definitions emitted by pg_get_triggerdef under
+# search_path = pg_catalog. Any drift in name, event, timing, row-level
+# execution, enabled mode, function identity, arguments or WHEN predicate
+# changes the definition and is rejected.
+APPROVED_ROUTE_TRIGGERS = [
+    {"name": "cloudpilot_route_guard", "enabled": "A", "type": 19,
+     "definition": "CREATE TRIGGER cloudpilot_route_guard BEFORE UPDATE ON public.application_routes "
+                   "FOR EACH ROW WHEN ((new.status = ANY (ARRAY['PENDING'::public.\"ApplicationRouteStatus\", "
+                   "'ACTIVE'::public.\"ApplicationRouteStatus\"])) AND (new.status IS DISTINCT FROM old.status OR "
+                   "new.\"runtimeInstanceId\" IS DISTINCT FROM old.\"runtimeInstanceId\" OR new.kind = "
+                   "'STABLE'::public.\"ApplicationRouteKind\" AND new.revision IS DISTINCT FROM old.revision) OR "
+                   "new.promote AND NOT old.promote) EXECUTE FUNCTION public.cloudpilot_guard_submission('new')"},
+    {"name": "cloudpilot_submission_guard", "enabled": "A", "type": 7,
+     "definition": "CREATE TRIGGER cloudpilot_submission_guard BEFORE INSERT ON public.application_routes "
+                   "FOR EACH ROW EXECUTE FUNCTION public.cloudpilot_guard_submission('new')"},
+]
+SCHEMA_FIELDS = ("table", "columns", "github", "enums", "constraints", "indexes", "rules")
+CONTAINMENT_FIELDS = {"fence", "fenceOwner", "triggers", "guard"}
+GUARD_FIELDS = {"owner", "securityDefiner", "config", "source", "publicExecute", "roleExecute"}
+
+# Exact body installed by submission-database-fence.sql. Verified against
+# pg_proc.prosrc so a replaced or edited guard function is rejected.
+APPROVED_GUARD_SOURCE = """
+DECLARE
+  accepting boolean;
+  frozen boolean;
+BEGIN
+  -- Share the operator's transaction lock. Row locks additionally reject
+  -- stale REPEATABLE READ and SERIALIZABLE snapshots after a transition.
+  IF NOT pg_try_advisory_xact_lock_shared(51383, 3) THEN
+    RAISE EXCEPTION 'workload admission is transitioning' USING ERRCODE = '55000';
+  END IF;
+  SELECT open INTO STRICT accepting FROM public.maintenance_admission WHERE singleton FOR SHARE;
+  SELECT sealed INTO STRICT frozen FROM public.submission_fence WHERE singleton FOR SHARE;
+  IF (TG_ARGV[0] = 'new' AND NOT accepting) OR frozen THEN
+    RAISE EXCEPTION 'workload admission is closed' USING ERRCODE = '55000';
+  END IF;
+  RETURN NEW;
+END;
+"""
+
+
+def hosting_schema(target):
+    return (HOSTING_SCHEMA
+            .replace("@api_role@", target["api_db_role"])
+            .replace("@worker_role@", target["worker_db_role"]))
+
+
+def verify_containment(containment, target):
+    require(isinstance(containment, dict) and set(containment) == CONTAINMENT_FIELDS,
+            "hosting-containment-mismatch")
+    if containment["fence"] is not True:
+        require(containment["fence"] is False and containment["fenceOwner"] is None
+                and containment["triggers"] == [] and containment["guard"] is None,
+                "hosting-containment-mismatch")
+        return
+    require(isinstance(containment["triggers"], list)
+            and containment["triggers"] == APPROVED_ROUTE_TRIGGERS,
+            "hosting-containment-mismatch")
+    owner = containment["fenceOwner"]
+    guard = containment["guard"]
+    require(isinstance(owner, str) and owner not in {target["api_db_role"], target["worker_db_role"]}
+            and isinstance(guard, dict) and set(guard) == GUARD_FIELDS
+            and guard["owner"] == owner and guard["securityDefiner"] is True
+            and guard["config"] == ["search_path=pg_catalog"]
+            and guard["source"] == APPROVED_GUARD_SOURCE
+            and guard["publicExecute"] is False and guard["roleExecute"] == 0,
+            "hosting-containment-mismatch")
+
+
+def verify_hosting_schema(raw, target, schema_path):
+    schema = json.loads(raw)
+    require(isinstance(schema, dict) and set(schema) == {*SCHEMA_FIELDS, "containment"},
+            "hosting-schema-mismatch")
+    expected = json.loads(schema_path.read_bytes())
+    require({field: schema[field] for field in SCHEMA_FIELDS} == expected,
+            "hosting-schema-mismatch")
+    verify_containment(schema["containment"], target)
 
 
 class Refusal(Exception):
@@ -266,7 +367,11 @@ def run(action, root, config_path, phase6=False):
             if HOSTING_MIGRATION not in finished:
                 pending.add(HOSTING_MIGRATION)
             require(finished == set(names) - pending, "baseline-ledger-mismatch")
-            require(rows[-7:-2] == [f"closed|{target['admission_epoch']}", "0", "0", "0", "t"],
+            require(rows[-7:-3] == [f"closed|{target['admission_epoch']}", "0", "0", "0"],
+                    "baseline-state-mismatch")
+            # The pre-hosting probe reports 't' only while the hosting boundary
+            # is unapplied; once it is finished the route objects must exist.
+            require(rows[-3] == ("f" if HOSTING_MIGRATION in finished else "t"),
                     "baseline-state-mismatch")
             require(rows[-2] == "t", "migration-executor-does-not-own-github-installations")
             require(rows[-1] == "t", "migration-executor-missing-ddl-privileges")
@@ -288,7 +393,7 @@ SELECT CASE WHEN to_regclass('public.application_routes') IS NULL THEN 0 ELSE (
  AND has_table_privilege(role, 'public.application_routes', 'INSERT')
  AND has_table_privilege(role, 'public.application_routes', 'UPDATE')) END;
 """
-    rows = postgres(target, LEDGER + SETTLED + (HOSTING_SCHEMA if phase6 else "") + grants)
+    rows = postgres(target, LEDGER + SETTLED + (hosting_schema(target) if phase6 else "") + grants)
     suffix = 6 if phase6 else 4
     check_ledger(rows[:-suffix], expected, "target-ledger-mismatch")
     count = len(rows) - suffix
@@ -299,7 +404,7 @@ SELECT CASE WHEN to_regclass('public.application_routes') IS NULL THEN 0 ELSE (
     require(rows[count + 1:count + 4] == ["0", "0", "0"], "unsettled-dispatch-or-recovery")
     if phase6:
         schema_path = Path(__file__).with_name("cloudpilot-release-hosting-schema.json")
-        require(json.loads(rows[count + 4]) == json.loads(schema_path.read_bytes()), "hosting-schema-mismatch")
+        verify_hosting_schema(rows[count + 4], target, schema_path)
         require(rows[count + 5] == "2", "hosting-grants-mismatch")
 
 
