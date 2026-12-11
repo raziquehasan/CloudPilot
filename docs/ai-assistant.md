@@ -17,9 +17,9 @@ Production activation requires:
 - An immutable, signed CloudPilot console release.
 - A signed Persona approval bound to the exact release ID and manifest digest.
 - A reviewed Persona project agent with an exact production version.
-- Dashboard agents must remain private.
-- Public homepage agents may use private or public visibility.
-- Unlisted agents are refused for both audiences because Persona can serve them by ID.
+- Dashboard agents must use private or unlisted visibility; public listing is refused.
+- Public homepage agents may use private, unlisted or explicitly approved public visibility.
+- Unlisted agents stay reachable by ID for the server-held invocation credential while remaining excluded from Persona's public discovery; all guest and workspace access still flows through the CloudPilot gateway.
 - Public agents must contain only public product information and must not receive private workspace evidence.
 - Direct Persona access to a public agent is outside CloudPilot gateway rate limits.
 - The review script accepts an optional audience argument (`dashboard` or `public`); it defaults to `dashboard`.

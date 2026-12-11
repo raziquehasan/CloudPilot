@@ -72,12 +72,27 @@ test("public visibility is allowed only for reviewed public product agents", () 
     plan, publicAgent, version, deploy, scope, principal, auditor, "dashboard",
   ));
 
+  for (const audience of ["dashboard", "public"] as const) {
+    const reviewedUnlisted = reviewPersonaAgent(
+      plan, { ...agent, visibility: "unlisted" },
+      version, deploy, scope, principal, auditor, audience,
+    );
+    assert.equal(reviewedUnlisted.agentId, plan.agentId);
+  }
+
+  for (const visibility of ["unknown", "", "PUBLIC", "unlisted-public"]) {
+    assert.throws(() => reviewPersonaAgent(
+      plan, { ...agent, visibility },
+      version, deploy, scope, principal, auditor, "public",
+    ));
+    assert.throws(() => reviewPersonaAgent(
+      plan, { ...agent, visibility },
+      version, deploy, scope, principal, auditor, "dashboard",
+    ));
+  }
+
   assert.throws(() => reviewPersonaAgent(
-    plan, { ...agent, visibility: "unlisted" },
-    version, deploy, scope, principal, auditor, "public",
-  ));
-  assert.throws(() => reviewPersonaAgent(
-    plan, { ...agent, visibility: "unlisted" },
+    plan, { ...agent, visibility: "public" },
     version, deploy, scope, principal, auditor, "dashboard",
   ));
 

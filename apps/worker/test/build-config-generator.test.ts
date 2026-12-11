@@ -157,3 +157,28 @@ test("rejects unsafe generated paths", async () => {
     await cleanup();
   }
 });
+
+test("generates an nginx plan for Next.js static export", async () => {
+  const { dir, cleanup } = await fixtureDir({
+    "package.json": JSON.stringify({
+      scripts: { build: "next build", start: "next start" },
+      dependencies: { next: "^15.0.0", react: "^19.0.0" },
+    }),
+    "next.config.js": "module.exports={output:'export'}",
+    "package-lock.json": "{}",
+  });
+  try {
+    const detection = await detectFramework(dir);
+    assert.equal(detection.framework, "nextjs");
+    assert.equal(detection.nextStaticExport, true);
+
+    const plan = await generateBuildPlan(detection, dir, PORT);
+    assert.ok(plan);
+    const dockerfile = plan.files[plan.dockerfilePath]!;
+    assert.match(dockerfile, /nginx:1\.27-alpine/);
+    assert.match(dockerfile, /\/app\/out/);
+    assert.doesNotMatch(dockerfile, /next start/);
+  } finally {
+    await cleanup();
+  }
+});

@@ -112,42 +112,50 @@ function copySources(
 }
 
 // CloudPilot runs managed containers with a read-only
-// root filesystem. nginx must write its temp paths and
-// pid somewhere writable, so generated configs redirect
-// them into tmpfs-backed directories.
-const NGINX_TEMP_PATHS = `    client_body_temp_path /tmp/nginx-client-body;
+// root filesystem and as a non-root user. nginx must
+// write its pid and temp paths somewhere writable, so
+// generated configs redirect them into tmpfs-backed
+// directories. The pid directive is only valid in the
+// main context, so generated plans replace the entire
+// /etc/nginx/nginx.conf rather than only conf.d.
+const NGINX_MAIN_CONF = `worker_processes auto;
+pid /tmp/nginx.pid;
+error_log /dev/stderr warn;
+events {
+    worker_connections 1024;
+}
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+    access_log /dev/stdout;
+    client_body_temp_path /tmp/nginx-client-body;
     proxy_temp_path /tmp/nginx-proxy;
     fastcgi_temp_path /tmp/nginx-fastcgi;
     uwsgi_temp_path /tmp/nginx-uwsgi;
     scgi_temp_path /tmp/nginx-scgi;
-`;
-
-const SPA_NGINX_CONF = `server {
-    listen ${"__PORT__"};
-    server_name _;
-    root /usr/share/nginx/html;
-    index index.html;
-${NGINX_TEMP_PATHS}
-    location / {
-        try_files $uri $uri/ /index.html;
+    server {
+        listen __PORT__;
+        server_name _;
+        root /usr/share/nginx/html;
+        index index.html;
+__LOCATION__
     }
 }
 `;
 
-const STATIC_NGINX_CONF = `server {
-    listen ${"__PORT__"};
-    server_name _;
-    root /usr/share/nginx/html;
-    index index.html;
-${NGINX_TEMP_PATHS}
-    location / {
-        try_files $uri $uri/ =404;
-    }
-}
-`;
+const SPA_LOCATION = `        location / {
+            try_files $uri $uri/ /index.html;
+        }`;
 
-function withPort(template: string, port: number): string {
-  return template.replaceAll("__PORT__", String(port));
+const STATIC_LOCATION = `        location / {
+            try_files $uri $uri/ =404;
+        }`;
+
+function nginxConf(port: number, spa: boolean): string {
+  return NGINX_MAIN_CONF.replace(
+    "__PORT__",
+    String(port),
+  ).replace("__LOCATION__", spa ? SPA_LOCATION : STATIC_LOCATION);
 }
 
 // ==================================================
@@ -168,10 +176,10 @@ function staticPlan(
       "Static site detected. Serving HTML/CSS/JavaScript assets with nginx.",
     ],
     files: {
-      [confPath]: withPort(STATIC_NGINX_CONF, port),
+      [confPath]: nginxConf(port, false),
       [dockerfilePath]: [
         `FROM ${NGINX_IMAGE}`,
-        `COPY ${confPath} /etc/nginx/conf.d/default.conf`,
+        `COPY ${confPath} /etc/nginx/nginx.conf`,
         "COPY . /usr/share/nginx/html",
         `RUN rm -rf /usr/share/nginx/html/${GENERATED_DOCKERFILE_DIR}`,
         "USER nginx",
@@ -185,6 +193,7 @@ function staticPlan(
 function spaPlan(
   detection: FrameworkDetectionResult,
   port: number,
+  outputDirOverride?: string,
 ): GeneratedBuildPlan | null {
   const buildScript = detection.scripts?.build;
   if (!buildScript) {
@@ -204,7 +213,8 @@ function spaPlan(
   }
 
   const outputDir =
-    detection.framework === "react" ? "build" : "dist";
+    outputDirOverride ??
+    (detection.framework === "react" ? "build" : "dist");
 
   const confPath = `${GENERATED_DOCKERFILE_DIR}/nginx.conf`;
   const dockerfilePath = `${GENERATED_DOCKERFILE_DIR}/${GENERATED_DOCKERFILE_NAME}`;
@@ -224,7 +234,7 @@ function spaPlan(
       `Detected ${detection.framework}. Building static assets and serving them with nginx.`,
     ],
     files: {
-      [confPath]: withPort(SPA_NGINX_CONF, port),
+      [confPath]: nginxConf(port, true),
       [dockerfilePath]: [
         `FROM ${NODE_IMAGE} AS build`,
         "WORKDIR /app",
@@ -233,7 +243,7 @@ function spaPlan(
         "COPY . .",
         `RUN ${managerRun}`,
         `FROM ${NGINX_IMAGE}`,
-        `COPY ${confPath} /etc/nginx/conf.d/default.conf`,
+        `COPY ${confPath} /etc/nginx/nginx.conf`,
         `COPY --from=build /app/${outputDir} /usr/share/nginx/html`,
         "USER nginx",
         `EXPOSE ${port}`,
@@ -427,8 +437,15 @@ export async function generateBuildPlan(
 
     case "nodejs":
     case "express":
-    case "nextjs":
       return nodePlan(detection, applicationPort);
+
+    case "nextjs":
+      // `output: 'export'` produces a static `out/`
+      // directory; `next start` cannot serve it, so it
+      // must be deployed like a static SPA.
+      return detection.nextStaticExport
+        ? spaPlan(detection, applicationPort, "out")
+        : nodePlan(detection, applicationPort);
 
     case "python-flask":
     case "python-fastapi":

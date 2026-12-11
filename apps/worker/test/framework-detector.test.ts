@@ -155,3 +155,37 @@ test("returns unknown for empty repositories", async () => {
     },
   );
 });
+
+test("flags Next.js static export configuration", async () => {
+  await withFixture(
+    {
+      "package.json": JSON.stringify({
+        scripts: { build: "next build", start: "next start" },
+        dependencies: { next: "^15.0.0", react: "^19.0.0" },
+      }),
+      "next.config.js": "module.exports={output:'export'}",
+    },
+    async (dir) => {
+      const result = await detectFramework(dir);
+      assert.equal(result.framework, "nextjs");
+      assert.equal(result.nextStaticExport, true);
+    },
+  );
+});
+
+test("does not flag Next.js without static export", async () => {
+  await withFixture(
+    {
+      "package.json": JSON.stringify({
+        scripts: { build: "next build", start: "next start" },
+        dependencies: { next: "^15.0.0", react: "^19.0.0" },
+      }),
+      "next.config.js": "module.exports={reactStrictMode:true}",
+    },
+    async (dir) => {
+      const result = await detectFramework(dir);
+      assert.equal(result.framework, "nextjs");
+      assert.equal(result.nextStaticExport, false);
+    },
+  );
+});

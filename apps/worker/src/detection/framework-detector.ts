@@ -75,6 +75,14 @@ export interface FrameworkDetectionResult {
   /** Python application entry candidate, when detected. */
   pythonEntryFile: string | null;
 
+  /**
+   * Next.js static export (`output: 'export'` in
+   * next.config), when detected. The build output is a
+   * static `out/` directory rather than a runnable
+   * server.
+   */
+  nextStaticExport: boolean;
+
   confidence: "high" | "medium" | "low";
 }
 
@@ -242,6 +250,7 @@ interface DirectoryDetection {
   packageManager: string | null;
   lockfile: string | null;
   pythonEntryFile: string | null;
+  nextStaticExport: boolean;
   confidence: "high" | "medium" | "low";
 }
 
@@ -256,8 +265,30 @@ const EMPTY_DETECTION: DirectoryDetection = {
   packageManager: null,
   lockfile: null,
   pythonEntryFile: null,
+  nextStaticExport: false,
   confidence: "low",
 };
+
+const NEXT_CONFIG_NAMES = [
+  "next.config.js",
+  "next.config.mjs",
+  "next.config.ts",
+];
+
+async function detectNextStaticExport(
+  dir: string,
+): Promise<boolean> {
+  for (const name of NEXT_CONFIG_NAMES) {
+    const content = await readFileIfExists(join(dir, name));
+    if (content === null) {
+      continue;
+    }
+    if (/output\s*:\s*["']export["']/u.test(content)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 async function detectInDirectory(
   dir: string,
@@ -343,6 +374,11 @@ async function detectInDirectory(
       confidence = "medium";
     }
 
+    const nextStaticExport =
+      framework === "nextjs"
+        ? await detectNextStaticExport(dir)
+        : false;
+
     return {
       framework,
       detectedFiles: ["package.json"],
@@ -354,6 +390,7 @@ async function detectInDirectory(
       packageManager,
       lockfile,
       pythonEntryFile: null,
+      nextStaticExport,
       confidence,
     };
   }
@@ -411,6 +448,7 @@ async function detectInDirectory(
       packageManager: null,
       lockfile: null,
       pythonEntryFile: entryFile,
+      nextStaticExport: false,
       confidence,
     };
   }
@@ -524,6 +562,7 @@ function toResult(
     packageManager: detection.packageManager,
     lockfile: detection.lockfile,
     pythonEntryFile: detection.pythonEntryFile,
+    nextStaticExport: detection.nextStaticExport,
     confidence: detection.confidence,
   };
 }
