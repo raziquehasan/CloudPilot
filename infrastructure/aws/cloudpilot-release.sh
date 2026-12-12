@@ -1001,8 +1001,9 @@ check_state() {
   done
   [[ $(<"$state/prepared") == "$release_tag-fingerprint-v2" ]] || fail
   if [[ -e $state/previous-worker-stopped || -L $state/previous-worker-stopped ]]; then
-    [[ $phase6 == yes ]] && private_input "$state/previous-worker-stopped" &&
-      [[ $(<"$state/previous-worker-stopped") == "$old_sha" ]] || fail
+    [[ $phase6 == yes ]] || fail
+    private_input "$state/previous-worker-stopped" || fail
+    [[ $(<"$state/previous-worker-stopped") == "$old_sha" ]] || fail
     previous_worker_stopped=yes
   fi
   input_fingerprints | cmp -s - "$state/inputs.sha256" || fail
