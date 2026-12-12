@@ -84,8 +84,17 @@ def ready(root):
     for url in (f"http://127.0.0.1:{api}/api/v1/health/ready", f"http://127.0.0.1:{web}/login"):
         eventually(lambda: healthy(url))
     invocation = prop(UNITS[-1], "InvocationID")
-    eventually(lambda: "CloudPilot worker startup completed" in
-               command("journalctl", "--no-pager", "-o", "cat", f"_SYSTEMD_INVOCATION_ID={invocation}").stdout)
+
+    def worker_booted():
+        journal = command("journalctl", "--no-pager", "-o", "cat",
+                          f"_SYSTEMD_INVOCATION_ID={invocation}").stdout
+        # Workers predating the sealed-maintenance lifecycle announce
+        # "startup completed"; newer workers always announce their
+        # supervision state once, in either phase.
+        return ("CloudPilot worker startup completed" in journal
+                or "Worker maintenance supervision state" in journal)
+
+    eventually(worker_booted)
     if PHASE6 and root == NEW:
         result = command("runuser", "-u", "www-data", "--", "curl", "-q", "--noproxy", "*", "--max-time", "3",
                          "--unix-socket", "/run/cloudpilot-hosting/edge.sock", "-s", "-o", "/dev/null",
