@@ -492,14 +492,19 @@ timeout 40 bash -c 'until [[ $(REDISCLI_AUTH=fixture-redis-admin redis-cli -p 56
 if [[ $scenario == stopped-worker ]]; then
   systemctl stop cloudpilot-worker.service
   [[ $(systemctl show -p ActiveState --value cloudpilot-worker.service) == inactive ]]
+  # A stopped-worker cutover upgrades a database already carrying the hosting schema and containment guards.
+  (cd "$new/packages/database" && runuser -u rehearsal-migrator -- env DATABASE_URL="$baseline_url" \
+    /usr/bin/node "$new/node_modules/prisma/build/index.js" migrate deploy)
   admin fixture <<'SQL'
-CREATE TABLE public.submission_fence (
-  singleton boolean PRIMARY KEY CHECK (singleton),
-  sealed boolean NOT NULL
-);
-INSERT INTO public.submission_fence VALUES (true, true);
+CREATE ROLE cloudpilot_api NOLOGIN;
+CREATE ROLE cloudpilot_worker NOLOGIN;
+SQL
+  admin fixture <"$here/submission-database-fence.sql"
+  admin fixture <<'SQL'
+REVOKE INSERT, UPDATE, DELETE ON public.maintenance_admission, public.maintenance_admission_audit FROM fixture_app;
 GRANT SELECT ON public.submission_fence TO fixture_app, fixture_observer;
 SQL
+  { printf '\\set epoch 0\n\\set sealed true\n'; cat "$here/submission-database-seal.sql"; } | admin fixture
   redis ACL SETUSER fixture_app resetkeys '%R~rehearsal:*' >/dev/null
 fi
 if [[ $scenario == migration-failure || $scenario == trust-rotation ]]; then

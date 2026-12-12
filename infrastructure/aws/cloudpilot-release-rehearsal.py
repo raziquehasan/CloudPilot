@@ -207,6 +207,11 @@ def fresh_evidence(mode, tool, scratch):
         assert psql("fixture_observer", "fixture-observer",
                     "SELECT NOT open AND sealed FROM public.maintenance_admission CROSS JOIN public.submission_fence"
                     ).stdout.strip() == "t"
+        assert psql("fixture_observer", "fixture-observer", """
+SELECT count(*) FROM pg_trigger
+WHERE tgenabled = 'A' AND tgfoid IN ('public.cloudpilot_guard_submission()'::regprocedure,
+                                     'public.cloudpilot_require_unsealed()'::regprocedure)
+""").stdout.strip() == "16"
         denial = command("redis-cli", "-p", "56379", "--user", "fixture_admin",
                          "ACL", "DRYRUN", "fixture_app", "LPUSH", "rehearsal:diagnostic:wait", "fixture",
                          env={"REDISCLI_AUTH": "fixture-redis-admin"})
