@@ -1316,7 +1316,9 @@ def verify_backend_transport(transport):
             clusters += token[1:]
             index += 1
             continue
-        raise Refusal("backend-tunnel-arguments")
+        require(not token.startswith("-"), "backend-tunnel-arguments")
+        positional.append(token)
+        index += 1
     require("N" in clusters and "T" in clusters, "backend-tunnel-arguments")
     expected_options = TUNNEL_OPTIONS | {f"UserKnownHostsFile={transport['known_hosts']}"}
     require(len(options) == len(expected_options) and set(options) == expected_options,
