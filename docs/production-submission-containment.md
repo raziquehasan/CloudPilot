@@ -90,6 +90,8 @@ backend_image=$(sudo docker image inspect --format '{{.Id}}' "cloudpilot-isolate
 sudo docker run --rm --entrypoint python3 "$backend_image" --version
 ```
 
+**Image retention across releases.** The isolated backend image inputs are exactly `package.json`, `package-lock.json`, `apps/isolated-backend/**`, and the `node:22-alpine` base. When a new application commit changes none of those paths — verified with `git diff --name-only <image-source-commit> <new-commit> -- package.json package-lock.json apps/isolated-backend` returning empty — the already-built immutable image may be retained instead of rebuilt. Retention means continuing to reference the existing image ID and its original `org.opencontainers.image.revision` label (the commit it was actually built from); never retag or relabel it as the new commit, and never claim it was built from sources it does not contain. Record the retained image ID and its true source revision in the release evidence. If any input path differs, rebuild and re-verify as above.
+
 Prepare the installed Nginx service on the isolated host using the existing host policy. The proxy must bind only the existing private dispatch address and port. Review the old container's effective configuration and its supervisor. Stage `/etc/cloudpilot/submission-backend.args` (root, 0600) with one complete Docker argument per line, using `--flag=value` or separate lines for flags and values. Include all existing runtime security options, network, socket group, env-file, work/state and verified BuildKit mounts, and the existing restart policy. The switch command supplies the name, published port and image. Use the existing private backend env file and preserve every security setting. Where a supervisor owns the container, use its approved equivalent to the commands below and prevent it from restarting the direct-binding container. Confirm the existing private dispatch port from the running Worker configuration.
 
 ## Control plane during the maintenance window
@@ -295,6 +297,22 @@ sudo "$tool/cloudpilot-release.sh" --phase6 "$commit" deploy
 ```
 
 If the sealed observers find late work, keep ingress and admission closed. Review the originating writer and work identity. Restore continuation privileges under a separately approved drain, settle the accepted work through the verified prior pin, then seal and collect all evidence again.
+
+### Rolling back while sealed
+
+A worker built before the sealed-maintenance lifecycle has no fence observation: started against sealed Redis ACLs it retries forbidden queue commands without bound. The official runner always starts `cloudpilot-worker.service`, so a rollback executed while Redis remains sealed would recreate the denial storm. Use the authorized drain transition instead — it is the same fail-closed posture the runner already verifies:
+
+1. On the control plane, restore scoped queue privileges and unseal the database fence while admission stays CLOSED at its current epoch. Public submission remains closed (ingress and dispatch stay sealed; the admission guard still rejects new work and permits only continuation).
+
+```bash
+[[ $(hostname -s) == ip-172-31-8-205 ]]
+sudo python3 -I "$tool/cloudpilot-submission-redis.py" apply open /etc/cloudpilot/submission-redis.json
+owner_psql -v epoch="$epoch" -v sealed=false -f "$tool/submission-database-seal.sql"
+```
+
+2. Run the official runner rollback/resume against the previous pin. The previous worker operates normally in drain mode and settles accepted continuation work.
+3. After rollback verification, deploy the new worker release. Only a worker with the sealed-maintenance lifecycle may be running when the fences are re-sealed; re-sealing with the old worker still running recreates the storm, so reseal only after the new worker is active (or keep the worker unit stopped until then).
+4. To return to sealed maintenance, reseal in the documented order and confirm the worker reports `phase: maintenance` in its supervision log while heartbeats stay unavailable.
 
 The operator prepares each approved observer file under the indicated name using the [Phase 6 evidence contract](phase-6-workload-release.md). Refresh it after Redis container replacement, on mode changes, and if any approved host or workload observation changes. The runner enforces the 900-second release and 120-second drain lifetimes. If evidence expires, refresh it under the same independently approved scope. Resolve any timeout or scope mismatch before continuing. For an interrupted verified activation use `scope resume; collect resume` and the runner's `resume` action. Follow the signed migration-recovery procedure for an uncertain migration.
 

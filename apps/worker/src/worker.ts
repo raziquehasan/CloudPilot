@@ -72,6 +72,7 @@ import { readHostingConfig, prisma } from "@cloudpilot/database";
 import { startHostingGateway } from "./hosting/gateway.js";
 import { reconcileHosting } from "./hosting/controller.js";
 import { observeMaintenanceState } from "./maintenance/maintenance-state.js";
+import { probeQueueWriteAccess } from "./maintenance/redis-probe.js";
 import {
   MaintenanceSupervisor,
   type MaintenancePhase,
@@ -2212,34 +2213,24 @@ async function activateWorkers(): Promise<void> {
 const REDIS_PROBE_TIMEOUT_MS = 5_000;
 
 async function redisQueueWritesAllowed(): Promise<boolean | null> {
-  if (workerConnection.status !== "ready") {
-    return null;
-  }
-
   const key =
     `${workerEnv.QUEUE_PREFIX}:${QUEUE_NAMES.diagnostic}` +
     `:__maintenance_probe__${Date.now()}`;
 
-  try {
-    await withTimeout(
-      workerConnection.set(key, "1", "PX", 1_000, "NX"),
-      REDIS_PROBE_TIMEOUT_MS,
-      "Redis maintenance probe timed out.",
-    );
-    return true;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+  const verdict = await probeQueueWriteAccess(
+    workerConnection,
+    key,
+    REDIS_PROBE_TIMEOUT_MS,
+  );
 
-    if (/NOPERM/iu.test(message)) {
-      return false;
-    }
-
+  if (verdict === null) {
     workerLogger.debug(
-      { workerId, error: message },
+      { workerId },
       "Redis maintenance probe was inconclusive",
     );
-    return null;
   }
+
+  return verdict;
 }
 
 // ==================================================
