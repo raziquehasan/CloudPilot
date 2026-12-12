@@ -324,7 +324,7 @@ collect() {
   for gate in effective-flags dependency-health metadata-firewall; do
     sudo python3 -I "$tool/cloudpilot-release-evidence.py" --phase6 "$commit" "$phase" "$gate" --publish
   done
-  if [[ $phase != preflight ]]; then
+  if [[ $phase == recover-migration ]]; then
     sudo python3 -I "$tool/cloudpilot-release-evidence.py" --phase6 "$commit" "$phase" submission-barrier --attest
     for gate in queue-drain database-outbox-drain recovery-drain; do
       sudo python3 -I "$tool/cloudpilot-release-evidence.py" --phase6 "$commit" "$phase" "$gate" --publish
@@ -361,7 +361,7 @@ sudo systemctl is-active cloudpilot-worker.service
 
 To return to sealed maintenance, verify the fresh drain, stop a Worker that predates sealed-maintenance supervision, then reseal in the documented order. Obtain fresh scope approvals and evidence before resuming release operations.
 
-The operator prepares each approved observer file under the indicated name using the [Phase 6 evidence contract](phase-6-workload-release.md). Every Phase 6 record binds its action and approved scope, including the stopped-Worker decision. Collect fresh evidence with the candidate toolkit after replacing a dependency container or changing the action, scope or approved workload inventory. The runner enforces the 900-second release and 120-second drain lifetimes. If evidence expires, refresh it under the same independently approved scope. Resolve any timeout or scope mismatch before continuing. For an interrupted verified activation use `scope resume; collect resume` and the runner's `resume` action. Follow the signed migration-recovery procedure for an uncertain migration.
+The operator prepares each approved observer file under the indicated name using the [Phase 6 evidence contract](phase-6-workload-release.md). Every Phase 6 record binds its action and approved scope, including the stopped-Worker decision. Collect fresh release evidence with the candidate toolkit after replacing a dependency container or changing the action, scope or approved workload inventory. The runner enforces the 900-second release and 120-second drain lifetimes. During deploy, resume, or rollback, independently confirm the final submission-barrier prompt for the approved reference. The runner collects and validates the four short-lived gates at that point. Resolve any timeout or scope mismatch before continuing. For an interrupted verified activation, use `scope resume`, `collect resume`, and the runner's `resume` action. Follow the signed migration-recovery procedure for an uncertain migration.
 
 Publish the exact materialized candidate's versioned browser assets with the separately approved short-lived AWS identity. Verify the manifest and the published CDN object checksums. If changing the landing pointer, also stage the signed landing HTML and matching headers/CSP using the existing publication runbook. Keep all previous versioned assets.
 

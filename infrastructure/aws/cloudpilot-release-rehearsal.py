@@ -308,10 +308,28 @@ def runner(tool, mode, expected_failure, arguments=()):
             if not data:
                 break
             output += data
-            for approval in re.findall(rb"Type ([A-Z0-9a-z-]+) within 300 seconds:", output):
+            for approval in re.findall(rb"Type ([A-Z0-9a-z-]+|approve submission-barrier [A-Za-z0-9._-]+) within 300 seconds:", output):
                 token = approval.decode()
                 if token not in sent:
-                    assert token in APPROVALS
+                    if token.startswith("approve submission-barrier "):
+                        assert PHASE6
+                        scope = Path(f"/etc/cloudpilot/release-rehearsal-{os.environ['GITHUB_RUN_ID']}-observers.json")
+                        assert token == "approve submission-barrier " + json.loads(scope.read_bytes())["reference"]
+                        if expected_failure == "deploy/evidence-refresh":
+                            assert (STATE / "prepared").is_file()
+                            assert not (STATE / "interruption-started").exists()
+                            approval = b"refuse fixture authorization"
+                    else:
+                        assert token in APPROVALS
+                    if token == f"DEPLOY-{TAG}" and expected_failure == "deploy/evidence-refresh":
+                        # Let the actual clock expire the initially published short-lived records.
+                        # The follow-up run must obtain its own evidence in the real runner.
+                        time.sleep(125)
+                        directory = Path(f"/var/lib/cloudpilot-release-rehearsal-evidence-{os.environ['GITHUB_RUN_ID']}")
+                        record = json.loads((directory / "submission-barrier.json").read_bytes())
+                        age = time.time() - record["observed_at"]
+                        assert age > 120
+                        print(f"Prepublished submission-barrier evidence is {age:.1f}s old", flush=True)
                     if token == f"HEALTH-{TAG}-VERIFIED":
                         ready(NEW)
                         if expected_failure == "deploy/confirm-new-runtime":
@@ -333,8 +351,14 @@ def runner(tool, mode, expected_failure, arguments=()):
         print(output.decode(errors="replace"), end="", flush=True)
     if expected_failure:
         assert os.waitstatus_to_exitcode(status) == 1 and expected_failure.encode() in output
-        if expected_failure == "deploy/workload-nginx-configuration":
-            assert not STATE.exists()
+        if expected_failure in {"deploy/workload-nginx-configuration", "deploy/evidence-refresh"}:
+            if expected_failure == "deploy/evidence-refresh":
+                assert (STATE / "prepared").is_file()
+                assert not (STATE / "interruption-started").exists()
+                assert not (STATE / "migration-started").exists()
+                assert b"operator-attestation-not-confirmed" in output
+            else:
+                assert not STATE.exists()
             ready(OLD)
             return
         if expected_failure not in {"deploy/confirm-new-runtime", "deploy/workload-gateway"}:
@@ -363,6 +387,7 @@ if __name__ == "__main__":
     else:
         mode = action.split("-", 1)[0]
         failure = {"deploy-migration-failure": "deploy/migration-apply",
+                   "deploy-expired-approval": "deploy/evidence-refresh",
                    "deploy-trust-rotation": "deploy/migration-apply",
                    "deploy-startup-failure": "deploy/start cloudpilot-api.service",
                    "deploy-interrupted-cutover": "deploy/confirm-new-runtime",

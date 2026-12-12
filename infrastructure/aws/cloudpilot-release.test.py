@@ -28,6 +28,25 @@ ask() {
   fi
 }
 check_stage() { [[ $fault != stage-verification ]] || fail; }
+refresh_cutover_drain() {
+  step=evidence-refresh
+  if [[ $fault == cutover-authorization-denied ]]; then fail; fi
+  if [[ $fault == cutover-scope-drift ]]; then
+    printf 'fixture-1 %064d\n' 2 >"$sandbox/approved-scope"
+  fi
+  python3 -I -c '
+import json
+from pathlib import Path
+import sys
+import time
+root = Path(sys.argv[1])
+for gate in ("submission-barrier", "queue-drain", "database-outbox-drain", "recovery-drain"):
+    path = root / (gate + ".json")
+    record = json.loads(path.read_bytes())
+    record["observed_at"] = int(time.time()) - (219 if sys.argv[2] == "cutover-expired" else 0)
+    path.write_text(json.dumps(record))
+' "$sandbox/evidence" "$fault"
+}
 verify_artifacts() { [[ $fault != invalid-app-signature ]] || fail; }
 verified_recovery_toolkit() {
   [[ $fault != invalid-toolkit-signature ]] || return 1
@@ -282,6 +301,36 @@ PHASE6_PROFILE = runpy.run_path(str(Path(__file__).with_name("cloudpilot-release
 
 
 class Phase6ProfileTests(unittest.TestCase):
+    def test_materialized_git_index_is_readable_and_immutable_to_an_unprivileged_runner(self):
+        freeze_index = runpy.run_path(str(Path(__file__).with_name("cloudpilot-release-console-bundle.py")))["freeze_git_index"]
+        with tempfile.TemporaryDirectory() as directory:
+            app = Path(directory)
+            app.chmod(0o755)
+            subprocess.run(["git", "init", "-q", str(app)], check=True)
+            (app / "tracked").write_text("fixture\n")
+            subprocess.run(["git", "-C", str(app), "add", "tracked"], check=True)
+            subprocess.run(["git", "-C", str(app), "-c", "user.name=Fixture",
+                            "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], check=True)
+            index = app / ".git/index"
+            index.chmod(0o600)
+            original = index.read_bytes()
+            unprivileged = {"user": "nobody", "group": 65534, "extra_groups": [],
+                            "env": dict(os.environ, XDG_CONFIG_HOME=directory, GIT_CONFIG_GLOBAL="/dev/null")}
+            git = ["git", "--no-optional-locks", "-c", f"safe.directory={app}", "-C", str(app)]
+            self.assertNotEqual(subprocess.run([*git, "status", "--porcelain"], capture_output=True,
+                                               **unprivileged).returncode, 0)
+            freeze_index(app)
+            self.assertEqual(subprocess.check_output([*git, "status", "--porcelain"], **unprivileged), b"")
+            self.assertEqual(subprocess.check_output([*git, "ls-files", "-v"], **unprivileged), b"H tracked\n")
+            self.assertEqual(index.stat().st_mode & 0o777, 0o444)
+            self.assertEqual(index.stat().st_uid, 0)
+            for path in (index, index.parent, app):
+                self.assertEqual(subprocess.run(["test", "-w", str(path)], **unprivileged).returncode, 1)
+            self.assertEqual(index.read_bytes(), original)
+            os.link(index, index.with_name("extra-index"))
+            with self.assertRaisesRegex(ValueError, "unsafe staged Git index"):
+                freeze_index(app)
+
     def test_requires_root_owned_inputs_and_pins_the_actual_previous_and_reviewed_commits(self):
         candidate = "a" * 40
         previous = "b" * 40
@@ -988,6 +1037,31 @@ class ReleaseTests(unittest.TestCase):
         self.evidence_for("deploy", attestation_gate="effective-flags")
         self.release("deploy", failure="evidence-effective-flags", prepare_evidence=False)
         self.assertFalse(self.state.exists())
+
+    def test_phase6_cutover_refreshes_expired_preparation_evidence(self):
+        self.enable_phase6()
+        self.evidence_for("deploy", stale_gate="submission-barrier")
+        self.release("deploy", prepare_evidence=False)
+        self.assertTrue((self.state / "interruption-started").is_file())
+
+    def test_phase6_expiration_after_preparation_leaves_services_running_and_retryable(self):
+        self.enable_phase6()
+        result = self.release("deploy", "cutover-expired", "evidence-submission-barrier")
+        self.assertRegex(result.stderr, r"age=219\.\d+s maximum=120s|age=220\.\d+s maximum=120s")
+        original_key = (self.state / "fingerprint-key").read_bytes()
+        self.assertFalse((self.state / "interruption-started").exists())
+        self.assertNotIn("stop ", (self.root / "log").read_text())
+        self.release("deploy")
+        self.assertEqual(original_key, (self.state / "fingerprint-key").read_bytes())
+
+    def test_phase6_cutover_approval_and_scope_drift_refuse_before_interruption(self):
+        self.enable_phase6()
+        for fault, stage in (("cutover-authorization-denied", "evidence-refresh"),
+                             ("cutover-scope-drift", "evidence-recovery-scope")):
+            self.release("deploy", fault, stage)
+            self.assertTrue((self.state / "prepared").is_file())
+            self.assertFalse((self.state / "interruption-started").exists())
+            self.assertNotIn("stop ", (self.root / "log").read_text())
 
     def test_concurrent_execution_lock(self):
         import fcntl

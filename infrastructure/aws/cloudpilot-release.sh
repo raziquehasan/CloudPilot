@@ -31,7 +31,12 @@ rotated_toolkit_digest=
 fail() {
   printf 'NO-GO [%s%s]\n' "${mode:+$mode/}" "$step"  >&3
   if [[ $transaction == yes ]]; then
-    printf 'Keep submissions blocked. Verify systemd jobs have settled and follow the rollback runbook.\n'  >&3
+    if [[ $phase6 == yes && $mode == deploy && -f $state/prepared &&
+          ! -e $state/interruption-started && ! -L $state/interruption-started ]]; then
+      printf 'Keep submissions blocked. The prepared transaction can be checked by rerunning deploy with fresh approval.\n' >&3
+    else
+      printf 'Keep submissions blocked. Verify systemd jobs have settled and follow the rollback runbook.\n' >&3
+    fi
     if [[ -e $state/migration-started && ! -e $state/migration-verified ]]; then
       printf 'Migration outcome is uncertain. Keep application units stopped and reconcile schema and ledger.\n' >&3
     fi
@@ -46,6 +51,18 @@ trap fail INT TERM HUP
 bounded() { timeout --kill-after=3s "$@" 2>/dev/null; }
 ctl() { bounded 8s systemctl --no-pager "$@"; }
 property() { ctl show --value -p "$2" "$1"; }
+
+report_duration() {
+  if [[ $phase6 == yes ]]; then printf '%s took %ss\n' "$1" "$((SECONDS - $2))" >&3; fi
+}
+
+timed() {
+  local label=$1 started=$SECONDS
+  shift
+  "$@"
+  report_duration "$label" "$started"
+}
+
 override() {
   local name=99-cloudpilot-release.conf
   if [[ $phase6 == yes ]]; then name=zz-cloudpilot-phase6.conf; fi
@@ -79,14 +96,16 @@ safe_override_dir() {
 }
 
 ask() {
-  local entered
+  local entered started=$SECONDS
   printf '%s\nType %s within 300 seconds: ' "$2" "$1"  >&3
   IFS= read -r -t 300 entered </dev/tty || fail
   [[ $entered == "$1" ]] || fail
+  report_duration "$step approval" "$started"
 }
 
 check_evidence() {
-  local phase=$1 directory gate max_age reference='' binding='' scope
+  local phase=$1 scope_check=${2:-live} directory gate max_age reference='' binding='' scope
+  local started=$SECONDS
   local -a gates
   step='evidence-directory'
   directory=$(evidence_directory) || fail
@@ -96,7 +115,7 @@ check_evidence() {
       max_age=900
       ;;
     drain)
-      check_submission_barrier
+      if [[ $scope_check == live ]]; then check_submission_barrier; fi
       gates=(submission-barrier queue-drain database-outbox-drain recovery-drain)
       max_age=120
       ;;
@@ -106,10 +125,20 @@ check_evidence() {
   [[ -d $directory && ! -L $directory && $(stat -c "%u:%a" "$directory") == 0:700 ]] || fail
   if [[ $phase6 == yes ]]; then
     step='evidence-recovery-scope'
-    scope=$(bounded 45s python3 -I "$toolkit/cloudpilot-release-evidence.py" --phase6 "$new_sha" "$mode" recovery-scope) || fail
+    if [[ $scope_check == live ]]; then
+      local scope_started=$SECONDS
+      scope=$(bounded 45s python3 -I "$toolkit/cloudpilot-release-evidence.py" --phase6 "$new_sha" "$mode" recovery-scope) ||
+        evidence_refused "$scope"
+      report_duration 'Observer scope and dependency binding' "$scope_started"
+    else
+      scope=$approved_recovery_scope
+    fi
     [[ $scope =~ ^([A-Za-z0-9][A-Za-z0-9._-]{0,127})\ ([a-f0-9]{64})$ ]] || fail
     reference=${BASH_REMATCH[1]} binding=${BASH_REMATCH[2]}
-    [[ -z $approved_recovery_scope || $scope == "$approved_recovery_scope" ]] || fail
+    if [[ -n $approved_recovery_scope && $scope != "$approved_recovery_scope" ]]; then
+      printf 'Evidence rejected: approved observer reference or dependency binding changed.\n' >&3
+      fail
+    fi
     approved_recovery_scope=$scope
   fi
   for gate in "${gates[@]}"; do
@@ -123,51 +152,100 @@ import sys
 import time
 
 path, gate, old_sha, new_sha, mode, max_age, docker_id, firewall_id, approved_reference, binding = sys.argv[1:]
+def reject(reason):
+    print(f"Evidence {gate} rejected: {reason}", file=sys.stderr)
+    sys.exit(1)
+
 def unique_dict(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
-        sys.exit(1)
+        reject("duplicate JSON key")
     return result
 
-with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
-    info = os.fstat(file.fileno())
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1:
-        sys.exit(1)
-    raw = file.read(4097)
-    if len(raw) > 4096:
-        sys.exit(1)
-    record = json.loads(raw, object_pairs_hook=unique_dict)
-with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as boot:
-    boot_id = boot.read().strip()
+try:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1:
+            reject("expected a root-owned mode-0600 regular file with one link")
+        raw = file.read(4097)
+        if len(raw) > 4096:
+            reject("record exceeds 4096 bytes")
+        record = json.loads(raw, object_pairs_hook=unique_dict)
+except OSError:
+    reject("record missing, unreadable or unsafe to open")
+except (ValueError, RecursionError):
+    reject("malformed JSON")
+try:
+    with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as boot:
+        boot_id = boot.read().strip()
+except OSError:
+    reject("local boot identity unavailable")
 expected = dict(gate=gate, old_sha=old_sha, new_sha=new_sha, mode=mode,
                 boot_id=boot_id, docker_invocation=docker_id, firewall_invocation=firewall_id,
                 verdict="pass")
 if approved_reference:
     expected.update(reference=approved_reference, dependency_binding=binding)
-if set(record) != set(expected) | {"source", "observed_at", "reference"} or any(
-        record.get(key) != value for key, value in expected.items()):
-    sys.exit(1)
+if not isinstance(record, dict) or set(record) != set(expected) | {"source", "observed_at", "reference"}:
+    reject("unexpected record fields")
+for key, value in expected.items():
+    if record[key] != value:
+        reject(f"{key} mismatch")
 source = record.get("source")
 operator_gates = {"submission-barrier", "release-provenance", "identity-permissions"}
 if source != "observer" and (source != "operator-attestation" or gate not in operator_gates):
-    sys.exit(1)
+    reject("invalid evidence source")
 timestamp = record.get("observed_at")
 reference = record.get("reference")
-if type(timestamp) is not int or not 0 <= time.time() - timestamp <= int(max_age):
-    sys.exit(1)
 if not isinstance(reference, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", reference):
-    sys.exit(1)
+    reject("invalid observer reference")
+if type(timestamp) is not int:
+    reject("observed_at must be an integer")
+age = time.time() - timestamp
+if not 0 <= age <= int(max_age):
+    reject(f"observed_at outside freshness window (age={age:.3f}s maximum={max_age}s)")
 ' "$directory/$gate.json" "$gate" "$old_sha" "$new_sha" "$mode" "$max_age" \
-      "$docker_invocation" "$firewall_invocation" "$reference" "$binding" || fail
+      "$docker_invocation" "$firewall_invocation" "$reference" "$binding" 2>&3 || fail
   done
+  report_duration "$phase evidence validation" "$started"
+}
+
+evidence_refused() {
+  local response=$1 reason
+  if reason=$(python3 -I -c '
+import json
+import re
+import sys
+reason = json.load(sys.stdin)["reason"]
+if not re.fullmatch(r"[a-z0-9 .:=_-]{1,180}", reason):
+    sys.exit(1)
+print(reason)
+' <<<"$response"); then
+    printf 'Evidence observer refused: %s\n' "$reason" >&3
+  else
+    printf 'Evidence observer timed out or returned no usable diagnostic.\n' >&3
+  fi
+  fail
 }
 
 check_submission_barrier() {
   if [[ $phase6 == yes ]]; then
+    local result started=$SECONDS
     step='live-submission-barrier'
-    bounded 55s python3 -I "$toolkit/cloudpilot-release-evidence.py" \
-      --phase6 "$new_sha" "$mode" check-submission-barrier >/dev/null || fail
+    result=$(bounded 55s python3 -I "$toolkit/cloudpilot-release-evidence.py" \
+      --phase6 "$new_sha" "$mode" check-submission-barrier) || evidence_refused "$result"
+    report_duration 'Live submission barrier' "$started"
   fi
+}
+
+refresh_cutover_drain() {
+  local result reference binding started=$SECONDS
+  step=evidence-refresh
+  read -r reference binding <<<"$approved_recovery_scope"
+  printf 'Final containment and drain evidence will be collected after fresh submission-barrier approval.\n' >&3
+  result=$(timeout --foreground --kill-after=3s 480s python3 -I "$toolkit/cloudpilot-release-evidence.py" \
+    --phase6 "$new_sha" "$mode" refresh-cutover-drain --cutover-scope \
+    "$reference" "$binding" "$docker_invocation" "$firewall_invocation" </dev/tty 2>&3) || evidence_refused "$result"
+  report_duration 'Cutover evidence approval and observation' "$started"
 }
 
 check_stopped_previous_worker() {
@@ -620,7 +698,7 @@ for pid in set(pids):
 }
 
 check_stage() {
-  local status file index_flags
+  local status file index_flags started=$SECONDS
   step='release-git-state'
   [[ $(git_read "$old" rev-parse --verify HEAD) == "$old_sha" ]] || fail
   [[ $(git_read "$new" rev-parse --verify HEAD) == "$new_sha" ]] || fail
@@ -663,8 +741,9 @@ check_stage() {
     listeners=$(bounded 5s ss -Hlt '( sport = :3101 or sport = :8101 )') || fail
     [[ -z $listeners ]] || fail
   fi
+  report_duration 'Staged Git, build and listener checks' "$started"
   step='release-artifact-verification'
-  verify_artifacts
+  timed 'Signed artifact verification' verify_artifacts
 }
 
 verify_hosting_edge() {
@@ -1036,6 +1115,18 @@ check_state() {
   done
 }
 
+check_deploy_prepared() {
+  check_state
+  step=verify-uninterrupted-transaction
+  local marker unit
+  for marker in interruption-started migration-started migration-verified rollback-verified trust-rotation; do
+    [[ ! -e $state/$marker && ! -L $state/$marker ]] || fail
+  done
+  [[ $(<"$state/docker-invocation") == "$docker_invocation" &&
+     $(<"$state/firewall-invocation") == "$firewall_invocation" ]] || fail
+  for unit in "${units[@]}"; do original_override_matches "$unit" || fail; done
+}
+
 verified_recovery_toolkit() {
   check_release_trust
   if [[ -n $rotation_digest ]]; then
@@ -1266,21 +1357,33 @@ elif [[ $mode == recover-migration ]]; then
   printf 'Reconciled migration verified. Services remain stopped. Collect fresh resume evidence before a separate resume.\n'
 elif [[ $mode != rollback && $mode != resume ]]; then
   step=release-preconditions
-  [[ ! -e $state && ! -L $state ]] || fail
+  prepared_retry=no
+  if [[ -e $state || -L $state ]]; then
+    [[ $phase6 == yes && $mode == deploy ]] || fail
+    check_deploy_prepared
+    prepared_worker_stopped=$previous_worker_stopped
+    prepared_retry=yes
+    transaction=yes
+  fi
   check_evidence release
   step='release-authorization'
   ask "RELEASE-$release_tag-REVIEWED" 'Confirm the private provenance, configuration, service access and dependency evidence.'
   step='release-stage-verification'
   check_stage
   if [[ $phase6 == yes ]]; then
-    verify_hosting_edge
+    timed 'Hosting edge verification' verify_hosting_edge
     step='phase6-baseline'
+    baseline_started=$SECONDS
     migration baseline || fail
+    report_duration 'Database baseline verification' "$baseline_started"
   fi
   step='previous-override-verification'
+  previous_services_started=$SECONDS
+  previous_worker_stopped=no
   if [[ $phase6 == yes && $(property cloudpilot-worker.service ActiveState) == inactive ]]; then
     previous_worker_stopped=yes
   fi
+  [[ $prepared_retry == no || $previous_worker_stopped == "$prepared_worker_stopped" ]] || fail
   for unit in "${units[@]}"; do
     path=$(override "$unit")
     safe_override_dir "${path%/*}" || fail
@@ -1289,6 +1392,7 @@ elif [[ $mode != rollback && $mode != resume ]]; then
     fi
     verify_previous_unit "$unit"
   done
+  report_duration 'Previous service verification' "$previous_services_started"
   if [[ $mode == preflight ]]; then
     printf 'Local release and previous-unit checks passed. Maintenance drain and activation remain pending.\n'
     exit 0
@@ -1299,37 +1403,67 @@ elif [[ $mode != rollback && $mode != resume ]]; then
   ask "DEPLOY-$release_tag" 'Confirm production interruption, verified backup, migration, and recorded dependency risk acceptance.'
   step=drain-systemd-jobs
   wait_for_idle_systemd || fail
+  previous_services_started=$SECONDS
   for unit in "${units[@]}"; do verify_previous_unit "$unit"; done
+  report_duration 'Previous service reverification' "$previous_services_started"
   check_stage
 
   check_evidence release
-  check_evidence drain
-  step=record-transaction
-  transaction=yes
-  mkdir -m 0700 -- "$state"
-  python3 -I -c 'import secrets; print(secrets.token_hex(32))' >"$state/fingerprint-key"
-  for unit in "${units[@]}"; do
-    step="record-settings $unit"
-    record_previous_override "$unit"
-    render_dropin "$unit" >"$(dropin_record "$unit")"
-    settings_fingerprints "$unit" yes >"$state/$unit.settings"
-    if [[ $console == yes ]]; then settings_fingerprints "$unit" yes baseline >"$state/$unit.console-settings"; fi
-  done
-  step=record-prepared
-  printf '%s\n' "$docker_invocation" >"$state/docker-invocation"
-  printf '%s\n' "$firewall_invocation" >"$state/firewall-invocation"
-  if [[ ${previous_worker_stopped:-no} == yes ]]; then
-    printf '%s\n' "$old_sha" >"$state/previous-worker-stopped"
+  if [[ $phase6 == yes ]]; then
+    check_submission_barrier
+  else
+    check_evidence drain
   fi
-  transaction_input_fingerprints >"$state/inputs.sha256" || fail
-  printf '%s-fingerprint-v2\n' "$release_tag" >"$state/prepared"
-  sync -f "$state"
-  check_state
+  if [[ $prepared_retry == no ]]; then
+    preparation_started=$SECONDS
+    step=record-transaction
+    transaction=yes
+    mkdir -m 0700 -- "$state"
+    python3 -I -c 'import secrets; print(secrets.token_hex(32))' >"$state/fingerprint-key"
+    for unit in "${units[@]}"; do
+      step="record-settings $unit"
+      record_previous_override "$unit"
+      render_dropin "$unit" >"$(dropin_record "$unit")"
+      settings_fingerprints "$unit" yes >"$state/$unit.settings"
+      if [[ $console == yes ]]; then settings_fingerprints "$unit" yes baseline >"$state/$unit.console-settings"; fi
+    done
+    step=record-prepared
+    printf '%s\n' "$docker_invocation" >"$state/docker-invocation"
+    printf '%s\n' "$firewall_invocation" >"$state/firewall-invocation"
+    if [[ $previous_worker_stopped == yes ]]; then
+      printf '%s\n' "$old_sha" >"$state/previous-worker-stopped"
+    fi
+    transaction_input_fingerprints >"$state/inputs.sha256" || fail
+    printf '%s-fingerprint-v2\n' "$release_tag" >"$state/prepared"
+    sync -f "$state"
+    report_duration 'Transaction preparation and fingerprints' "$preparation_started"
+  fi
+  if [[ $phase6 == yes ]]; then
+    check_deploy_prepared
+    refresh_cutover_drain
+    check_deploy_prepared
+    step='previous-services-at-cutover'
+    for unit in "${units[@]}"; do
+      if [[ $unit == cloudpilot-worker.service && $previous_worker_stopped == yes ]]; then
+        [[ $(property "$unit" ActiveState) == inactive && $(property "$unit" MainPID) == 0 ]] || fail
+      else
+        verify_previous_unit "$unit"
+      fi
+    done
+    check_evidence release bound
+  else
+    check_state
+  fi
   check_evidence drain
   step=record-interruption
   dependencies_unchanged || fail
   touch -- "$state/interruption-started"
   sync -f "$state"
+  if [[ $phase6 == yes ]]; then
+    check_evidence drain bound
+    step=interruption-dependencies
+    dependencies_unchanged || fail
+  fi
 
   stop_units
   step=migration-baseline
@@ -1432,17 +1566,20 @@ elif [[ $mode == resume ]]; then
 
   check_state
   check_evidence release
-  check_evidence drain
   dependencies_unchanged || fail
   no_jobs || fail
   if [[ $phase6 == yes ]]; then check_release_trust; fi
   if [[ $recovery_install == yes ]]; then
     install_recovered_overrides
   fi
-
-  check_submission_barrier
   step='resume-prestart-migration'
   migration closed || fail
+  if [[ $phase6 == yes ]]; then
+    refresh_cutover_drain
+    check_state
+    check_evidence release bound
+  fi
+  check_evidence drain
   for unit in "${start_order[@]}"; do
     step="resume-start $unit"
     dependencies_unchanged || fail
@@ -1518,13 +1655,16 @@ else
   ask "ROLLBACK-$release_tag-TO-${old_sha:0:7}" 'Confirm production interruption to restore the existing release.'
   check_state
   check_evidence release
-  check_evidence drain
   step=rollback-dependencies
   dependencies_unchanged || fail
   if [[ $phase6 == yes ]]; then
     step='rollback-artifacts'
     verify_artifacts
+    refresh_cutover_drain
+    check_state
+    check_evidence release bound
   fi
+  check_evidence drain
   stop_units
   step=rollback-migration-state
   if [[ -e $state/migration-started || -L $state/migration-started ]]; then

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -69,7 +70,7 @@ def run(*args, **options):
 
 
 def git(root, *args):
-    return run("git", "-C", str(root), *args, text=True, stdout=subprocess.PIPE).stdout.strip()
+    return run("git", "--no-optional-locks", "-C", str(root), *args, text=True, stdout=subprocess.PIPE).stdout.strip()
 
 
 def digest(path):
@@ -172,6 +173,23 @@ def stage(envelope, key, destination, approved_digest, approved_toolkit, openssl
     print("Staged private archives and the unsigned manifest")
 
 
+def freeze_git_index(app):
+    # Git's index is outside the signed application tree. The runner reads it
+    # as ubuntu without writing an index lock.
+    directory = os.open(app / ".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        index = os.open("index", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+        try:
+            info = os.fstat(index)
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid(),
+                    "unsafe staged Git index")
+            os.fchmod(index, 0o444)
+        finally:
+            os.close(index)
+    finally:
+        os.close(directory)
+
+
 def materialize(source, destination, phase6_commit=None):
     receipt = json.loads((source / "receipt.json").read_text(encoding="ascii"))
     commit = release_commit(phase6_commit or PIN, receipt["release"])
@@ -190,6 +208,7 @@ def materialize(source, destination, phase6_commit=None):
     checked = run("python3", "-I", str(verifier), "manifest", str(app), str(source / "provenance.json"),
                   "--console-release-id", receipt["release"], stdout=subprocess.PIPE).stdout
     require(checked == (source / "manifest.json").read_bytes(), "reconstructed application manifest mismatch")
+    freeze_git_index(app)
     print("Materialized and verified the exact unsigned Linux release tree")
 
 
