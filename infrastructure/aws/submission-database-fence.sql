@@ -98,4 +98,9 @@ REVOKE ALL ON FUNCTION public.cloudpilot_require_unsealed() FROM PUBLIC, cloudpi
 CREATE OR REPLACE TRIGGER cloudpilot_require_unsealed BEFORE UPDATE ON public.maintenance_admission
   FOR EACH ROW WHEN (NEW.open) EXECUTE FUNCTION public.cloudpilot_require_unsealed();
 ALTER TABLE public.maintenance_admission ENABLE ALWAYS TRIGGER cloudpilot_require_unsealed;
+
+-- Read-only admission/fence observation for the scoped worker role. The
+-- worker uses this to enter and leave sealed-maintenance mode; SELECT is
+-- deliberately the only privilege granted on the protected relations.
+GRANT SELECT ON public.maintenance_admission, public.submission_fence TO cloudpilot_worker;
 COMMIT;
