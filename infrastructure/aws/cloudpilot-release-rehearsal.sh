@@ -391,6 +391,8 @@ CONF
   install -d -m 0700 -o cloudpilot-tunnel -g cloudpilot-tunnel /home/cloudpilot-tunnel/.ssh
   install -d -m 0700 -o ubuntu -g ubuntu /home/ubuntu/.ssh
   ssh-keygen -q -t ed25519 -N '' -f /home/ubuntu/.ssh/cloudpilot-execution-tunnel
+  chown ubuntu:ubuntu /home/ubuntu/.ssh/cloudpilot-execution-tunnel \
+    /home/ubuntu/.ssh/cloudpilot-execution-tunnel.pub
   chmod 0600 /home/ubuntu/.ssh/cloudpilot-execution-tunnel
   ssh-keygen -y -f /home/ubuntu/.ssh/cloudpilot-execution-tunnel \
     >"/home/cloudpilot-tunnel/.ssh/authorized_keys"
