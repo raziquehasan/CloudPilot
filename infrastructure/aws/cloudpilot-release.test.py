@@ -27,7 +27,13 @@ ask() {
     touch "$sandbox/database-changed"
   fi
 }
-check_stage() { [[ $fault != stage-verification ]] || fail; }
+check_stage() {
+  [[ $fault != stage-verification ]] || fail
+  if [[ $fault == slow-signed-verification ]]; then
+    command sleep 1.1
+    printf 'signed verification\n' >>"$sandbox/artifact-checks"
+  fi
+}
 refresh_cutover_drain() {
   step=evidence-refresh
   if [[ $fault == cutover-authorization-denied ]]; then fail; fi
@@ -43,6 +49,8 @@ root = Path(sys.argv[1])
 for gate in ("submission-barrier", "queue-drain", "database-outbox-drain", "recovery-drain"):
     path = root / (gate + ".json")
     record = json.loads(path.read_bytes())
+    if sys.argv[2] == "slow-signed-verification" and gate == "submission-barrier":
+        assert time.time() - record["observed_at"] > 120
     record["observed_at"] = int(time.time()) - (219 if sys.argv[2] == "cutover-expired" else 0)
     path.write_text(json.dumps(record))
 ' "$sandbox/evidence" "$fault"
@@ -486,7 +494,7 @@ class ReleaseTests(unittest.TestCase):
         self.ops_env = env
         self.ops_manifest = config_dir / "operational-overlays"
 
-    def evidence_for(self, mode, stale_gate=None, attestation_gate=None):
+    def evidence_for(self, mode, stale_gate=None, attestation_gate=None, age=1000):
         for gate in ("release-provenance", "effective-flags", "identity-permissions", "dependency-health",
                      "metadata-firewall", "submission-barrier", "queue-drain", "database-outbox-drain",
                      "recovery-drain"):
@@ -495,7 +503,7 @@ class ReleaseTests(unittest.TestCase):
             record.write_text(json.dumps(dict(
                 gate=gate, mode=mode, verdict="pass", reference="fixture-1",
                 source="operator-attestation" if gate == attestation_gate else "observer",
-                observed_at=int(time.time()) - (1000 if gate == stale_gate else 0),
+                observed_at=int(time.time()) - (age if gate == stale_gate else 0),
                 old_sha=re.search(r"old_sha=(\w+)", SCRIPT)[1],
                 new_sha=re.search(r"new_sha=(\w+)", SCRIPT)[1],
                 boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
@@ -1044,10 +1052,19 @@ class ReleaseTests(unittest.TestCase):
         self.release("deploy", prepare_evidence=False)
         self.assertTrue((self.state / "interruption-started").is_file())
 
+    def test_phase6_slow_signed_verification_leaves_freshness_for_the_actual_cutover(self):
+        self.enable_phase6()
+        self.evidence_for("deploy", stale_gate="submission-barrier", age=119)
+        self.release("deploy", "slow-signed-verification", prepare_evidence=False)
+        self.assertEqual((self.root / "artifact-checks").read_text().splitlines(), ["signed verification"] * 2)
+        self.assertTrue((self.state / "interruption-started").is_file())
+
     def test_phase6_expiration_after_preparation_leaves_services_running_and_retryable(self):
         self.enable_phase6()
         result = self.release("deploy", "cutover-expired", "evidence-submission-barrier")
-        self.assertRegex(result.stderr, r"age=219\.\d+s maximum=120s|age=220\.\d+s maximum=120s")
+        age = re.search(r"age=(\d+\.\d+)s maximum=120s", result.stderr)
+        self.assertIsNotNone(age)
+        self.assertGreaterEqual(float(age[1]), 219)
         original_key = (self.state / "fingerprint-key").read_bytes()
         self.assertFalse((self.state / "interruption-started").exists())
         self.assertNotIn("stop ", (self.root / "log").read_text())

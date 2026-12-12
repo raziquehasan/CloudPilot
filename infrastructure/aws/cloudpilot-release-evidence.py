@@ -205,7 +205,7 @@ def validate_record(record, gate, mode, identity, now, binding=None):
     reference = record.get("reference")
     require(isinstance(reference, str) and re.fullmatch(REFER, reference), "invalid-reference")
     timestamp = record.get("observed_at")
-    require(type(timestamp) is int, "invalid-evidence-timestamp")
+    require(type(timestamp) is int and 0 <= timestamp <= 2**63 - 1, "invalid-evidence-timestamp")
     age = now - timestamp
     maximum = 120 if gate in SHORT_LIVED else 900
     require(0 <= age <= maximum, f"stale-evidence {gate} age={age:.3f}s maximum={maximum}s")

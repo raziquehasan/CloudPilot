@@ -198,8 +198,8 @@ timestamp = record.get("observed_at")
 reference = record.get("reference")
 if not isinstance(reference, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", reference):
     reject("invalid observer reference")
-if type(timestamp) is not int:
-    reject("observed_at must be an integer")
+if type(timestamp) is not int or not 0 <= timestamp <= 2**63 - 1:
+    reject("observed_at must be a valid Unix timestamp")
 age = time.time() - timestamp
 if not 0 <= age <= int(max_age):
     reject(f"observed_at outside freshness window (age={age:.3f}s maximum={max_age}s)")
@@ -548,7 +548,7 @@ transaction_input_fingerprints() {
 }
 
 verify_artifacts() {
-  local digest origin
+  local digest origin result
   local -a profile=() config_profile=()
   if [[ $phase6 == yes && $mode != authorize-trust-rotation ]]; then check_release_trust; fi
   input_fingerprints >/dev/null || fail
@@ -575,7 +575,16 @@ policy["validate_alerts"](Path(sys.argv[2]))
 ' "$toolkit/cloudpilot-release-console-config.py" "$inputs" || fail
     fi
   fi
-  bounded 180s python3 -I "$toolkit/cloudpilot-release-verify.py" verify "$new" "$inputs/manifest.json" "$inputs/manifest.sig" "$inputs/signing.pub" "$digest" --immutable --frontend-origin "$origin" "${profile[@]}" >/dev/null || fail
+  if ! result=$(bounded 180s python3 -I "$toolkit/cloudpilot-release-verify.py" verify "$new" \
+    "$inputs/manifest.json" "$inputs/manifest.sig" "$inputs/signing.pub" "$digest" \
+    --immutable --frontend-origin "$origin" "${profile[@]}"); then
+    if [[ $result =~ ^NO-GO\ \[([a-z0-9-]{1,64})\]$ ]]; then
+      printf 'Signed artifact verifier refused: %s\n' "${BASH_REMATCH[1]}" >&3
+    else
+      printf 'Signed artifact verifier timed out or returned no usable diagnostic.\n' >&3
+    fi
+    fail
+  fi
 }
 
 migration() {
