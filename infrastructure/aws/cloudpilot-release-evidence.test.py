@@ -633,8 +633,8 @@ class TransportTests(unittest.TestCase):
             negatives = [
                 argv[:-1] + ["cloudpilot-tunnel@10.0.0.9"],
                 argv[:-1] + ["other-user@172.31.14.213"],
-                [a for a in argv if a != "-T"],
-                [a for a in argv if a != "-N"],
+                [a if a != "-NT" else "-N" for a in argv],
+                [a if a != "-NT" else "-T" for a in argv],
                 argv + ["-R", "127.0.0.1:9999:127.0.0.1:9999"],
                 argv + ["-D", "1080"],
                 argv + ["-o", "StrictHostKeyChecking=no"],
