@@ -397,24 +397,6 @@ CONF
     >"/home/ubuntu/.ssh/cloudpilot-execution-known-hosts"
   chown ubuntu:ubuntu /home/ubuntu/.ssh/cloudpilot-execution-known-hosts
   chmod 0600 /home/ubuntu/.ssh/cloudpilot-execution-known-hosts
-  cat >"$inputs/isolated-worker.env" <<'ENV'
-BUILD_EXECUTOR=isolated
-RUNTIME_EXECUTOR=isolated
-ISOLATED_BUILD_BACKEND_URL=http://127.0.0.1:18094
-ISOLATED_RUNTIME_BACKEND_URL=http://127.0.0.1:18094
-ISOLATED_BUILD_BACKEND_TOKEN=fixture-build-token
-ISOLATED_RUNTIME_BACKEND_TOKEN=fixture-runtime-token
-ISOLATED_BACKEND_ID=fixture-backend
-ISOLATED_RUNTIME_HOST=10.0.0.1
-ISOLATED_RUNTIME_PORT_MIN=20000
-ISOLATED_RUNTIME_PORT_MAX=60999
-ENV
-  chmod 0600 "$inputs/isolated-worker.env"
-  cat >"/etc/systemd/system/cloudpilot-worker.service.d/98-cloudpilot-isolated-executor.conf" <<CONF
-[Service]
-EnvironmentFile=$inputs/isolated-worker.env
-CONF
-  chmod 0644 "/etc/systemd/system/cloudpilot-worker.service.d/98-cloudpilot-isolated-executor.conf"
   cat >"/etc/systemd/system/cloudpilot-execution-tunnel.service" <<'UNIT'
 [Unit]
 Description=CloudPilot encrypted execution backend tunnel
@@ -453,6 +435,31 @@ UNIT
 fi
 systemctl daemon-reload
 systemctl start cloudpilot-{api,web,worker}.service
+if [[ $profile == phase6 && $scenario == stopped-worker ]]; then
+  # The pinned previous worker (c676f1d) predates the isolated executor and
+  # rejects these variables, so the overlay is installed only after the
+  # baseline services are running. It then persists across the candidate
+  # deploy and sealed rollback exactly like the production operator overlay.
+  cat >"$inputs/isolated-worker.env" <<'ENV'
+BUILD_EXECUTOR=isolated
+RUNTIME_EXECUTOR=isolated
+ISOLATED_BUILD_BACKEND_URL=http://127.0.0.1:18094
+ISOLATED_RUNTIME_BACKEND_URL=http://127.0.0.1:18094
+ISOLATED_BUILD_BACKEND_TOKEN=fixture-build-token
+ISOLATED_RUNTIME_BACKEND_TOKEN=fixture-runtime-token
+ISOLATED_BACKEND_ID=fixture-backend
+ISOLATED_RUNTIME_HOST=10.0.0.1
+ISOLATED_RUNTIME_PORT_MIN=20000
+ISOLATED_RUNTIME_PORT_MAX=60999
+ENV
+  chmod 0600 "$inputs/isolated-worker.env"
+  cat >"/etc/systemd/system/cloudpilot-worker.service.d/98-cloudpilot-isolated-executor.conf" <<CONF
+[Service]
+EnvironmentFile=$inputs/isolated-worker.env
+CONF
+  chmod 0644 "/etc/systemd/system/cloudpilot-worker.service.d/98-cloudpilot-isolated-executor.conf"
+  systemctl daemon-reload
+fi
 
 IFS='|' read -r oid system_id < <(admin fixture <<'SQL'
 SELECT oid, (SELECT system_identifier FROM pg_control_system()) FROM pg_database WHERE datname=current_database();
