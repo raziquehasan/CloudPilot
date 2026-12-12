@@ -279,6 +279,26 @@ Use private curl configuration files for both scoped Bearer credentials and comp
 
 Keep the prior API and Web running on the scoped credentials. If the prior Worker predates sealed-maintenance supervision, drain accepted work and stop it before sealing Redis. Keep it stopped throughout the sealed cutover. For this transition, independently approve `"previous_worker_stopped": true` in each fresh preflight and deploy observer scope. The verifier checks the old pin, unit identity, inactive state, cgroup and dedicated UID, along with the live database, Redis, ingress and backend fences. A previously running Worker that already supports sealed maintenance can use the existing running-unit path.
 
+**Backend transport approval.** The submission barrier accepts exactly two approved backend topologies. The default remains the direct private HTTP target `http://172.31.14.213:<port>`. When the Worker instead reaches the isolated backend through the supervised encrypted SSH tunnel (for example `cloudpilot-execution-tunnel.service` forwarding `127.0.0.1:18094` to the backend's loopback dispatch listener), each observer scope must carry an explicit `backend_transport` object:
+
+```json
+"backend_transport": {
+  "topology": "ssh-tunnel",
+  "unit": "cloudpilot-execution-tunnel.service",
+  "listen": "127.0.0.1",
+  "local_port": 18094,
+  "destination": "cloudpilot-tunnel@172.31.14.213",
+  "remote_listen": "127.0.0.1",
+  "remote_port": 18094,
+  "identity_file": "/home/ubuntu/.ssh/cloudpilot-execution-tunnel",
+  "known_hosts": "/home/ubuntu/.ssh/cloudpilot-execution-known-hosts",
+  "host_key_sha256": "SHA256:<ed25519 fingerprint>",
+  "upstream_port": 18090
+}
+```
+
+The verifier then requires the Worker's effective `ISOLATED_BUILD_BACKEND_URL`/`ISOLATED_RUNTIME_BACKEND_URL` to equal `http://<listen>:<local_port>` exactly, the named unit to be loaded/active/running under `/etc/systemd/system/`, the forwarding process to carry only the approved ssh arguments (strict host-key checking, pinned known-hosts, no extra forwarding or options), the known-hosts file to contain exactly the pinned `ssh-ed25519` host key matching `host_key_sha256`, the identity file to be a private regular file owned by the service user, and the loopback listener to be owned solely by the tunnel MainPID. All three sealed mutation probes must return `503` through the tunnel, and the direct upstream `host:upstream_port` must remain unreachable. The live tunnel invocation is folded into the evidence dependency binding, so restarting or reconfiguring the tunnel invalidates previously collected evidence. Arbitrary loopback URLs, wildcard listeners, disabled host-key verification, unapproved units or stale tunnel identities all fail closed. Omit `backend_transport` only when the direct private topology is genuinely in use.
+
 Before starting the candidate, confirm the scoped `cloudpilot_worker` role can read `maintenance_admission` and `submission_fence`. Install the verified release toolkit's `submission-database-fence.sql` as the owner if the grant is missing. The candidate observes the sealed database fence, suppresses consumers and fenced producers, and publishes unavailable heartbeats until the fence is unsealed. For a cutover from a stopped Worker, deploy and resume require the candidate invocation's journal to confirm it observed the sealed fence and entered maintenance.
 
 ```bash

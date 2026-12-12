@@ -518,5 +518,170 @@ class DisposableServiceTests(unittest.TestCase):
                     collector.database_counts(scope)
 
 
+@unittest.skipUnless(hasattr(os, "geteuid"), "POSIX filesystem semantics required")
+class TransportTests(unittest.TestCase):
+    """Approved SSH-tunnel backend transport schema and live verification."""
+
+    def transport(self):
+        return {"topology": "ssh-tunnel", "unit": "cloudpilot-execution-tunnel.service",
+                "listen": "127.0.0.1", "local_port": 18094,
+                "destination": "cloudpilot-tunnel@172.31.14.213",
+                "remote_listen": "127.0.0.1", "remote_port": 18094,
+                "identity_file": "/home/ubuntu/.ssh/cloudpilot-execution-tunnel",
+                "known_hosts": "/home/ubuntu/.ssh/cloudpilot-execution-known-hosts",
+                "host_key_sha256": "SHA256:" + "A" * 43, "upstream_port": 18090}
+
+    def test_transport_schema_fail_closed(self):
+        good = {"backend_transport": self.transport()}
+        self.assertEqual(collector.approved_backend_transport(good)["topology"], "ssh-tunnel")
+        self.assertIsNone(collector.approved_backend_transport({}))
+        cases = [
+            {"topology": "direct"}, {"listen": "0.0.0.0"}, {"listen": "172.31.14.213"},
+            {"remote_listen": "0.0.0.0"}, {"local_port": 0}, {"local_port": "18094"},
+            {"local_port": 65536}, {"destination": "cloudpilot-tunnel@localhost"},
+            {"destination": "cloudpilot-tunnel@127.0.0.1:22"}, {"destination": "Bad User@172.31.14.213"},
+            {"identity_file": "relative/path"}, {"identity_file": "/etc/../shadow"},
+            {"known_hosts": "/home/ubuntu/.ssh/known_hosts\x00"},
+            {"host_key_sha256": "SHA256:short"}, {"host_key_sha256": "MD5:" + "A" * 43},
+            {"unit": "ssh.service"}, {"unit": "cloudpilot-x.service.extra"},
+            {"upstream_port": True},
+        ]
+        for change in cases:
+            with self.subTest(change=change), self.assertRaises(collector.Refusal):
+                collector.approved_backend_transport({"backend_transport": {**self.transport(), **change}})
+        for key in self.transport():
+            broken = self.transport()
+            del broken[key]
+            with self.subTest(missing=key), self.assertRaises(collector.Refusal):
+                collector.approved_backend_transport({"backend_transport": broken})
+        with self.assertRaises(collector.Refusal):
+            collector.approved_backend_transport({"backend_transport": {**self.transport(), "extra": 1}})
+        with self.assertRaises(collector.Refusal):
+            collector.approved_backend_transport({"backend_transport": "ssh-tunnel"})
+
+    def ssh_argv(self, transport, overrides=()):
+        argv = ["/usr/bin/ssh", "-NT", "-i", transport["identity_file"],
+                "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=yes",
+                "-o", f"UserKnownHostsFile={transport['known_hosts']}",
+                "-o", "GlobalKnownHostsFile=/dev/null", "-o", "HostKeyAlgorithms=ssh-ed25519",
+                "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=10",
+                "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+                "-L", f"{transport['listen']}:{transport['local_port']}:"
+                      f"{transport['remote_listen']}:{transport['remote_port']}",
+                transport["destination"]]
+        for old, new in overrides:
+            argv[argv.index(old)] = new
+        return argv
+
+    def fixture_files(self, directory, transport):
+        identity = Path(directory) / "tunnel-key"
+        identity.write_bytes(b"fixture-private-key")
+        identity.chmod(0o600)
+        transport["identity_file"] = str(identity)
+        # Real ed25519 public key blob for a stable fingerprint.
+        key_line = ("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMiLbtc9ElkM8Zh5Fh8KNwP3xXnh+i3QKQ12wsFcOJhC")
+        hosts = Path(directory) / "known_hosts"
+        hosts.write_text(f"{transport['destination'].partition('@')[2]} {key_line}\n")
+        hosts.chmod(0o600)
+        transport["known_hosts"] = str(hosts)
+        transport["host_key_sha256"] = "SHA256:6YQxVmTAFl5FRHNVDMA/4m9eDHwPWTrLVHPyfP2FzZo"
+        return transport
+
+    def verify(self, transport, argv=None, ss=None, properties=None):
+        properties = properties or {
+            "LoadState": "loaded", "ActiveState": "active", "SubState": "running",
+            "FragmentPath": f"/etc/systemd/system/{transport['unit']}", "User": "ubuntu",
+            "MainPID": "574", "InvocationID": "a" * 32}
+        argv = self.ssh_argv(transport) if argv is None else argv
+        cmdline = b"\0".join(part.encode() for part in argv) + b"\0"
+        ss = ss if ss is not None else (
+            "LISTEN 0 128 127.0.0.1:18094 0.0.0.0:* users:((\"ssh\",pid=574,fd=4))\n")
+
+        def fake_run(args, **_kwargs):
+            if args[0] == "id":
+                return str(getattr(os, "getuid", lambda: 0)())
+            if args[0] == "ss":
+                return ss
+            raise AssertionError(args)
+
+        original = Path.read_bytes
+
+        def read_bytes(self):
+            if str(self).startswith("/proc/") and str(self).endswith("/cmdline"):
+                return cmdline
+            return original(self)
+
+        with (patch.object(collector, "unit_property", side_effect=lambda _u, k: properties[k]),
+              patch.object(collector, "run", side_effect=fake_run),
+              patch.object(Path, "read_bytes", read_bytes)):
+            return collector.verify_backend_transport(transport)
+
+    def test_verify_backend_transport_positive_and_negatives(self):
+        with tempfile.TemporaryDirectory() as directory:
+            transport = self.fixture_files(directory, self.transport())
+            self.assertEqual(self.verify(transport), {"invocation": "a" * 32})
+            argv = self.ssh_argv(transport)
+            negatives = [
+                argv[:-1] + ["cloudpilot-tunnel@10.0.0.9"],
+                argv[:-1] + ["other-user@172.31.14.213"],
+                [a for a in argv if a != "-T"],
+                [a for a in argv if a != "-N"],
+                argv + ["-R", "127.0.0.1:9999:127.0.0.1:9999"],
+                argv + ["-D", "1080"],
+                argv + ["-o", "StrictHostKeyChecking=no"],
+                argv + ["-o", "UserKnownHostsFile=/dev/null"],
+                [a if a != "-L" else "-R" for a in argv],
+                argv[:argv.index("-i")] + ["-i", "/etc/passwd"] + argv[argv.index("-i") + 2:],
+            ]
+            for bad in negatives:
+                with self.subTest(argv=bad[-3:]), self.assertRaises(collector.Refusal):
+                    self.verify(transport, argv=bad)
+            for ss in ("",
+                       "LISTEN 0 128 0.0.0.0:18094 0.0.0.0:* users:((\"ssh\",pid=574,fd=4))\n",
+                       "LISTEN 0 128 127.0.0.1:18094 0.0.0.0:* users:((\"nginx\",pid=574,fd=4))\n",
+                       "LISTEN 0 128 127.0.0.1:18094 0.0.0.0:* users:((\"ssh\",pid=999,fd=4))\n",
+                       "LISTEN 0 128 127.0.0.1:18094 0.0.0.0:* users:((\"ssh\",pid=574,fd=4))\n"
+                       "LISTEN 0 128 127.0.0.1:18094 0.0.0.0:* users:((\"ssh\",pid=574,fd=5))\n"):
+                with self.subTest(ss=ss), self.assertRaises(collector.Refusal):
+                    self.verify(transport, ss=ss)
+            for key, value in (("ActiveState", "inactive"), ("SubState", "dead"),
+                               ("FragmentPath", "/tmp/elsewhere.service"), ("User", "")):
+                with self.subTest(key=key), self.assertRaises(collector.Refusal):
+                    self.verify(transport, properties={**{
+                        "LoadState": "loaded", "ActiveState": "active", "SubState": "running",
+                        "FragmentPath": f"/etc/systemd/system/{transport['unit']}", "User": "ubuntu",
+                        "MainPID": "574", "InvocationID": "a" * 32}, key: value})
+            # Wrong pinned host key and extra known_hosts entries fail closed.
+            transport["host_key_sha256"] = "SHA256:" + "B" * 43
+            with self.assertRaisesRegex(collector.Refusal, "host-key"):
+                self.verify(transport)
+            transport["host_key_sha256"] = "SHA256:6YQxVmTAFl5FRHNVDMA/4m9eDHwPWTrLVHPyfP2FzZo"
+            Path(transport["known_hosts"]).write_text(
+                Path(transport["known_hosts"]).read_text() + "10.0.0.1 ssh-ed25519 AAAA\n")
+            with self.assertRaisesRegex(collector.Refusal, "known-hosts"):
+                self.verify(transport)
+
+    def test_evidence_binding_binds_live_tunnel_identity(self):
+        scope = {"reference": "fixture", "backend_transport": self.transport()}
+        with tempfile.TemporaryDirectory() as directory:
+            scope["backend_transport"] = self.fixture_files(directory, self.transport())
+            with patch.object(collector, "PHASE6", True), \
+                    patch.object(collector, "verify_backend_transport",
+                                 return_value={"invocation": "b" * 32}) as verify:
+                first = collector.evidence_binding("preflight", scope)
+                verify.assert_called_once()
+                with patch.object(collector, "verify_backend_transport",
+                                  return_value={"invocation": "c" * 32}):
+                    self.assertNotEqual(collector.evidence_binding("preflight", scope), first)
+                self.assertNotEqual(collector.evidence_binding("preflight", dict(
+                    scope, backend_transport={**scope["backend_transport"], "local_port": 18095})), first)
+            with patch.object(collector, "PHASE6", True), \
+                    patch.object(collector, "verify_backend_transport",
+                                 side_effect=collector.Refusal("backend-tunnel-inactive")):
+                with self.assertRaisesRegex(collector.Refusal, "backend-tunnel-inactive"):
+                    collector.evidence_binding("preflight", scope)
+
+
 if __name__ == "__main__":
     unittest.main()
