@@ -79,7 +79,9 @@ diagnostics() {
 
     iptables-save -c || true
     nft -a list table inet cloudpilot_metadata || true
-    journalctl -u cloudpilot-api -u cloudpilot-worker -u cloudpilot-web -u cloudpilot-metadata-early --no-pager -n 45 || true
+    journalctl -u cloudpilot-api -u cloudpilot-worker -u cloudpilot-web -u cloudpilot-metadata-early \
+      -u cloudpilot-execution-tunnel.service -u cloudpilot-rehearsal-backend.service -u ssh.service \
+      --no-pager -n 45 || true
   fi
   rm -f -- "$marker"
 }
@@ -363,6 +365,7 @@ if [[ $profile == phase6 && $scenario == stopped-worker ]]; then
   # loopback listener owned by the forwarding process.
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq && apt-get install -y -qq openssh-server
+  ssh-keygen -A
   install -m 0755 "$here/cloudpilot-rehearsal-sealed-backend.py" \
     /usr/local/libexec/cloudpilot/cloudpilot-rehearsal-sealed-backend.py
   cat >"/etc/systemd/system/cloudpilot-rehearsal-backend.service" <<'UNIT'
@@ -592,6 +595,15 @@ done
 timeout 40 bash -c 'until [[ $(REDISCLI_AUTH=fixture-redis-admin redis-cli -p 56379 --user fixture_admin ZSCORE rehearsal:diagnostic:completed release-rehearsal) =~ ^[0-9]+$ ]]; do sleep 1; done'
 if [[ $scenario == stopped-worker ]]; then
   systemctl start cloudpilot-rehearsal-backend.service cloudpilot-execution-tunnel.service
+  for attempt in $(seq 1 30); do
+    ss -ltnH 'sport = :18094' | grep -q . && break
+    sleep 1
+  done
+  ss -ltnH 'sport = :18094' | grep -q . || {
+    journalctl -u cloudpilot-execution-tunnel.service -u cloudpilot-rehearsal-backend.service \
+      -u ssh.service --no-pager -n 80 || true
+    exit 1
+  }
   systemctl stop cloudpilot-worker.service
   [[ $(systemctl show -p ActiveState --value cloudpilot-worker.service) == inactive ]]
   # A stopped-worker cutover upgrades a database already carrying the hosting schema and containment guards.
@@ -638,6 +650,10 @@ if [[ $scenario == stopped-worker ]]; then
     exit 1
   fi
   systemctl start cloudpilot-execution-tunnel.service
+  for attempt in $(seq 1 30); do
+    ss -ltnH 'sport = :18094' | grep -q . && break
+    sleep 1
+  done
   python3 -I "$tool/cloudpilot-release-evidence.py" --phase6 "$candidate" preflight \
     check-stopped-previous-worker >/dev/null
 fi
