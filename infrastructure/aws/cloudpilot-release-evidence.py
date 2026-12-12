@@ -3,6 +3,7 @@
 import argparse
 import base64
 import configparser
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import ipaddress
@@ -36,6 +37,7 @@ REHEARSAL_MARKER = Path("/run")
 MODES = ("preflight", "deploy", "recover-migration", "resume", "rollback")
 STOPPED_MODES = {"recover-migration", "resume", "rollback"}
 DRAIN = ("queue-drain", "database-outbox-drain", "recovery-drain")
+SHORT_LIVED = ("submission-barrier", *DRAIN)
 GATES = (
     "release-provenance", "effective-flags", "identity-permissions",
     "dependency-health", "metadata-firewall", "submission-barrier", *DRAIN,
@@ -203,8 +205,10 @@ def validate_record(record, gate, mode, identity, now, binding=None):
     reference = record.get("reference")
     require(isinstance(reference, str) and re.fullmatch(REFER, reference), "invalid-reference")
     timestamp = record.get("observed_at")
-    require(type(timestamp) is int and 0 <= now - timestamp <= (120 if gate in DRAIN else 900),
-            "stale-evidence")
+    require(type(timestamp) is int and 0 <= timestamp <= 2**63 - 1, "invalid-evidence-timestamp")
+    age = now - timestamp
+    maximum = 120 if gate in SHORT_LIVED else 900
+    require(0 <= age <= maximum, f"stale-evidence {gate} age={age:.3f}s maximum={maximum}s")
     expected = evidence(gate, mode, identity, reference, timestamp, binding)
     if gate in ("release-provenance", "identity-permissions", "submission-barrier"):
         if record.get("source") == "operator-attestation":
@@ -1191,17 +1195,7 @@ def collect(mode, gate, write):
     identity = scope_identity()
     scope = load_scope(identity, mode, gate)
     binding = evidence_binding(mode, scope)
-    observer = {"queue-drain": queue_counts, "database-outbox-drain": database_counts,
-                "recovery-drain": recovery_counts}[gate]
-    if gate == "database-outbox-drain":
-        observer = lambda selected: {**database_counts(selected), **require_dispatch_settled()}
-    first = observer(scope)
-    if gate == "queue-drain":
-        require(all(count == 0 for count in first.values()), "queue-not-drained")
-    time.sleep(scope["interval_seconds"])
-    observed_at = int(time.time())
-    second = observer(scope)
-    require(first == second, "unstable-drain-observation")
+    observed_at, second = observe_drain(gate, scope)
     require(scope_identity() == identity and load_scope(identity, mode, gate) == scope
             and evidence_binding(mode, scope) == binding,
             "observation-scope-changed")
@@ -1209,6 +1203,22 @@ def collect(mode, gate, write):
         publish(evidence_directory(), evidence(gate, mode, identity, scope["reference"], observed_at, binding),
                 identity, binding)
     return {"gate": gate, "verdict": "pass", "counts": second, "published": write}
+
+
+def observe_drain(gate, scope):
+    def database_and_dispatch(selected):
+        return {**database_counts(selected), **require_dispatch_settled()}
+
+    observer = {"queue-drain": queue_counts, "database-outbox-drain": database_and_dispatch,
+                "recovery-drain": recovery_counts}[gate]
+    first = observer(scope)
+    if gate == "queue-drain":
+        require(all(count == 0 for count in first.values()), "queue-not-drained")
+    time.sleep(scope["interval_seconds"])
+    observed_at = int(time.time())
+    second = observer(scope)
+    require(first == second, "unstable-drain-observation")
+    return observed_at, second
 
 
 TRANSPORT_KEYS = {"topology", "unit", "listen", "local_port", "destination", "remote_listen",
@@ -1485,6 +1495,14 @@ def live_submission_barrier(mode, scope):
         isolated_upstream_unreachable(transport["destination"].partition("@")[2], transport["upstream_port"])
 
 
+def confirm_attestation(gate, reference):
+    token = f"approve {gate} {reference}"
+    print(f"Confirm the independently reviewed evidence for this pinned gate.\n"
+          f"Type {token} within 300 seconds: ", file=sys.stderr, end="", flush=True)
+    require(select.select([sys.stdin], [], [], 300)[0] and input() == token,
+            "operator-attestation-not-confirmed")
+
+
 def attest(mode, gate):
     require(mode != "recover-migration" or PHASE6, "migration-recovery-requires-phase6")
     require(CONSOLE and os.geteuid() == 0 and sys.stdin.isatty()
@@ -1495,17 +1513,58 @@ def attest(mode, gate):
     binding = evidence_binding(mode, scope)
     if gate == "submission-barrier":
         live_submission_barrier(mode, scope)
-    token = f"approve {gate} {scope['reference']}"
-    print("Confirm the independently reviewed evidence for this pinned gate. Type " + token, file=sys.stderr)
-    require(input() == token and scope_identity() == identity and load_scope(identity, mode, gate) == scope
+    confirm_attestation(gate, scope["reference"])
+    require(scope_identity() == identity and load_scope(identity, mode, gate) == scope
             and evidence_binding(mode, scope) == binding,
-            "operator-attestation-not-confirmed")
+            "observation-scope-changed")
     if gate == "submission-barrier":
         live_submission_barrier(mode, scope)
     record = evidence(gate, mode, identity, scope["reference"], int(time.time()), binding)
     record["source"] = "operator-attestation"
     publish(evidence_directory(), record, identity, binding)
     return {"gate": gate, "verdict": "pass", "published": True, "source": "operator-attestation"}
+
+
+def refresh_cutover_drain(mode, expected):
+    require(PHASE6 and mode != "preflight" and os.geteuid() == 0 and sys.stdin.isatty(),
+            "cutover-refresh-requires-operator-terminal")
+    reference, binding, docker_id, firewall_id = expected
+    identity = scope_identity()
+    require(identity["docker_invocation"] == docker_id and identity["firewall_invocation"] == firewall_id,
+            "cutover-dependency-invocation-changed")
+    scope = load_scope(identity, mode, "submission-barrier")
+    require(scope["reference"] == reference and evidence_binding(mode, scope) == binding,
+            "cutover-approved-scope-changed")
+
+    def verify_scope():
+        require(scope_identity() == identity and load_scope(identity, mode, "submission-barrier") == scope
+                and evidence_binding(mode, scope) == binding, "observation-scope-changed")
+
+    live_submission_barrier(mode, scope)
+    confirm_attestation("submission-barrier", reference)
+    verify_scope()
+    for gate in DRAIN:
+        require(load_scope(identity, mode, gate) == scope, "observation-scope-changed")
+    with ThreadPoolExecutor(max_workers=len(DRAIN)) as observers:
+        observations = {gate: observers.submit(observe_drain, gate, scope) for gate in DRAIN}
+        timestamps = {}
+        for gate, observation in observations.items():
+            try:
+                timestamps[gate], _ = observation.result()
+            except Refusal as error:
+                raise Refusal(f"{gate}: {error}") from None
+
+    live_submission_barrier(mode, scope)
+    timestamps["submission-barrier"] = int(time.time())
+    verify_scope()
+    records = [evidence(gate, mode, identity, reference, timestamps[gate], binding) for gate in SHORT_LIVED]
+    records[0]["source"] = "operator-attestation"
+    now = time.time()
+    for record in records:
+        validate_record(record, record["gate"], mode, identity, now, binding)
+    for record in records:
+        publish(evidence_directory(), record, identity, binding)
+    return {"gate": "cutover-drain", "verdict": "pass", "published": True}
 
 
 def recovery_scope(mode):
@@ -1522,7 +1581,7 @@ def recovery_scope(mode):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=MODES)
-    parser.add_argument("gate", choices=(*GATES, "recovery-scope", "check-submission-barrier",
+    parser.add_argument("gate", choices=(*GATES, "refresh-cutover-drain", "recovery-scope", "check-submission-barrier",
                                          "check-stopped-previous-worker", "check-candidate-worker-maintenance"))
     write = parser.add_mutually_exclusive_group()
     write.add_argument("--publish", action="store_true")
@@ -1530,12 +1589,18 @@ def main():
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--console", action="store_true")
     profile.add_argument("--phase6", metavar="COMMIT")
+    parser.add_argument("--cutover-scope", nargs=4, metavar=("REFERENCE", "BINDING", "DOCKER_ID", "FIREWALL_ID"))
     args = parser.parse_args()
     try:
         if args.phase6:
             select_phase6(args.phase6)
         elif args.console:
             select_console()
+        if args.gate == "refresh-cutover-drain":
+            require(args.cutover_scope and not args.publish and not args.attest, "invalid-cutover-refresh")
+            print(json.dumps(refresh_cutover_drain(args.mode, args.cutover_scope), sort_keys=True))
+            return 0
+        require(args.cutover_scope is None, "invalid-cutover-refresh")
         if args.gate == "recovery-scope":
             require(not args.publish and not args.attest, "invalid-recovery-scope-query")
             print(*recovery_scope(args.mode))

@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from contextlib import ExitStack
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("collector", Path(__file__).with_name("cloudpilot-release-evidence.py"))
@@ -19,6 +20,63 @@ GATE = "queue-drain"
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_cutover_refresh_collects_new_records_only_after_operator_approval(self):
+        scope = {"reference": "fixture", "interval_seconds": 1}
+        binding = "a" * 64
+        expected = (scope["reference"], binding, IDENTITY["docker_invocation"], IDENTITY["firewall_invocation"])
+        for fault in (None, "authorization", "observer-scope", "tunnel", "firewall", "expiration", "containment"):
+            with self.subTest(fault=fault), ExitStack() as stack:
+                def mock(name, **kwargs):
+                    return stack.enter_context(patch.object(collector, name, **kwargs))
+
+                mock("PHASE6", new=True)
+                stack.enter_context(patch.object(collector.os, "geteuid", return_value=0))
+                stack.enter_context(patch.object(collector.sys.stdin, "isatty", return_value=True))
+                stack.enter_context(patch.object(collector.time, "time", return_value=NOW))
+                identity = mock("scope_identity", return_value=IDENTITY)
+                load_scope = mock("load_scope", return_value=scope)
+                dependency_binding = mock("evidence_binding", return_value=binding)
+                barrier = mock("live_submission_barrier")
+                publisher = mock("publish")
+                mock("evidence_directory", return_value=Path("/fixture"))
+                approved = False
+
+                def confirm(*_):
+                    nonlocal approved
+                    if fault == "authorization":
+                        raise collector.Refusal("operator-attestation-not-confirmed")
+                    if fault == "observer-scope":
+                        load_scope.return_value = dict(scope, interval_seconds=2)
+                    if fault == "tunnel":
+                        dependency_binding.return_value = "b" * 64
+                    if fault == "firewall":
+                        identity.return_value = dict(IDENTITY, firewall_invocation="3" * 32)
+                    if fault == "containment":
+                        barrier.side_effect = collector.Refusal("database-submission-fence-unverified")
+                    approved = True
+
+                def observe(gate, selected):
+                    self.assertTrue(approved)
+                    self.assertEqual(selected, scope)
+                    return NOW - (121 if fault == "expiration" and gate == GATE else 0), {}
+
+                mock("confirm_attestation", side_effect=confirm)
+                mock("observe_drain", side_effect=observe)
+                if fault:
+                    reason = {"authorization": "operator-attestation-not-confirmed", "expiration": "age=121.000s maximum=120s",
+                              "containment": "database-submission-fence-unverified"}.get(fault, "scope-changed")
+                    with self.assertRaisesRegex(collector.Refusal, reason):
+                        collector.refresh_cutover_drain(MODE, expected)
+                    publisher.assert_not_called()
+                else:
+                    collector.refresh_cutover_drain(MODE, expected)
+                    records = [call.args[1] for call in publisher.call_args_list]
+                    self.assertEqual([record["gate"] for record in records], list(collector.SHORT_LIVED))
+                    self.assertEqual(records[0]["source"], "operator-attestation")
+                    self.assertTrue(all(record["mode"] == MODE and record["dependency_binding"] == binding
+                                        and record["observed_at"] == NOW and record["reference"] == scope["reference"]
+                                        for record in records))
+
     def test_approved_stopped_worker_requires_an_empty_identity_and_live_barrier(self):
         properties = {
             "LoadState": "loaded", "ActiveState": "inactive", "SubState": "dead", "Result": "success",

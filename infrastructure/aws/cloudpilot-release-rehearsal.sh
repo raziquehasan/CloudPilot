@@ -663,6 +663,11 @@ if [[ $scenario == stopped-worker ]]; then
 fi
 release evidence-deploy
 if [[ $scenario == startup-failure ]]; then touch /var/lib/cloudpilot-rehearsal-fail-start; fi
+if [[ $profile == phase6 && $scenario == cutover ]]; then
+  printf 'Production-sized fixture bytes: %s\n' "$(du -sb "$new" | cut -f1)"
+  release deploy-expired-approval
+  prepared_fingerprint=$(sha256sum "$state/fingerprint-key")
+fi
 if [[ $scenario == gateway-failure ]]; then
   chgrp cloudpilot-worker /run/cloudpilot-hosting
   chmod 2750 /run/cloudpilot-hosting
@@ -670,6 +675,9 @@ elif [[ $scenario == nginx-failure ]]; then
   printf '%s\n' 'cloudpilot_invalid_fixture;' >/etc/nginx/conf.d/cloudpilot-rehearsal-invalid.conf
 fi
 release "deploy-$scenario"
+if [[ $profile == phase6 && $scenario == cutover ]]; then
+  [[ $(sha256sum "$state/fingerprint-key") == "$prepared_fingerprint" ]]
+fi
 if [[ $scenario == stopped-worker ]]; then
   [[ $(<"$state/previous-worker-stopped") == "$previous" ]]
 fi
