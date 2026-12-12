@@ -597,9 +597,10 @@ done
 timeout 40 bash -c 'until [[ $(REDISCLI_AUTH=fixture-redis-admin redis-cli -p 56379 --user fixture_admin ZSCORE rehearsal:diagnostic:completed release-rehearsal) =~ ^[0-9]+$ ]]; do sleep 1; done'
 if [[ $scenario == stopped-worker ]]; then
   systemctl start cloudpilot-rehearsal-backend.service cloudpilot-execution-tunnel.service
-  for attempt in $(seq 1 30); do
+  waited=0
+  while (( waited < 30 )); do
     ss -ltnH 'sport = :18094' | grep -q . && break
-    sleep 1
+    sleep 1; waited=$((waited + 1))
   done
   ss -ltnH 'sport = :18094' | grep -q . || {
     journalctl -u cloudpilot-execution-tunnel.service -u cloudpilot-rehearsal-backend.service \
@@ -652,9 +653,10 @@ if [[ $scenario == stopped-worker ]]; then
     exit 1
   fi
   systemctl start cloudpilot-execution-tunnel.service
-  for attempt in $(seq 1 30); do
+  waited=0
+  while (( waited < 30 )); do
     ss -ltnH 'sport = :18094' | grep -q . && break
-    sleep 1
+    sleep 1; waited=$((waited + 1))
   done
   python3 -I "$tool/cloudpilot-release-evidence.py" --phase6 "$candidate" preflight \
     check-stopped-previous-worker >/dev/null

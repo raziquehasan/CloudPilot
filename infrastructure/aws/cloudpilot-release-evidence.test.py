@@ -600,21 +600,29 @@ class TransportTests(unittest.TestCase):
 
         def fake_run(args, **_kwargs):
             if args[0] == "id":
-                return str(getattr(os, "getuid", lambda: 0)())
+                return "1000"
             if args[0] == "ss":
                 return ss
             raise AssertionError(args)
 
         original = Path.read_bytes
+        real_lstat, real_fstat = os.lstat, os.fstat
 
         def read_bytes(self):
             if str(self).startswith("/proc/") and str(self).endswith("/cmdline"):
                 return cmdline
             return original(self)
 
+        def owned(info):
+            return os.stat_result((info.st_mode, info.st_ino, info.st_dev, info.st_nlink,
+                                   1000, info.st_gid, info.st_size, info.st_atime,
+                                   info.st_mtime, info.st_ctime))
+
         with (patch.object(collector, "unit_property", side_effect=lambda _u, k: properties[k]),
               patch.object(collector, "run", side_effect=fake_run),
-              patch.object(Path, "read_bytes", read_bytes)):
+              patch.object(Path, "read_bytes", read_bytes),
+              patch.object(os, "lstat", side_effect=lambda p, *a, **k: owned(real_lstat(p, *a, **k))),
+              patch.object(os, "fstat", side_effect=lambda fd, *a, **k: owned(real_fstat(fd, *a, **k)))):
             return collector.verify_backend_transport(transport)
 
     def test_verify_backend_transport_positive_and_negatives(self):
