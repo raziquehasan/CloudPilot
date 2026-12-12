@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only CloudPilot release evidence collectors for an approved Linux host."""
 import argparse
+import base64
 import configparser
 from contextlib import contextmanager
 import hashlib
@@ -1022,9 +1023,11 @@ def evidence_binding(mode, scope):
         return None
     keys = ("reference", "interval_seconds", "previous_worker_stopped", "redis_port", "redis_db", "redis_prefix",
             "redis_username", "approved_repositories", "dependency_containers", "expected_workloads",
-            "retained_runtimes")
+            "retained_runtimes", "backend_transport")
     approved = {key: scope[key] for key in keys if key in scope}
-    return hashlib.sha256(json.dumps((approved, recovery_binding(mode, scope)), sort_keys=True,
+    transport = approved_backend_transport(scope)
+    live_transport = verify_backend_transport(transport) if transport is not None else None
+    return hashlib.sha256(json.dumps((approved, recovery_binding(mode, scope), live_transport), sort_keys=True,
                                      separators=(",", ":")).encode("ascii")).hexdigest()
 
 
@@ -1208,9 +1211,210 @@ def collect(mode, gate, write):
     return {"gate": gate, "verdict": "pass", "counts": second, "published": write}
 
 
+TRANSPORT_KEYS = {"topology", "unit", "listen", "local_port", "destination", "remote_listen",
+                  "remote_port", "identity_file", "known_hosts", "host_key_sha256", "upstream_port"}
+TUNNEL_OPTIONS = {"IdentitiesOnly=yes", "BatchMode=yes", "StrictHostKeyChecking=yes",
+                  "GlobalKnownHostsFile=/dev/null", "HostKeyAlgorithms=ssh-ed25519",
+                  "ExitOnForwardFailure=yes", "ConnectTimeout=10",
+                  "ServerAliveInterval=15", "ServerAliveCountMax=3"}
+
+
+def approved_backend_transport(scope):
+    """Return the approved backend transport, or None for the direct private topology."""
+    transport = scope.get("backend_transport")
+    if transport is None:
+        return None
+
+    def invalid():
+        raise Refusal("invalid-backend-transport")
+
+    require(isinstance(transport, dict) and set(transport) == TRANSPORT_KEYS, "invalid-backend-transport")
+    require(transport["topology"] == "ssh-tunnel", "unsupported-backend-transport-topology")
+    require(isinstance(transport["unit"], str)
+            and re.fullmatch(r"cloudpilot-[a-z0-9][a-z0-9-]*\.service", transport["unit"]),
+            "invalid-backend-transport")
+    for key in ("listen", "remote_listen"):
+        try:
+            address = ipaddress.ip_address(transport[key])
+        except ValueError:
+            invalid()
+        require(address.version == 4 and address.is_loopback, "invalid-backend-transport")
+    for key in ("local_port", "remote_port", "upstream_port"):
+        require(type(transport[key]) is int and 1 <= transport[key] <= 65535, "invalid-backend-transport")
+    user, _, host = transport["destination"].partition("@") if isinstance(
+        transport["destination"], str) else ("", "", "")
+    try:
+        remote = ipaddress.ip_address(host)
+    except ValueError:
+        invalid()
+    require(remote.version == 4 and re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user),
+            "invalid-backend-transport")
+    for key in ("identity_file", "known_hosts"):
+        path = transport[key]
+        require(isinstance(path, str) and re.fullmatch(r"/[A-Za-z0-9_./-]+", path)
+                and ".." not in path.split("/"), "invalid-backend-transport")
+    require(isinstance(transport["host_key_sha256"], str)
+            and re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", transport["host_key_sha256"]),
+            "invalid-backend-transport")
+    return transport
+
+
+def ssh_host_key_fingerprint(key_type, key_data):
+    require(key_type == "ssh-ed25519", "backend-tunnel-host-key")
+    try:
+        blob = base64.b64decode(key_data, validate=True)
+    except ValueError:
+        raise Refusal("backend-tunnel-host-key") from None
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
+
+
+def verify_backend_transport(transport):
+    """Verify the approved SSH forwarding path and return its live identity.
+
+    Binds the approved loopback target to the supervised tunnel unit, the
+    pinned remote host key, the forwarding process arguments, the identity
+    and known-hosts files, and sole ownership of the loopback listener.
+    """
+    unit = transport["unit"]
+    require(unit_property(unit, "LoadState") == "loaded"
+            and unit_property(unit, "ActiveState") == "active"
+            and unit_property(unit, "SubState") == "running", "backend-tunnel-inactive")
+    require(unit_property(unit, "FragmentPath") == f"/etc/systemd/system/{unit}",
+            "backend-tunnel-unit-path")
+    service_user = unit_property(unit, "User")
+    require(isinstance(service_user, str) and re.fullmatch(r"[a-z_][a-z0-9_-]*", service_user),
+            "backend-tunnel-identity")
+    service_uid = run(["id", "-u", service_user])
+    require(re.fullmatch(UID, service_uid), "backend-tunnel-identity")
+    pid = unit_property(unit, "MainPID")
+    require(re.fullmatch(UID, pid) and int(pid) > 1, "backend-tunnel-process")
+    argv = [part.decode("utf-8") for part in
+            Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if part]
+    require(len(argv) > 1 and argv[0].startswith("/") and ".." not in argv[0].split("/")
+            and Path(argv[0]).name == "ssh", "backend-tunnel-process")
+    options, forwards, positional = [], [], []
+    identity_arg = None
+    clusters = ""
+    index = 1
+    while index < len(argv):
+        token = argv[index]
+        if token == "-o" and index + 1 < len(argv):
+            options.append(argv[index + 1])
+            index += 2
+            continue
+        if token == "-i" and index + 1 < len(argv):
+            require(identity_arg is None, "backend-tunnel-arguments")
+            identity_arg = argv[index + 1]
+            index += 2
+            continue
+        if token == "-L" and index + 1 < len(argv):
+            forwards.append(argv[index + 1])
+            index += 2
+            continue
+        if re.fullmatch(r"-[A-Za-z]+", token):
+            require(not set(token[1:]) & set("LRDW"), "backend-tunnel-arguments")
+            clusters += token[1:]
+            index += 1
+            continue
+        require(not token.startswith("-"), "backend-tunnel-arguments")
+        positional.append(token)
+        index += 1
+    require("N" in clusters and "T" in clusters, "backend-tunnel-arguments")
+    expected_options = TUNNEL_OPTIONS | {f"UserKnownHostsFile={transport['known_hosts']}"}
+    require(len(options) == len(expected_options) and set(options) == expected_options,
+            "backend-tunnel-arguments")
+    require(forwards == [f"{transport['listen']}:{transport['local_port']}:"
+                         f"{transport['remote_listen']}:{transport['remote_port']}"],
+            "backend-tunnel-forwarding")
+    require(identity_arg == transport["identity_file"], "backend-tunnel-identity-file")
+    require(positional == [transport["destination"]], "backend-tunnel-destination")
+
+    identity_info = os.lstat(transport["identity_file"])
+    require(stat.S_ISREG(identity_info.st_mode) and identity_info.st_uid == int(service_uid)
+            and stat.S_IMODE(identity_info.st_mode) & 0o077 == 0, "backend-tunnel-identity-file")
+
+    with os.fdopen(os.open(transport["known_hosts"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK),
+                   "rb") as file:
+        hosts_info = os.fstat(file.fileno())
+        require(stat.S_ISREG(hosts_info.st_mode) and hosts_info.st_uid == int(service_uid)
+                and stat.S_IMODE(hosts_info.st_mode) & 0o077 == 0, "backend-tunnel-known-hosts")
+        raw = file.read(4097)
+    require(len(raw) <= 4096, "backend-tunnel-known-hosts")
+    lines = [line for line in raw.decode("ascii").splitlines()
+             if line.strip() and not line.lstrip().startswith("#")]
+    require(len(lines) == 1, "backend-tunnel-known-hosts")
+    fields = lines[0].split()
+    require(len(fields) == 3 and fields[0] == transport["destination"].partition("@")[2]
+            and ssh_host_key_fingerprint(fields[1], fields[2]) == transport["host_key_sha256"],
+            "backend-tunnel-host-key")
+
+    listing = run(["ss", "-H", "-ltnp"])
+    port = transport["local_port"]
+    matches = []
+    for line in listing.splitlines():
+        fields = line.split()
+        if len(fields) < 5 or fields[0] != "LISTEN":
+            continue
+        address = re.fullmatch(r"(.+):(\d+)", fields[3])
+        if not address or int(address.group(2)) != port:
+            continue
+        owner = re.search(r'users:\(\("([^"]+)",pid=(\d+)', line)
+        matches.append((address.group(1), owner.group(1) if owner else "",
+                        owner.group(2) if owner else ""))
+    require(len(matches) == 1, "backend-tunnel-listener")
+    listen, name, owner = matches[0]
+    require(listen == transport["listen"] and name == "ssh" and owner == pid,
+            "backend-tunnel-listener")
+    invocation = unit_property(unit, "InvocationID")
+    require(re.fullmatch(r"[0-9a-f]{32}", invocation) and int(invocation, 16),
+            "backend-tunnel-process")
+    require(unit_property(unit, "MainPID") == pid, "backend-tunnel-process")
+    return {"invocation": invocation}
+
+
+def probe_isolated_dispatch(backend_url):
+    curl = ["curl", "-q", "--noproxy", "*", "--silent", "--show-error", "--max-time", "4",
+            "--write-out", "%{http_code}"]
+    for method, path in (("POST", "/v1/builds"), ("PUT", "/v1/networks/submission-barrier-probe"),
+                         ("DELETE", "/v1/images/submission-barrier-probe")):
+        result = run([*curl, "-X", method, backend_url + path])
+        require(result == "cloudpilot isolated dispatch sealed\n503", "isolated-dispatch-unsealed")
+
+
+def isolated_upstream_unreachable(host, port):
+    try:
+        with socket.create_connection((host, port), timeout=2):
+            raise Refusal("isolated-dispatch-upstream-reachable")
+    except (ConnectionRefusedError, TimeoutError):
+        pass
+
+
+def rehearsal_backend_barrier(scope, transport):
+    """Disposable rehearsal coverage for the approved backend transport path."""
+    unit = "cloudpilot-worker.service"
+    configured = unit_dependency_environment(
+        unit, DEPENDENCY_ENV | {"BUILD_EXECUTOR", "RUNTIME_EXECUTOR",
+                                "ISOLATED_BUILD_BACKEND_URL", "ISOLATED_RUNTIME_BACKEND_URL"})
+    check_application_dependencies(configured, "worker", migration_target(postgres_target()), scope)
+    require(configured.get("BUILD_EXECUTOR") == configured.get("RUNTIME_EXECUTOR") == "isolated"
+            and configured.get("ISOLATED_BUILD_BACKEND_URL") == configured.get("ISOLATED_RUNTIME_BACKEND_URL"),
+            "submission-worker-executor-mismatch")
+    backend_url = configured.get("ISOLATED_RUNTIME_BACKEND_URL", "").rstrip("/")
+    require(backend_url == f"http://{transport['listen']}:{transport['local_port']}",
+            "unverified-submission-backend-target")
+    verify_backend_transport(transport)
+    probe_isolated_dispatch(backend_url)
+    isolated_upstream_unreachable(transport["destination"].partition("@")[2], transport["upstream_port"])
+
+
 def live_submission_barrier(mode, scope):
     """Observe the independent enforcement points while retaining operator attestation."""
-    if not PHASE6 or rehearsal_run_id() is not None:
+    if not PHASE6:
+        return
+    transport = approved_backend_transport(scope)
+    if rehearsal_run_id() is not None:
+        if transport is not None:
+            rehearsal_backend_barrier(scope, transport)
         return
     target = migration_target(postgres_target())
     roles = {"api": "cloudpilot_api", "worker": "cloudpilot_worker"}
@@ -1262,22 +1466,23 @@ def live_submission_barrier(mode, scope):
                     and configured.get("ISOLATED_BUILD_BACKEND_URL") == configured.get("ISOLATED_RUNTIME_BACKEND_URL"),
                     "submission-worker-executor-mismatch")
             backend_url = configured.get("ISOLATED_RUNTIME_BACKEND_URL", "").rstrip("/")
-            require(re.fullmatch(r"http://172\.31\.14\.213:[0-9]{1,5}", backend_url),
-                    "unverified-submission-backend-target")
+            if transport is None:
+                require(re.fullmatch(r"http://172\.31\.14\.213:[0-9]{1,5}", backend_url),
+                        "unverified-submission-backend-target")
+            else:
+                require(backend_url == f"http://{transport['listen']}:{transport['local_port']}",
+                        "unverified-submission-backend-target")
+                verify_backend_transport(transport)
 
     curl = ["curl", "-q", "--noproxy", "*", "--silent", "--show-error", "--max-time", "4", "--write-out", "%{http_code}"]
     ingress = run([*curl, "--resolve", "getcloudpilot.in:443:127.0.0.1",
                    "-X", "POST", "https://getcloudpilot.in/api/v1/submission-barrier-probe"])
     require(ingress == "cloudpilot submission ingress sealed\n503", "submission-ingress-unsealed")
-    for method, path in (("POST", "/v1/builds"), ("PUT", "/v1/networks/submission-barrier-probe"),
-                         ("DELETE", "/v1/images/submission-barrier-probe")):
-        result = run([*curl, "-X", method, backend_url + path])
-        require(result == "cloudpilot isolated dispatch sealed\n503", "isolated-dispatch-unsealed")
-    try:
-        with socket.create_connection(("172.31.14.213", 18090), timeout=2):
-            raise Refusal("isolated-dispatch-upstream-reachable")
-    except (ConnectionRefusedError, TimeoutError):
-        pass
+    probe_isolated_dispatch(backend_url)
+    if transport is None:
+        isolated_upstream_unreachable("172.31.14.213", 18090)
+    else:
+        isolated_upstream_unreachable(transport["destination"].partition("@")[2], transport["upstream_port"])
 
 
 def attest(mode, gate):

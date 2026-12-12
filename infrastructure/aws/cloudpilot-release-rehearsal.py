@@ -219,6 +219,16 @@ WHERE tgenabled = 'A' AND tgfoid IN ('public.cloudpilot_guard_submission()'::reg
         if mode in {"preflight", "deploy"}:
             assert prop(UNITS[-1], "ActiveState") == "inactive" and prop(UNITS[-1], "MainPID") == "0"
             scope["previous_worker_stopped"] = True
+            fingerprint = command("ssh-keygen", "-lf",
+                                  "/home/ubuntu/.ssh/cloudpilot-execution-known-hosts").stdout.split()[1]
+            scope["backend_transport"] = {
+                "topology": "ssh-tunnel", "unit": "cloudpilot-execution-tunnel.service",
+                "listen": "127.0.0.1", "local_port": 18094,
+                "destination": "cloudpilot-tunnel@127.0.0.1",
+                "remote_listen": "127.0.0.1", "remote_port": 18099,
+                "identity_file": "/home/ubuntu/.ssh/cloudpilot-execution-tunnel",
+                "known_hosts": "/home/ubuntu/.ssh/cloudpilot-execution-known-hosts",
+                "host_key_sha256": fingerprint, "upstream_port": 18090}
     scope_path = obs.scope_path()
     scope_path.write_text(json.dumps(scope))
     scope_path.chmod(0o600)

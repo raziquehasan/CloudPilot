@@ -79,7 +79,9 @@ diagnostics() {
 
     iptables-save -c || true
     nft -a list table inet cloudpilot_metadata || true
-    journalctl -u cloudpilot-api -u cloudpilot-worker -u cloudpilot-web -u cloudpilot-metadata-early --no-pager -n 45 || true
+    journalctl -u cloudpilot-api -u cloudpilot-worker -u cloudpilot-web -u cloudpilot-metadata-early \
+      -u cloudpilot-execution-tunnel.service -u cloudpilot-rehearsal-backend.service -u ssh.service \
+      --no-pager -n 45 || true
   fi
   rm -f -- "$marker"
 }
@@ -357,8 +359,112 @@ SuccessExitStatus=143
 UNIT
   chmod 0644 "/etc/systemd/system/cloudpilot-$role.service"
 done
+if [[ $profile == phase6 && $scenario == stopped-worker ]]; then
+  # Genuine supervised SSH forwarding topology for the sealed-backend barrier:
+  # a real sshd, real host-key pinning, a real systemd tunnel unit and a real
+  # loopback listener owned by the forwarding process.
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq && apt-get install -y -qq openssh-server
+  ssh-keygen -A
+  install -m 0755 "$here/cloudpilot-rehearsal-sealed-backend.py" \
+    /usr/local/libexec/cloudpilot/cloudpilot-rehearsal-sealed-backend.py
+  cat >"/etc/systemd/system/cloudpilot-rehearsal-backend.service" <<'UNIT'
+[Unit]
+Description=Disposable sealed isolated-backend fixture
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/libexec/cloudpilot/cloudpilot-rehearsal-sealed-backend.py
+Restart=on-failure
+RestartSec=2
+UNIT
+  install -d -m 0755 /etc/ssh/sshd_config.d
+  cat >"/etc/ssh/sshd_config.d/60-cloudpilot-rehearsal.conf" <<'CONF'
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+AllowAgentForwarding no
+AllowTcpForwarding yes
+X11Forwarding no
+PermitTunnel no
+CONF
+  systemctl restart ssh
+  useradd --create-home --user-group --shell /usr/sbin/nologin cloudpilot-tunnel
+  install -d -m 0700 -o cloudpilot-tunnel -g cloudpilot-tunnel /home/cloudpilot-tunnel/.ssh
+  install -d -m 0700 -o ubuntu -g ubuntu /home/ubuntu/.ssh
+  ssh-keygen -q -t ed25519 -N '' -f /home/ubuntu/.ssh/cloudpilot-execution-tunnel
+  chown ubuntu:ubuntu /home/ubuntu/.ssh/cloudpilot-execution-tunnel \
+    /home/ubuntu/.ssh/cloudpilot-execution-tunnel.pub
+  chmod 0600 /home/ubuntu/.ssh/cloudpilot-execution-tunnel
+  ssh-keygen -y -f /home/ubuntu/.ssh/cloudpilot-execution-tunnel \
+    >"/home/cloudpilot-tunnel/.ssh/authorized_keys"
+  chown cloudpilot-tunnel:cloudpilot-tunnel "/home/cloudpilot-tunnel/.ssh/authorized_keys"
+  chmod 0600 "/home/cloudpilot-tunnel/.ssh/authorized_keys"
+  printf '127.0.0.1 %s\n' "$(awk '{print $1, $2}' /etc/ssh/ssh_host_ed25519_key.pub)" \
+    >"/home/ubuntu/.ssh/cloudpilot-execution-known-hosts"
+  chown ubuntu:ubuntu /home/ubuntu/.ssh/cloudpilot-execution-known-hosts
+  chmod 0600 /home/ubuntu/.ssh/cloudpilot-execution-known-hosts
+  cat >"/etc/systemd/system/cloudpilot-execution-tunnel.service" <<'UNIT'
+[Unit]
+Description=CloudPilot encrypted execution backend tunnel
+After=network-online.target ssh.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+ExecStart=/usr/bin/ssh -NT \
+    -i /home/ubuntu/.ssh/cloudpilot-execution-tunnel \
+    -o IdentitiesOnly=yes \
+    -o BatchMode=yes \
+    -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile=/home/ubuntu/.ssh/cloudpilot-execution-known-hosts \
+    -o GlobalKnownHostsFile=/dev/null \
+    -o HostKeyAlgorithms=ssh-ed25519 \
+    -o ExitOnForwardFailure=yes \
+    -o ConnectTimeout=10 \
+    -o ServerAliveInterval=15 \
+    -o ServerAliveCountMax=3 \
+    -L 127.0.0.1:18094:127.0.0.1:18099 \
+    cloudpilot-tunnel@127.0.0.1
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+fi
 systemctl daemon-reload
 systemctl start cloudpilot-{api,web,worker}.service
+if [[ $profile == phase6 && $scenario == stopped-worker ]]; then
+  # The pinned previous worker (c676f1d) predates the isolated executor and
+  # rejects these variables, so the overlay is installed only after the
+  # baseline services are running. It then persists across the candidate
+  # deploy and sealed rollback exactly like the production operator overlay.
+  cat >"$inputs/isolated-worker.env" <<'ENV'
+BUILD_EXECUTOR=isolated
+RUNTIME_EXECUTOR=isolated
+ISOLATED_BUILD_BACKEND_URL=http://127.0.0.1:18094
+ISOLATED_RUNTIME_BACKEND_URL=http://127.0.0.1:18094
+ISOLATED_BUILD_BACKEND_TOKEN=fixture-build-token
+ISOLATED_RUNTIME_BACKEND_TOKEN=fixture-runtime-token
+ISOLATED_BACKEND_ID=fixture-backend
+ISOLATED_RUNTIME_HOST=10.0.0.1
+ISOLATED_RUNTIME_PORT_MIN=20000
+ISOLATED_RUNTIME_PORT_MAX=60999
+ENV
+  chmod 0600 "$inputs/isolated-worker.env"
+  cat >"/etc/systemd/system/cloudpilot-worker.service.d/98-cloudpilot-isolated-executor.conf" <<CONF
+[Service]
+EnvironmentFile=$inputs/isolated-worker.env
+CONF
+  chmod 0644 "/etc/systemd/system/cloudpilot-worker.service.d/98-cloudpilot-isolated-executor.conf"
+  systemctl daemon-reload
+fi
 
 IFS='|' read -r oid system_id < <(admin fixture <<'SQL'
 SELECT oid, (SELECT system_identifier FROM pg_control_system()) FROM pg_database WHERE datname=current_database();
@@ -490,6 +596,17 @@ done
 # shellcheck disable=SC2016 # Poll inside the timeout-controlled shell.
 timeout 40 bash -c 'until [[ $(REDISCLI_AUTH=fixture-redis-admin redis-cli -p 56379 --user fixture_admin ZSCORE rehearsal:diagnostic:completed release-rehearsal) =~ ^[0-9]+$ ]]; do sleep 1; done'
 if [[ $scenario == stopped-worker ]]; then
+  systemctl start cloudpilot-rehearsal-backend.service cloudpilot-execution-tunnel.service
+  waited=0
+  while (( waited < 30 )); do
+    ss -ltnH 'sport = :18094' | grep -q . && break
+    sleep 1; waited=$((waited + 1))
+  done
+  ss -ltnH 'sport = :18094' | grep -q . || {
+    journalctl -u cloudpilot-execution-tunnel.service -u cloudpilot-rehearsal-backend.service \
+      -u ssh.service --no-pager -n 80 || true
+    exit 1
+  }
   systemctl stop cloudpilot-worker.service
   [[ $(systemctl show -p ActiveState --value cloudpilot-worker.service) == inactive ]]
   # A stopped-worker cutover upgrades a database already carrying the hosting schema and containment guards.
@@ -526,6 +643,24 @@ SQL
 fi
 release evidence-preflight
 release preflight
+if [[ $scenario == stopped-worker ]]; then
+  # A stopped tunnel must produce a genuine NO-GO, then recover cleanly so
+  # the deploy-scoped evidence binds the restarted tunnel identity.
+  systemctl stop cloudpilot-execution-tunnel.service
+  if python3 -I "$tool/cloudpilot-release-evidence.py" --phase6 "$candidate" preflight \
+      check-stopped-previous-worker >/dev/null 2>&1; then
+    echo 'FAIL: stopped-worker check passed while the tunnel was down' >&2
+    exit 1
+  fi
+  systemctl start cloudpilot-execution-tunnel.service
+  waited=0
+  while (( waited < 30 )); do
+    ss -ltnH 'sport = :18094' | grep -q . && break
+    sleep 1; waited=$((waited + 1))
+  done
+  python3 -I "$tool/cloudpilot-release-evidence.py" --phase6 "$candidate" preflight \
+    check-stopped-previous-worker >/dev/null
+fi
 release evidence-deploy
 if [[ $scenario == startup-failure ]]; then touch /var/lib/cloudpilot-rehearsal-fail-start; fi
 if [[ $scenario == gateway-failure ]]; then
