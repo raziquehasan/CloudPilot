@@ -95,6 +95,12 @@ INSERT INTO projects (id,"workspaceId",name,slug,"updatedAt") VALUES
             ):
                 self.refuses(statement, role, "42501")
         self.refuses("UPDATE maintenance_admission SET open = true", "fixture_observer", "42501")
+        # The scoped worker observes admission/fence state read-only for
+        # sealed-maintenance mode; the API role and all writes stay denied.
+        self.assertEqual(self.ok("SELECT count(*) FROM maintenance_admission", "cloudpilot_worker"), "1")
+        self.assertEqual(self.ok("SELECT count(*) FROM submission_fence", "cloudpilot_worker"), "1")
+        self.refuses("SELECT * FROM maintenance_admission", "cloudpilot_api", "42501")
+        self.refuses("SELECT * FROM submission_fence", "cloudpilot_api", "42501")
 
         open_sql = "SELECT cloudpilot_set_maintenance(true,0,'11111111-1111-4111-8111-111111111111','test-open');"
         close_sql = "SELECT cloudpilot_set_maintenance(false,1,'22222222-2222-4222-8222-222222222222','test-close');"

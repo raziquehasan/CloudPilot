@@ -15,6 +15,7 @@ import {
 import {
   UnrecoverableError,
   type Job,
+  type Worker,
 } from "bullmq";
 
 import { workerEnv } from "./config/env.js";
@@ -67,9 +68,14 @@ import { startDeploymentHealthMonitor } from "./health/health-monitor-runtime.js
 import type { RecoveryJobQueue } from "./health/auto-recovery-publisher.js";
 import { startAlertScheduler, type AlertSchedulerHandle } from "./alerting/runtime.js";
 import type { AlertLogger } from "./alerting/observability.js";
-import { readHostingConfig } from "@cloudpilot/database";
+import { readHostingConfig, prisma } from "@cloudpilot/database";
 import { startHostingGateway } from "./hosting/gateway.js";
 import { reconcileHosting } from "./hosting/controller.js";
+import { observeMaintenanceState } from "./maintenance/maintenance-state.js";
+import {
+  MaintenanceSupervisor,
+  type MaintenancePhase,
+} from "./maintenance/maintenance-supervisor.js";
 
 // ==================================================
 // Constants
@@ -147,6 +153,32 @@ let logReconcileTask: Promise<void> | null = null;
 let logRetentionTask: Promise<void> | null = null;
 
 let workspaceStorageAvailable = false;
+
+// ==================================================
+// Sealed-maintenance lifecycle
+// ==================================================
+//
+// Queue consumers are created without autorun and are
+// only started while the database submission fence is
+// unsealed. suspendController is replaced on every
+// activation so processors and background loops from a
+// previous active period cannot outlive it.
+// ==================================================
+
+let suspendController = new AbortController();
+
+let maintenancePhase: MaintenancePhase = "maintenance";
+
+let producersActive = false;
+
+let maintenanceObserverTask: Promise<void> | null = null;
+
+function workerSignal(): AbortSignal {
+  return AbortSignal.any([
+    shutdownController.signal,
+    suspendController.signal,
+  ]);
+}
 
 async function refreshWorkspaceStorage(): Promise<void> {
   try {
@@ -485,13 +517,13 @@ function createJobSignal(
   jobSignal?: AbortSignal,
 ): AbortSignal {
   if (!jobSignal) {
-    return shutdownController.signal;
+    return workerSignal();
   }
 
   return AbortSignal.any([
     jobSignal,
 
-    shutdownController.signal,
+    workerSignal(),
   ]);
 }
 
@@ -548,12 +580,54 @@ workerConnection.on("end", () => {
 });
 
 // ==================================================
+// Queue consumer lifecycle
+// ==================================================
+//
+// Consumers are created without autorun. Activation
+// resumes paused consumers or starts never-run ones;
+// suspension pauses them without closing so the same
+// workers can be resumed after authorized reopening.
+// ==================================================
+
+async function startQueueConsumer(
+  consumer: Worker<QueueJob>,
+  queue: string,
+): Promise<void> {
+  if (consumer.isRunning() && !consumer.isPaused()) {
+    return;
+  }
+
+  if (consumer.isPaused()) {
+    await consumer.resume();
+    return;
+  }
+
+  void consumer.run().catch((error: unknown) => {
+    if (
+      !shutdownController.signal.aborted &&
+      !suspendController.signal.aborted
+    ) {
+      void shutdown("queue-consumer-failed", 1);
+    } else {
+      workerLogger.warn(
+        { workerId, queue, ...sanitizedError(error) },
+        "Queue consumer stopped during shutdown or maintenance",
+      );
+    }
+  });
+}
+
+// ==================================================
 // Diagnostic queue worker
 // ==================================================
 
 function createObservedWorker(manager: QueueManager, ...args: Parameters<QueueManager["createWorker"]>) {
   const [queue, processor, concurrency, options] = args;
-  const consumer = manager.createWorker(queue, workerMetrics?.wrap(queue, processor) ?? processor, concurrency, options);
+  // Consumers never autorun at construction. The maintenance
+  // supervisor starts them only while the submission fence is
+  // unsealed, so a sealed worker issues no forbidden queue
+  // commands.
+  const consumer = manager.createWorker(queue, workerMetrics?.wrap(queue, processor) ?? processor, concurrency, { ...options, autorun: false });
   if (workerMetrics) consumer.on("stalled", () => workerMetrics?.stalled(queue));
   return consumer;
 }
@@ -849,13 +923,13 @@ const runtimeWorker =
 
 let runtimeReconciliationTask: Promise<unknown> | null = null;
 
-async function reconcileRuntimeOnce(phase: "startup" | "periodic"): Promise<boolean> {
-  if (!runtimeExecutor || shutdownController.signal.aborted) return false;
+async function reconcileRuntimeOnce(phase: "startup" | "periodic", signal: AbortSignal): Promise<boolean> {
+  if (!runtimeExecutor || signal.aborted) return false;
   try {
     const summary = await reconcileRuntimeState({
       executor: runtimeExecutor,
       store: runtimeReconciliationStore,
-      signal: shutdownController.signal,
+      signal,
       timeoutMs: workerEnv.RUNTIME_RECONCILIATION_TIMEOUT_MS,
       concurrency: workerEnv.RUNTIME_RECONCILIATION_CONCURRENCY,
       limit: workerEnv.RUNTIME_RECONCILIATION_LIMIT,
@@ -872,29 +946,27 @@ async function reconcileRuntimeOnce(phase: "startup" | "periodic"): Promise<bool
 
 async function startRuntimeReconciliation(): Promise<void> {
   if (!runtimeWorker) return;
-  const signal = shutdownController.signal;
+  const signal = workerSignal();
   let complete = false;
   for (let attempt = 0; attempt < 3 && !signal.aborted; attempt++) {
     if (attempt > 0) await delay(attempt * 1_000, undefined, { signal }).catch(() => {});
-    if (await reconcileRuntimeOnce("startup")) {
+    if (await reconcileRuntimeOnce("startup", signal)) {
       complete = true;
       break;
     }
   }
   if (signal.aborted) return;
   if (!complete) throw new Error("Authoritative runtime reconciliation is unavailable");
-  void runtimeWorker.run().catch(() => {
-    if (!signal.aborted) void shutdown("runtime-consumer-failed", 1);
-  });
+  await startQueueConsumer(runtimeWorker, QUEUE_NAMES.runtime);
 }
 
 async function runPeriodicRuntimeReconciliation(): Promise<void> {
   if (!runtimeWorker) return;
-  const signal = shutdownController.signal;
+  const signal = workerSignal();
   while (!signal.aborted) {
     await delay(workerEnv.RUNTIME_RECONCILIATION_INTERVAL_MS, undefined, { signal }).catch(() => {});
     if (signal.aborted) return;
-    const complete = await reconcileRuntimeOnce("periodic");
+    const complete = await reconcileRuntimeOnce("periodic", signal);
     if (signal.aborted) return;
     if (!complete && !runtimeWorker.isPaused()) await runtimeWorker.pause(true);
     if (complete && runtimeWorker.isPaused()) runtimeWorker.resume();
@@ -1573,6 +1645,7 @@ function runLogReconcile(): Promise<void> {
   if (
     shuttingDown ||
     shutdownController.signal.aborted ||
+    !producersActive ||
     !manager
   ) {
     return Promise.resolve();
@@ -1620,6 +1693,7 @@ function runLogReconcile(): Promise<void> {
 function scheduleLogReconcile(): void {
   if (
     shuttingDown ||
+    !producersActive ||
     !runtimeLogManager ||
     logReconcileTimer
   ) {
@@ -1821,6 +1895,354 @@ function validateWorkerConfiguration(): void {
 }
 
 // ==================================================
+// Sealed-maintenance transitions
+// ==================================================
+//
+// activateWorkers brings up queue consumers and every
+// background producer that requires queue writes or
+// fenced database writes. suspendWorkers stops them
+// without closing the shared managers so consumers can
+// be resumed after authorized reopening. Both are
+// idempotent and serialized by the supervisor.
+// ==================================================
+
+async function suspendWorkers(reason: string): Promise<void> {
+  producersActive = false;
+  startupCompleted = false;
+
+  const controller = suspendController;
+  controller.abort(new Error("sealed-maintenance"));
+  suspendController = new AbortController();
+
+  await shutdownStep("pause-queue-consumers", async () => {
+    const results = await Promise.allSettled([
+      worker.pause(true),
+
+      deploymentWorker.pause(true),
+
+      ...(buildWorker ? [buildWorker.pause(true)] : []),
+
+      ...(runtimeWorker ? [runtimeWorker.pause(true)] : []),
+    ]);
+
+    if (results.some((result) => result.status === "rejected")) {
+      throw new Error("One or more workers could not be paused.");
+    }
+  });
+
+  if (healthMonitor) {
+    const monitor = healthMonitor;
+    healthMonitor = null;
+    await shutdownStep("stop-health-monitor", () => monitor.stop());
+  }
+
+  if (hostingGateway) {
+    hostingGateway.close();
+    hostingGateway.closeAllConnections();
+    hostingGateway = null;
+  }
+
+  if (hostingTask) {
+    const task = hostingTask;
+    hostingTask = null;
+    await shutdownStep("stop-hosting-reconciliation", () =>
+      withTimeout(
+        task,
+        BACKGROUND_SHUTDOWN_TIMEOUT_MS,
+        "Hosting reconciliation did not stop.",
+      ),
+    );
+  }
+
+  if (runtimeReconciliationTask) {
+    const task = runtimeReconciliationTask;
+    runtimeReconciliationTask = null;
+    await shutdownStep("stop-runtime-reconciliation", () =>
+      withTimeout(
+        task,
+        BACKGROUND_SHUTDOWN_TIMEOUT_MS,
+        "Runtime reconciliation did not stop.",
+      ),
+    );
+  }
+
+  if (runtimeLogManager) {
+    await shutdownStep("stop-runtime-log-collectors", () =>
+      runtimeLogManager.stopAll(),
+    );
+  }
+
+  await refreshHeartbeats().catch(() => {});
+
+  workerLogger.info(
+    { workerId, reason },
+    "Worker entered sealed maintenance mode",
+  );
+
+  maintenancePhase = "maintenance";
+}
+
+async function activateWorkers(): Promise<void> {
+  if (shuttingDown) {
+    return;
+  }
+
+  suspendController = new AbortController();
+  producersActive = false;
+
+  try {
+    // Wait until all registered BullMQ workers have
+    // established their required Redis connections.
+
+    await withTimeout(
+      Promise.all([
+        worker.waitUntilReady(),
+
+        deploymentWorker.waitUntilReady(),
+
+        ...(buildWorker
+          ? [buildWorker.waitUntilReady()]
+          : []),
+
+        ...(runtimeWorker
+          ? [runtimeWorker.waitUntilReady()]
+          : []),
+      ]),
+
+      STARTUP_TIMEOUT_MS,
+
+      "Worker Redis readiness timed out.",
+    );
+
+    if (shuttingDown) {
+      return;
+    }
+
+    startupCompleted = true;
+
+    await withTimeout(
+      refreshHeartbeats(),
+
+      STARTUP_TIMEOUT_MS,
+
+      "Initial worker heartbeat timed out.",
+    );
+
+    if (shuttingDown) {
+      return;
+    }
+
+    await Promise.all([
+      startQueueConsumer(worker, QUEUE_NAMES.diagnostic),
+
+      startQueueConsumer(
+        deploymentWorker,
+        QUEUE_NAMES.deployment,
+      ),
+
+      ...(buildWorker
+        ? [
+            startQueueConsumer(
+              buildWorker,
+              QUEUE_NAMES.build,
+            ),
+          ]
+        : []),
+    ]);
+
+    if (runtimeWorker) {
+      runtimeReconciliationTask = startRuntimeReconciliation();
+      await runtimeReconciliationTask;
+      if (!shuttingDown) {
+        runtimeReconciliationTask = runPeriodicRuntimeReconciliation().catch(() => {
+          if (!shutdownController.signal.aborted && !suspendController.signal.aborted) {
+            void shutdown("runtime-reconciliation-failed", 1);
+          }
+        });
+      }
+    }
+
+    producersActive = true;
+
+    const hostingConfig = readHostingConfig(process.env);
+    if (hostingConfig && !shuttingDown) {
+      // The hosting gateway is executor-neutral: any runtime
+      // executor that can resolve a verified hosting peer is
+      // eligible. Local Docker keeps the trusted-local policy;
+      // isolated execution additionally requires the isolated
+      // build executor so images are built on the same backend
+      // whose registry owns them.
+      const hostingExecutor = runtimeExecutor &&
+        typeof runtimeExecutor.inspectHostingPeer === "function"
+        ? runtimeExecutor
+        : null;
+      const hostingPolicyAllowed = workerEnv.RUNTIME_EXECUTOR === "isolated"
+        ? workerEnv.BUILD_EXECUTOR === "isolated"
+        : workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY && workerEnv.BUILD_TRUSTED_LOCAL_ONLY;
+      if (!hostingExecutor || !runtimeWorker || !hostingPolicyAllowed) {
+        throw new Error("Public hosting requires an approved trusted runtime and build policy");
+      }
+      if (hostingConfig.multiTenant) {
+        // Multi-tenant publishing exposes untrusted workloads,
+        // so it is admitted only when BOTH executors probe an
+        // isolated backend with every isolation capability
+        // verified. Trusted-grade or unavailable backends fail
+        // closed; static owner-pilot approvals do not lower
+        // this bar in multi-tenant mode.
+        if (workerEnv.RUNTIME_EXECUTOR !== "isolated" ||
+            workerEnv.BUILD_EXECUTOR !== "isolated" ||
+            !buildExecutor) {
+          throw new Error("Multi-tenant hosting requires the isolated build and runtime executors");
+        }
+        const [buildLevel, runtimeLevel] = await Promise.all([
+          buildExecutor.probe().then(isolatedExecutionLevel).catch(() => "none" as const),
+          hostingExecutor.probe().then(isolatedExecutionLevel).catch(() => "none" as const),
+        ]);
+        if (buildLevel !== "untrusted" || runtimeLevel !== "untrusted") {
+          throw new Error("Multi-tenant hosting requires verified isolated execution capabilities");
+        }
+      } else if (
+        [...hostingConfig.approvals.values()].some(({ repository }) =>
+          !workerEnv.BUILD_TRUSTED_REPOSITORIES.some(value => value.toLowerCase() === repository))) {
+        throw new Error("Public hosting requires an approved trusted runtime and build policy");
+      }
+      hostingGateway = await startHostingGateway(hostingConfig, hostingExecutor);
+      const hostExecutor = hostingExecutor;
+      const signal = workerSignal();
+      hostingTask = (async () => {
+        while (!signal.aborted) {
+          try {
+            await reconcileHosting(hostingConfig, hostExecutor, signal);
+          } catch {
+            if (!signal.aborted) workerLogger.warn("Application hosting reconciliation did not complete");
+          }
+          await delay(5_000, undefined, { signal }).catch(() => {});
+        }
+      })();
+    }
+
+    if (!sourceRetrievalConfigured) {
+      workerLogger.warn(
+        {
+          workerId,
+        },
+
+        "GitHub App source retrieval is not configured",
+      );
+    }
+
+    if (shuttingDown) {
+      return;
+    }
+
+    /**
+     * Logging is auxiliary infrastructure.
+     *
+     * Collector discovery must not block worker startup.
+     * Schedule the next reconciliation even if the first
+     * reconciliation fails.
+     */
+    if (runtimeLogManager) {
+      void runLogReconcile().finally(() => {
+        scheduleLogReconcile();
+      });
+    }
+
+    if (runtimeExecutor && workerEnv.HEALTH_MONITORING_ENABLED) {
+      const recoveryQueue: RecoveryJobQueue | null = runtimeQueueManager
+        ? {
+            getJob: (id) => runtimeQueueManager.getQueue("runtime").getJob(id).then((job) => job ?? null),
+            add: (name, payload, opts) => runtimeQueueManager.getQueue("runtime").add(name, payload, opts),
+          }
+        : null;
+      healthMonitor = startDeploymentHealthMonitor(
+        runtimeExecutor.inspectOwnedContainer.bind(runtimeExecutor), workerSignal(), undefined, recoveryQueue,
+      );
+    }
+
+    if (shuttingDown) {
+      return;
+    }
+
+    workerLogger.info(
+      {
+        workerId,
+
+        diagnosticAvailable:
+          isWorkerAvailable("diagnostic"),
+
+        deploymentAvailable:
+          isWorkerAvailable("deployment"),
+
+        sourceRetrievalConfigured,
+
+        dockerBuild: isBuildAvailable(),
+
+        containerRuntime: isRuntimeAvailable(),
+      },
+
+      "CloudPilot worker active mode started",
+    );
+
+    maintenancePhase = "active";
+  } catch (error) {
+    // A partially activated worker must not keep
+    // consumers or producers running while the
+    // supervisor still considers it in maintenance.
+    await suspendWorkers("activation-failed").catch(() => {});
+    throw error;
+  }
+}
+
+// ==================================================
+// Redis queue-write probe
+// ==================================================
+//
+// The database fence and the Redis ACL are sealed by
+// the same operator procedure but not atomically. While
+// the fence is briefly unsealed but the ACL still denies
+// queue-key writes, starting consumers would recreate
+// the denial storm this lifecycle exists to prevent. A
+// single expiring probe key under a real queue namespace
+// distinguishes a definitive NOPERM denial from
+// inconclusive connection errors; only NOPERM forces
+// maintenance mode.
+// ==================================================
+
+const REDIS_PROBE_TIMEOUT_MS = 5_000;
+
+async function redisQueueWritesAllowed(): Promise<boolean | null> {
+  if (workerConnection.status !== "ready") {
+    return null;
+  }
+
+  const key =
+    `${workerEnv.QUEUE_PREFIX}:${QUEUE_NAMES.diagnostic}` +
+    `:__maintenance_probe__${Date.now()}`;
+
+  try {
+    await withTimeout(
+      workerConnection.set(key, "1", "PX", 1_000, "NX"),
+      REDIS_PROBE_TIMEOUT_MS,
+      "Redis maintenance probe timed out.",
+    );
+    return true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+
+    if (/NOPERM/iu.test(message)) {
+      return false;
+    }
+
+    workerLogger.debug(
+      { workerId, error: message },
+      "Redis maintenance probe was inconclusive",
+    );
+    return null;
+  }
+}
+
+// ==================================================
 // Worker startup
 // ==================================================
 
@@ -1849,34 +2271,25 @@ async function start(): Promise<void> {
     "CloudPilot worker starting",
   );
 
-  // Wait until all registered BullMQ workers have
-  // established their required Redis connections.
+  // Establish the shared Redis connection used by
+  // heartbeats in every maintenance phase. BullMQ queue
+  // objects may already have initiated the connection;
+  // only an untouched lazy connection needs an explicit
+  // connect here.
 
-  await withTimeout(
-    Promise.all([
-      worker.waitUntilReady(),
+  if (workerConnection.status === "wait") {
+    await withTimeout(
+      workerConnection.connect(),
 
-      deploymentWorker.waitUntilReady(),
+      STARTUP_TIMEOUT_MS,
 
-      ...(buildWorker
-        ? [buildWorker.waitUntilReady()]
-        : []),
-
-      ...(runtimeWorker
-        ? [runtimeWorker.waitUntilReady()]
-        : []),
-    ]),
-
-    STARTUP_TIMEOUT_MS,
-
-    "Worker Redis readiness timed out.",
-  );
+      "Worker Redis connection timed out.",
+    );
+  }
 
   if (shuttingDown) {
     return;
   }
-
-  startupCompleted = true;
 
   await withTimeout(
     refreshHeartbeats(),
@@ -1892,8 +2305,8 @@ async function start(): Promise<void> {
 
   scheduleHeartbeat();
 
-  // Maintenance operations are serialized to prevent
-  // startup recovery and periodic cleanup overlapping.
+  // Local filesystem maintenance is independent of the
+  // submission fence and may run in every phase.
 
   await runWorkspaceMaintenance("recovery");
 
@@ -1903,120 +2316,10 @@ async function start(): Promise<void> {
 
   scheduleWorkspaceCleanup();
 
-  if (runtimeWorker) {
-    runtimeReconciliationTask = startRuntimeReconciliation();
-    await runtimeReconciliationTask;
-    if (!shuttingDown) {
-      runtimeReconciliationTask = runPeriodicRuntimeReconciliation().catch(() => {
-        if (!shutdownController.signal.aborted) void shutdown("runtime-reconciliation-failed", 1);
-      });
-    }
-  }
-
-  const hostingConfig = readHostingConfig(process.env);
-  if (hostingConfig && !shuttingDown) {
-    // The hosting gateway is executor-neutral: any runtime
-    // executor that can resolve a verified hosting peer is
-    // eligible. Local Docker keeps the trusted-local policy;
-    // isolated execution additionally requires the isolated
-    // build executor so images are built on the same backend
-    // whose registry owns them.
-    const hostingExecutor = runtimeExecutor &&
-      typeof runtimeExecutor.inspectHostingPeer === "function"
-      ? runtimeExecutor
-      : null;
-    const hostingPolicyAllowed = workerEnv.RUNTIME_EXECUTOR === "isolated"
-      ? workerEnv.BUILD_EXECUTOR === "isolated"
-      : workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY && workerEnv.BUILD_TRUSTED_LOCAL_ONLY;
-    if (!hostingExecutor || !runtimeWorker || !hostingPolicyAllowed) {
-      throw new Error("Public hosting requires an approved trusted runtime and build policy");
-    }
-    if (hostingConfig.multiTenant) {
-      // Multi-tenant publishing exposes untrusted workloads,
-      // so it is admitted only when BOTH executors probe an
-      // isolated backend with every isolation capability
-      // verified. Trusted-grade or unavailable backends fail
-      // closed; static owner-pilot approvals do not lower
-      // this bar in multi-tenant mode.
-      if (workerEnv.RUNTIME_EXECUTOR !== "isolated" ||
-          workerEnv.BUILD_EXECUTOR !== "isolated" ||
-          !buildExecutor) {
-        throw new Error("Multi-tenant hosting requires the isolated build and runtime executors");
-      }
-      const [buildLevel, runtimeLevel] = await Promise.all([
-        buildExecutor.probe().then(isolatedExecutionLevel).catch(() => "none" as const),
-        hostingExecutor.probe().then(isolatedExecutionLevel).catch(() => "none" as const),
-      ]);
-      if (buildLevel !== "untrusted" || runtimeLevel !== "untrusted") {
-        throw new Error("Multi-tenant hosting requires verified isolated execution capabilities");
-      }
-    } else if (
-      [...hostingConfig.approvals.values()].some(({ repository }) =>
-        !workerEnv.BUILD_TRUSTED_REPOSITORIES.some(value => value.toLowerCase() === repository))) {
-      throw new Error("Public hosting requires an approved trusted runtime and build policy");
-    }
-    hostingGateway = await startHostingGateway(hostingConfig, hostingExecutor);
-    const hostExecutor = hostingExecutor;
-    hostingTask = (async () => {
-      const signal = shutdownController.signal;
-      while (!signal.aborted) {
-        try {
-          await reconcileHosting(hostingConfig, hostExecutor, signal);
-        } catch {
-          if (!signal.aborted) workerLogger.warn("Application hosting reconciliation did not complete");
-        }
-        await delay(5_000, undefined, { signal }).catch(() => {});
-      }
-    })();
-  }
-
-  if (!sourceRetrievalConfigured) {
-    workerLogger.warn(
-      {
-        workerId,
-      },
-
-      "GitHub App source retrieval is not configured",
-    );
-  }
-
-  if (shuttingDown) {
-    return;
-  }
-
-  /**
-   * Logging is auxiliary infrastructure.
-   *
-   * Collector discovery must not block worker startup.
-   * Schedule the next reconciliation even if the first
-   * reconciliation fails.
-   */
-  if (runtimeLogManager) {
-    void runLogReconcile().finally(() => {
-      scheduleLogReconcile();
-    });
-  }
-
   if (workerEnv.DEPLOYMENT_LOGS_ENABLED) {
     void runTrackedLogRetention().finally(() => {
       scheduleLogRetention();
     });
-  }
-
-  if (runtimeExecutor && workerEnv.HEALTH_MONITORING_ENABLED) {
-    const recoveryQueue: RecoveryJobQueue | null = runtimeQueueManager
-      ? {
-          getJob: (id) => runtimeQueueManager.getQueue("runtime").getJob(id).then((job) => job ?? null),
-          add: (name, payload, opts) => runtimeQueueManager.getQueue("runtime").add(name, payload, opts),
-        }
-      : null;
-    healthMonitor = startDeploymentHealthMonitor(
-      runtimeExecutor.inspectOwnedContainer.bind(runtimeExecutor), shutdownController.signal, undefined, recoveryQueue,
-    );
-  }
-
-  if (shuttingDown) {
-    return;
   }
 
   if (workerMetrics) {
@@ -2036,7 +2339,8 @@ async function start(): Promise<void> {
 
   // Distributed alert scheduler. Inert (returns null, opens no pool, touches no
   // alert table) unless ALERT_PERSISTENCE_ENABLED and ALERT_EVALUATION_ENABLED
-  // are both explicitly enabled.
+  // are both explicitly enabled. Alert tables are not fenced, so the
+  // scheduler is safe to run in every maintenance phase.
   if (!alertScheduler && !shuttingDown) {
     try {
       alertScheduler = startAlertScheduler({
@@ -2052,25 +2356,53 @@ async function start(): Promise<void> {
     }
   }
 
-  workerLogger.info(
-    {
-      workerId,
+  const supervisor = new MaintenanceSupervisor({
+    pollIntervalMs:
+      workerEnv.WORKER_MAINTENANCE_POLL_INTERVAL_MS,
 
-      diagnosticAvailable:
-        isWorkerAvailable("diagnostic"),
+    maxBackoffMs:
+      workerEnv.WORKER_MAINTENANCE_MAX_BACKOFF_MS,
 
-      deploymentAvailable:
-        isWorkerAvailable("deployment"),
+    observe: async () => {
+      const snapshot = await observeMaintenanceState(prisma);
 
-      sourceRetrievalConfigured,
+      // A sealed or unobservable database already forces
+      // maintenance; skip the Redis probe entirely so the
+      // sealed path issues no queue-namespace commands.
+      if (!snapshot.observed || snapshot.sealed) {
+        return snapshot;
+      }
 
-      dockerBuild: isBuildAvailable(),
+      const writable = await redisQueueWritesAllowed();
 
-      containerRuntime: isRuntimeAvailable(),
+      if (writable === false) {
+        return { ...snapshot, redisDenied: true };
+      }
+
+      return snapshot;
     },
 
-    "CloudPilot worker startup completed",
-  );
+    activate: activateWorkers,
+
+    suspend: suspendWorkers,
+
+    phase: () => maintenancePhase,
+
+    logger: {
+      debug: (message, meta) =>
+        workerLogger.debug(meta ?? {}, message),
+      info: (message, meta) =>
+        workerLogger.info(meta ?? {}, message),
+      warn: (message, meta) =>
+        workerLogger.warn(meta ?? {}, message),
+      error: (message, meta) =>
+        workerLogger.error(meta ?? {}, message),
+    },
+
+    signal: shutdownController.signal,
+  });
+
+  maintenanceObserverTask = supervisor.run();
 }
 
 // ==================================================
@@ -2390,6 +2722,10 @@ function shutdown(
 
           if (heartbeatTask) {
             pendingTasks.push(heartbeatTask);
+          }
+
+          if (maintenanceObserverTask) {
+            pendingTasks.push(maintenanceObserverTask);
           }
 
           // Drain the alert scheduler (release leases, close its pool).

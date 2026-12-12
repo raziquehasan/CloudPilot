@@ -462,6 +462,28 @@ const envSchema = z
     ),
 
     // ==============================================
+    // Sealed-maintenance observation
+    // ==============================================
+    //
+    // While the submission fence is sealed the worker
+    // must not run queue consumers or forbidden
+    // producers. These bounds keep the observation
+    // loop cheap and its failure backoff bounded.
+    // ==============================================
+
+    WORKER_MAINTENANCE_POLL_INTERVAL_MS: integerEnv(
+      1_000,
+      5 * MINUTE,
+      15 * SECOND,
+    ),
+
+    WORKER_MAINTENANCE_MAX_BACKOFF_MS: integerEnv(
+      5_000,
+      30 * MINUTE,
+      2 * MINUTE,
+    ),
+
+    // ==============================================
     // GitHub App authentication
     // ==============================================
 

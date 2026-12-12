@@ -254,7 +254,7 @@ Use private curl configuration files for both scoped Bearer credentials and comp
 
 ## Control-plane release and CDN publication
 
-Start the prior release on the new credentials while both fences are sealed. Confirm local readiness, healthy hosted routes, and normal read-only access to the isolated backend. Until the Redis queue writes are restored the Worker may report queue-command denials during its polling attempts.
+Start the prior release on the new credentials while both fences are sealed. Confirm local readiness, healthy hosted routes, and normal read-only access to the isolated backend. A worker that includes the sealed-maintenance lifecycle observes the database fence directly: while `submission_fence.sealed` is true it keeps queue consumers and fenced producers stopped, publishes unavailable heartbeats, and resumes them automatically after the fence is unsealed. It must not be described as processing queue work during the sealed window. Before starting a worker build that relies on this observation, re-apply the newly materialized release toolkit `submission-database-fence.sql` once as the owner (not the previously installed toolkit copy, which predates the grant) so the scoped `cloudpilot_worker` role holds the read-only `SELECT` grant on `maintenance_admission` and `submission_fence`; without it the worker fails closed into maintenance mode.
 
 ```bash
 [[ $(hostname -s) == ip-172-31-8-205 ]]
