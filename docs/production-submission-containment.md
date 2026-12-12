@@ -126,6 +126,7 @@ sudoedit "$vhost"
 # include /etc/nginx/cloudpilot/submission-ingress.inc;
 sudo nginx -t
 sudo systemctl reload nginx
+sudo rm -f /var/lib/cloudpilot-submission/ingress.open
 probe=$(curl -fsS --resolve getcloudpilot.in:443:127.0.0.1 https://getcloudpilot.in/ -o /dev/null -w '%{http_code}')
 [[ $probe == 200 ]]
 [[ $(curl -sS --resolve getcloudpilot.in:443:127.0.0.1 -X POST \
@@ -282,6 +283,7 @@ Before starting the candidate, confirm the scoped `cloudpilot_worker` role can r
 
 ```bash
 [[ $(hostname -s) == ip-172-31-8-205 ]]
+sudo systemctl start cloudpilot-api.service
 curl -fsS http://127.0.0.1:8101/api/v1/health/ready >/dev/null
 sudo systemctl is-active cloudpilot-api.service cloudpilot-web.service
 
