@@ -203,10 +203,21 @@ def fresh_evidence(mode, tool, scratch):
                                           for kind, name in (("postgres", "release-fixture-pg"), ("redis", "release-fixture-redis"))}
     if PHASE6:
         scope["retained_runtimes"] = []
+    if os.environ.get("CLOUDPILOT_REHEARSAL_SCENARIO") == "stopped-worker":
+        assert psql("fixture_observer", "fixture-observer",
+                    "SELECT NOT open AND sealed FROM public.maintenance_admission CROSS JOIN public.submission_fence"
+                    ).stdout.strip() == "t"
+        denial = command("redis-cli", "-p", "56379", "--user", "fixture_admin",
+                         "ACL", "DRYRUN", "fixture_app", "LPUSH", "rehearsal:diagnostic:wait", "fixture",
+                         env={"REDISCLI_AUTH": "fixture-redis-admin"})
+        assert "no permissions" in denial.stdout.lower() and "OK" not in denial.stdout
+        if mode in {"preflight", "deploy"}:
+            assert prop(UNITS[-1], "ActiveState") == "inactive" and prop(UNITS[-1], "MainPID") == "0"
+            scope["previous_worker_stopped"] = True
     scope_path = obs.scope_path()
     scope_path.write_text(json.dumps(scope))
     scope_path.chmod(0o600)
-    binding = obs.recovery_binding(mode, scope)
+    binding = obs.evidence_binding(mode, scope)
 
     def publish(gate):
         obs.publish(directory, obs.evidence(gate, mode, identity, ref, int(time.time()), binding), identity, binding)
@@ -340,6 +351,7 @@ if __name__ == "__main__":
                    "deploy-trust-rotation": "deploy/migration-apply",
                    "deploy-startup-failure": "deploy/start cloudpilot-api.service",
                    "deploy-interrupted-cutover": "deploy/confirm-new-runtime",
+                   "deploy-stopped-worker": "deploy/confirm-new-runtime",
                    "deploy-gateway-failure": "deploy/workload-gateway",
                    "deploy-nginx-failure": "deploy/workload-nginx-configuration",
                    "rollback-migration-failure": "rollback/rollback-migration-state"}.get(action)

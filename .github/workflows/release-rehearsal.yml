@@ -55,6 +55,8 @@ jobs:
           - profile: phase6
             scenario: interrupted-cutover
           - profile: phase6
+            scenario: stopped-worker
+          - profile: phase6
             scenario: gateway-failure
           - profile: phase6
             scenario: nginx-failure

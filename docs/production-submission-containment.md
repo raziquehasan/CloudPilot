@@ -339,7 +339,7 @@ sudo systemctl is-active cloudpilot-worker.service
 
 To return to sealed maintenance, verify the fresh drain, stop a Worker that predates sealed-maintenance supervision, then reseal in the documented order. Obtain fresh scope approvals and evidence before resuming release operations.
 
-The operator prepares each approved observer file under the indicated name using the [Phase 6 evidence contract](phase-6-workload-release.md). Refresh it after Redis container replacement, on mode changes, and if any approved host or workload observation changes. The runner enforces the 900-second release and 120-second drain lifetimes. If evidence expires, refresh it under the same independently approved scope. Resolve any timeout or scope mismatch before continuing. For an interrupted verified activation use `scope resume; collect resume` and the runner's `resume` action. Follow the signed migration-recovery procedure for an uncertain migration.
+The operator prepares each approved observer file under the indicated name using the [Phase 6 evidence contract](phase-6-workload-release.md). Every Phase 6 record binds its action and approved scope, including the stopped-Worker decision. Collect fresh evidence with the candidate toolkit after replacing a dependency container or changing the action, scope or approved workload inventory. The runner enforces the 900-second release and 120-second drain lifetimes. If evidence expires, refresh it under the same independently approved scope. Resolve any timeout or scope mismatch before continuing. For an interrupted verified activation use `scope resume; collect resume` and the runner's `resume` action. Follow the signed migration-recovery procedure for an uncertain migration.
 
 Publish the exact materialized candidate's versioned browser assets with the separately approved short-lived AWS identity. Verify the manifest and the published CDN object checksums. If changing the landing pointer, also stage the signed landing HTML and matching headers/CSP using the existing publication runbook. Keep all previous versioned assets.
 
@@ -370,12 +370,19 @@ After independent authorization, reopen backend dispatch on the **isolated host*
 sudo install -o root -g root -m 0644 /dev/null /var/lib/cloudpilot-submission/dispatch.open
 ```
 
-Then on the **control plane** restore normal scoped queue privileges, unseal the database and advance its audited admission epoch. Reopen public submission last. Keep external timers disabled until the portfolio acceptance result is recorded.
+Then on the **control plane** restore normal scoped queue privileges and unseal the database while admission stays closed. Start the verified Worker if sealed rollback left it stopped. Confirm its approved working directory and readiness before advancing the audited admission epoch. Reopen public submission last. Keep external timers disabled until the portfolio acceptance result is recorded.
 
 ```bash
 [[ $(hostname -s) == ip-172-31-8-205 ]]
+read -rp 'Approved active Worker commit after deploy or rollback: ' worker_commit
+[[ $worker_commit =~ ^[0-9a-f]{40}$ ]]
+[[ $(systemctl show -p WorkingDirectory --value cloudpilot-worker.service) == "/home/ubuntu/cloudpilot-releases/$worker_commit" ]]
 sudo python3 -I "$tool/cloudpilot-submission-redis.py" apply open /etc/cloudpilot/submission-redis.json
 owner_psql -v epoch="$epoch" -v sealed=false -f "$tool/submission-database-seal.sql"
+sudo systemctl start cloudpilot-worker.service
+systemctl is-active --quiet cloudpilot-worker.service
+read -rp 'Enter WORKER-READY after verifying its fresh heartbeat and queue readiness: ' worker_approval
+[[ $worker_approval == WORKER-READY ]]
 open_request=$(cat /proc/sys/kernel/random/uuid)
 printf '%s\n' "$open_request" | sudo tee "$stage/open-request" >/dev/null
 opened_epoch=$(transition true "$epoch" "$open_request")

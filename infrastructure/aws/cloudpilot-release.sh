@@ -22,6 +22,7 @@ stop_order=(cloudpilot-web.service cloudpilot-api.service cloudpilot-worker.serv
 start_order=(cloudpilot-api.service cloudpilot-web.service cloudpilot-worker.service)
 step=initialization
 transaction=no
+previous_worker_stopped=no
 approved_recovery_scope=
 release_trust=
 rotation_digest=
@@ -103,7 +104,7 @@ check_evidence() {
   esac
   step="evidence-$phase-directory"
   [[ -d $directory && ! -L $directory && $(stat -c "%u:%a" "$directory") == 0:700 ]] || fail
-  if [[ $phase6 == yes && $mode =~ ^(recover-migration|resume|rollback)$ ]]; then
+  if [[ $phase6 == yes ]]; then
     step='evidence-recovery-scope'
     scope=$(bounded 45s python3 -I "$toolkit/cloudpilot-release-evidence.py" --phase6 "$new_sha" "$mode" recovery-scope) || fail
     [[ $scope =~ ^([A-Za-z0-9][A-Za-z0-9._-]{0,127})\ ([a-f0-9]{64})$ ]] || fail
@@ -458,6 +459,14 @@ input_fingerprints() {
     private_input "$inputs/$name" || return 1
     sha256sum -- "$inputs/$name" || return 1
   done
+}
+
+transaction_input_fingerprints() {
+  input_fingerprints || return 1
+  if [[ -e $state/previous-worker-stopped || -L $state/previous-worker-stopped ]]; then
+    private_input "$state/previous-worker-stopped" || return 1
+    sha256sum -- "$state/previous-worker-stopped" || return 1
+  fi
 }
 
 verify_artifacts() {
@@ -1000,13 +1009,14 @@ check_state() {
        $(stat -c '%u:%a' "$state/$expected") == 0:600 ]] || fail
   done
   [[ $(<"$state/prepared") == "$release_tag-fingerprint-v2" ]] || fail
+  previous_worker_stopped=no
   if [[ -e $state/previous-worker-stopped || -L $state/previous-worker-stopped ]]; then
     [[ $phase6 == yes ]] || fail
     private_input "$state/previous-worker-stopped" || fail
     [[ $(<"$state/previous-worker-stopped") == "$old_sha" ]] || fail
     previous_worker_stopped=yes
   fi
-  input_fingerprints | cmp -s - "$state/inputs.sha256" || fail
+  transaction_input_fingerprints | cmp -s - "$state/inputs.sha256" || fail
   for unit in "${units[@]}"; do
     path=$(override "$unit")
     expected=$(dropin_record "$unit")
@@ -1308,10 +1318,10 @@ elif [[ $mode != rollback && $mode != resume ]]; then
   step=record-prepared
   printf '%s\n' "$docker_invocation" >"$state/docker-invocation"
   printf '%s\n' "$firewall_invocation" >"$state/firewall-invocation"
-  input_fingerprints >"$state/inputs.sha256"
   if [[ ${previous_worker_stopped:-no} == yes ]]; then
     printf '%s\n' "$old_sha" >"$state/previous-worker-stopped"
   fi
+  transaction_input_fingerprints >"$state/inputs.sha256" || fail
   printf '%s-fingerprint-v2\n' "$release_tag" >"$state/prepared"
   sync -f "$state"
   check_state
@@ -1351,6 +1361,8 @@ elif [[ $mode != rollback && $mode != resume ]]; then
   check_candidate_worker_maintenance
   step=confirm-new-runtime
   ask "HEALTH-$release_tag-VERIFIED" 'Confirm the private post-start worker, dependency, flag, firewall and workload evidence.'
+  check_submission_barrier
+  check_candidate_worker_maintenance
   for unit in "${units[@]}"; do live_unit "$unit" "$new" || fail; done
   no_jobs || fail
   dependencies_unchanged || fail
@@ -1467,6 +1479,8 @@ elif [[ $mode == resume ]]; then
 
   step='health-authorization'
   ask "HEALTH-$release_tag-VERIFIED" 'Confirm private post-start worker, dependency, flag, firewall and workload evidence.'
+  check_submission_barrier
+  check_candidate_worker_maintenance
 
   for unit in "${units[@]}"; do
     live_unit "$unit" "$new" || fail

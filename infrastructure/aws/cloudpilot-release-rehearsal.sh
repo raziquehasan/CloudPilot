@@ -5,15 +5,16 @@ umask 077
 [[ ( $# == 4 || $# == 5 ) && $EUID == 0 && ${RUNNER_ENVIRONMENT:-} == github-hosted &&
    ${GITHUB_ACTIONS:-} == true && ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ &&
    $(cat /proc/1/comm) == systemd ]]
-[[ $4 =~ ^(cutover|migration-failure|startup-failure|interrupted-cutover|gateway-failure|nginx-failure|trust-rotation)$ ]]
+[[ $4 =~ ^(cutover|migration-failure|startup-failure|interrupted-cutover|stopped-worker|gateway-failure|nginx-failure|trust-rotation)$ ]]
 original_input=$(realpath -- "$1")
 target_input=$(realpath -- "$2")
 node_input=$(realpath -- "$3")
 scenario=$4
 profile=${5:-tunnel}
 [[ $profile == tunnel || $profile == console || $profile == phase6 ]]
-if [[ $scenario =~ ^(gateway-failure|nginx-failure|trust-rotation)$ ]]; then [[ $profile == phase6 ]]; fi
+if [[ $scenario =~ ^(stopped-worker|gateway-failure|nginx-failure|trust-rotation)$ ]]; then [[ $profile == phase6 ]]; fi
 export CLOUDPILOT_REHEARSAL_PROFILE=$profile
+export CLOUDPILOT_REHEARSAL_SCENARIO=$scenario
 here=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
 old=/home/ubuntu/CloudPilot
 new=/home/ubuntu/cloudpilot-releases/0a4afa1
@@ -488,6 +489,19 @@ done
 [[ $(redis ZSCORE rehearsal:diagnostic:delayed release-rehearsal) ]]
 # shellcheck disable=SC2016 # Poll inside the timeout-controlled shell.
 timeout 40 bash -c 'until [[ $(REDISCLI_AUTH=fixture-redis-admin redis-cli -p 56379 --user fixture_admin ZSCORE rehearsal:diagnostic:completed release-rehearsal) =~ ^[0-9]+$ ]]; do sleep 1; done'
+if [[ $scenario == stopped-worker ]]; then
+  systemctl stop cloudpilot-worker.service
+  [[ $(systemctl show -p ActiveState --value cloudpilot-worker.service) == inactive ]]
+  admin fixture <<'SQL'
+CREATE TABLE public.submission_fence (
+  singleton boolean PRIMARY KEY CHECK (singleton),
+  sealed boolean NOT NULL
+);
+INSERT INTO public.submission_fence VALUES (true, true);
+GRANT SELECT ON public.submission_fence TO fixture_app, fixture_observer;
+SQL
+  redis ACL SETUSER fixture_app resetkeys '%R~rehearsal:*' >/dev/null
+fi
 if [[ $scenario == migration-failure || $scenario == trust-rotation ]]; then
   if [[ $profile == phase6 ]]; then
     admin fixture <<'SQL'
@@ -516,6 +530,9 @@ elif [[ $scenario == nginx-failure ]]; then
   printf '%s\n' 'cloudpilot_invalid_fixture;' >/etc/nginx/conf.d/cloudpilot-rehearsal-invalid.conf
 fi
 release "deploy-$scenario"
+if [[ $scenario == stopped-worker ]]; then
+  [[ $(<"$state/previous-worker-stopped") == "$previous" ]]
+fi
 if [[ $scenario == trust-rotation ]]; then
   admin fixture <<'SQL'
 DROP EVENT TRIGGER rehearsal_refuse_route_ddl;
@@ -580,7 +597,7 @@ if [[ $scenario == gateway-failure ]]; then
   systemctl stop cloudpilot-worker.service
   systemd-tmpfiles --create /etc/tmpfiles.d/cloudpilot-hosting.conf
 fi
-if [[ $profile == phase6 && $scenario =~ ^(startup-failure|interrupted-cutover|gateway-failure)$ ]]; then
+if [[ $profile == phase6 && $scenario =~ ^(startup-failure|interrupted-cutover|stopped-worker|gateway-failure)$ ]]; then
   release evidence-resume
   release resume
   release smoke-target

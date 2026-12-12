@@ -84,7 +84,21 @@ class EvidenceTests(unittest.TestCase):
                                side_effect=collector.Refusal("fixture verification reached")) as verify,
                   self.assertRaisesRegex(collector.Refusal, "fixture verification reached")):
                 collector.firewall_check(mode)
-            verify.assert_called_once_with(allow_stopped=mode in {"recover-migration", "resume", "rollback"})
+            verify.assert_called_once_with(allow_stopped=mode in {"recover-migration", "resume", "rollback"},
+                                           stopped_worker=False)
+
+    def test_phase6_preflight_and_deploy_evidence_bind_the_approved_observation(self):
+        scope = {"reference": "fixture", "previous_worker_stopped": True,
+                 "expected_workloads": {"deployments": 0}, "redis_auth": "fixture-secret"}
+        with patch.object(collector, "PHASE6", True):
+            for mode in ("preflight", "deploy"):
+                binding = collector.evidence_binding(mode, scope)
+                record = collector.evidence(GATE, mode, IDENTITY, "fixture", NOW, binding)
+                self.assertEqual(collector.evidence_binding(mode, dict(scope, redis_auth="rotated")), binding)
+                for change in ({"previous_worker_stopped": False}, {"expected_workloads": {"deployments": 1}}):
+                    with self.assertRaisesRegex(collector.Refusal, "conflicting-evidence"):
+                        collector.validate_record(record, GATE, mode, IDENTITY, NOW,
+                                                  collector.evidence_binding(mode, dict(scope, **change)))
 
     def record(self):
         return collector.evidence(GATE, MODE, IDENTITY, "review-1", NOW)

@@ -18,6 +18,9 @@ API, WEB, WORKER = ("cloudpilot-" + role + ".service" for role in ("api", "web",
 
 FIXTURE = r"""
 ask() {
+  if [[ $fault == candidate-after-authorization && $1 == HEALTH-*-VERIFIED ]]; then
+    touch "$sandbox/candidate-approval"
+  fi
   if [[ $fault == authorization-denied && ( $1 == RECOVER-MIGRATION-* || $1 == ROTATE-* ) ]]; then fail; fi
   if [[ $fault == release-authorization-denied && $1 == RELEASE-* ]]; then fail; fi
   if [[ $1 == RESUME-* && $fault == database-changed-after-authorization ]]; then
@@ -158,7 +161,7 @@ bounded() {
             return
           fi
           if [[ ${!#} == check-candidate-worker-maintenance ]]; then
-            [[ $fault != candidate-worker-unsafe ]]
+            [[ $fault != candidate-worker-unsafe && ! -f $sandbox/candidate-approval ]]
             return
           fi
           [[ ${!#} == recovery-scope ]] || return 1
@@ -439,9 +442,7 @@ class ReleaseTests(unittest.TestCase):
                      "metadata-firewall", "submission-barrier", "queue-drain", "database-outbox-drain",
                      "recovery-drain"):
             record = self.evidence / f"{gate}.json"
-            binding = {"dependency_binding": "a" * 64} if self.phase6 and mode in {
-                "recover-migration", "resume", "rollback"
-            } else {}
+            binding = {"dependency_binding": "a" * 64} if self.phase6 else {}
             record.write_text(json.dumps(dict(
                 gate=gate, mode=mode, verdict="pass", reference="fixture-1",
                 source="operator-attestation" if gate == attestation_gate else "observer",
@@ -507,6 +508,19 @@ class ReleaseTests(unittest.TestCase):
                 self.release("deploy", failure="previous-override-verification")
                 self.assertFalse((self.state / "interruption-started").exists())
                 stopped.unlink()
+
+    def test_phase6_resume_requires_the_recorded_stopped_worker_identity(self):
+        self.enable_phase6()
+        (self.root / f"{WORKER}.stopped").touch()
+        self.release("deploy", "candidate-after-authorization", "candidate-worker-maintenance")
+        (self.root / "candidate-approval").unlink()
+        marker = self.state / "previous-worker-stopped"
+        contents = marker.read_bytes()
+        marker.unlink()
+        self.release("resume", failure="verify-transaction")
+        marker.write_bytes(contents)
+        marker.chmod(0o600)
+        self.release("resume", "candidate-worker-unsafe", "candidate-worker-maintenance")
 
     def test_phase6_checks_nginx_before_interrupting_services(self):
         self.enable_phase6()

@@ -192,7 +192,7 @@ def scope_identity():
 def evidence(gate, mode, identity, reference, observed_at, binding=None):
     record = dict(gate=gate, mode=mode, old_sha=OLD, new_sha=NEW, **identity,
                   observed_at=observed_at, verdict="pass", source="observer", reference=reference)
-    if PHASE6 and mode in STOPPED_MODES:
+    if PHASE6:
         require(isinstance(binding, str) and re.fullmatch(r"[a-f0-9]{64}", binding), "invalid-dependency-binding")
         record["dependency_binding"] = binding
     return record
@@ -771,10 +771,11 @@ def verify_docker_egress_nat(container_pid):
             process.wait(timeout=2)
 
 
-def firewall_check(mode="preflight"):
+def firewall_check(mode="preflight", *, stopped_worker=False):
     require(mode in MODES, "invalid-evidence-mode")
     require(rehearsal_run_id() is not None, "firewall-topology-review-required")
-    identities = verify_service_network_and_identities(allow_stopped=mode in STOPPED_MODES)
+    identities = verify_service_network_and_identities(allow_stopped=mode in STOPPED_MODES,
+                                                       stopped_worker=stopped_worker)
     nft_policy(json.loads(run(["nft", "-j", "-n", "list", "table", "inet", "cloudpilot_metadata"])),
                identities["api"])
     nft_hook_reachability(json.loads(run(["nft", "-j", "-n", "list", "ruleset"])))
@@ -873,12 +874,12 @@ def console_dependency_health(scope):
 
 
 def console_firewall(mode, scope):
-    if rehearsal_run_id() is not None:
-        firewall_check(mode)
-        return ()
     stopped_worker = stopped_previous_worker_requested(mode, scope)
     if stopped_worker:
         verify_stopped_previous_worker(mode, scope)
+    if rehearsal_run_id() is not None:
+        firewall_check(mode, stopped_worker=stopped_worker)
+        return ()
     identities = verify_service_network_and_identities(allow_stopped=mode in STOPPED_MODES,
                                                        stopped_worker=stopped_worker)
     nft_policy(json.loads(run(["nft", "-j", "-n", "list", "table", "inet", "cloudpilot_metadata"])), identities["api"])
@@ -1014,6 +1015,17 @@ def recovery_binding(mode, scope):
                  observer["user"], target["api_db_role"], target["worker_db_role"],
                  "127.0.0.1", scope["redis_port"], scope["redis_db"], scope["redis_prefix"], scope["redis_username"])
     return hashlib.sha256(json.dumps(addresses, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def evidence_binding(mode, scope):
+    if not PHASE6:
+        return None
+    keys = ("reference", "interval_seconds", "previous_worker_stopped", "redis_port", "redis_db", "redis_prefix",
+            "redis_username", "approved_repositories", "dependency_containers", "expected_workloads",
+            "retained_runtimes")
+    approved = {key: scope[key] for key in keys if key in scope}
+    return hashlib.sha256(json.dumps((approved, recovery_binding(mode, scope)), sort_keys=True,
+                                     separators=(",", ":")).encode("ascii")).hexdigest()
 
 
 def stopped_previous_worker_requested(mode, scope):
@@ -1155,13 +1167,13 @@ def collect(mode, gate, write):
     if CONSOLE and gate in ("dependency-health", "metadata-firewall", "effective-flags"):
         identity = scope_identity()
         scope = load_scope(identity, mode, "dependency-health")
-        binding = recovery_binding(mode, scope)
+        binding = evidence_binding(mode, scope)
         observer = {"dependency-health": lambda: console_dependency_health(scope),
                     "metadata-firewall": lambda: console_firewall(mode, scope),
                     "effective-flags": lambda: console_effective_flags(mode, scope)}[gate]
         first = observer()
         require(first == observer() and scope_identity() == identity and secure_json(scope_path()) == scope
-                and recovery_binding(mode, scope) == binding,
+                and evidence_binding(mode, scope) == binding,
                 "observation-scope-changed")
         if write:
             publish(evidence_directory(), evidence(gate, mode, identity, scope["reference"], int(time.time()), binding),
@@ -1175,7 +1187,7 @@ def collect(mode, gate, write):
     require(mode != "preflight", "drain-requires-deploy-or-rollback")
     identity = scope_identity()
     scope = load_scope(identity, mode, gate)
-    binding = recovery_binding(mode, scope)
+    binding = evidence_binding(mode, scope)
     observer = {"queue-drain": queue_counts, "database-outbox-drain": database_counts,
                 "recovery-drain": recovery_counts}[gate]
     if gate == "database-outbox-drain":
@@ -1188,7 +1200,7 @@ def collect(mode, gate, write):
     second = observer(scope)
     require(first == second, "unstable-drain-observation")
     require(scope_identity() == identity and load_scope(identity, mode, gate) == scope
-            and recovery_binding(mode, scope) == binding,
+            and evidence_binding(mode, scope) == binding,
             "observation-scope-changed")
     if write:
         publish(evidence_directory(), evidence(gate, mode, identity, scope["reference"], observed_at, binding),
@@ -1275,13 +1287,13 @@ def attest(mode, gate):
             and (gate != "submission-barrier" or mode != "preflight"), "operator-attestation-not-allowed")
     identity = scope_identity()
     scope = load_scope(identity, mode, gate)
-    binding = recovery_binding(mode, scope)
+    binding = evidence_binding(mode, scope)
     if gate == "submission-barrier":
         live_submission_barrier(mode, scope)
     token = f"approve {gate} {scope['reference']}"
     print("Confirm the independently reviewed evidence for this pinned gate. Type " + token, file=sys.stderr)
     require(input() == token and scope_identity() == identity and load_scope(identity, mode, gate) == scope
-            and recovery_binding(mode, scope) == binding,
+            and evidence_binding(mode, scope) == binding,
             "operator-attestation-not-confirmed")
     if gate == "submission-barrier":
         live_submission_barrier(mode, scope)
@@ -1292,13 +1304,13 @@ def attest(mode, gate):
 
 
 def recovery_scope(mode):
-    require(PHASE6 and mode in STOPPED_MODES and os.geteuid() == 0, "invalid-recovery-scope-query")
+    require(PHASE6 and mode in MODES and os.geteuid() == 0, "invalid-recovery-scope-query")
     identity = scope_identity()
     scope = load_scope(identity, mode, "dependency-health")
-    binding = recovery_binding(mode, scope)
+    binding = evidence_binding(mode, scope)
     postgres("")  # Validate the configured observer's actual primary and database, even for stored evidence.
     require(scope_identity() == identity and load_scope(identity, mode, "dependency-health") == scope
-            and recovery_binding(mode, scope) == binding, "observation-scope-changed")
+            and evidence_binding(mode, scope) == binding, "observation-scope-changed")
     return scope["reference"], binding
 
 

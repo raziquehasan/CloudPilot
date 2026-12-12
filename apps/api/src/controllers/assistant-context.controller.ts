@@ -47,7 +47,7 @@ assistantContextRouter.get("/context", requireAuth, async (req, res) => {
 
       const projects = !projectId ? await tx.project.findMany({
         where: { workspaceId }, orderBy: [{ updatedAt: "desc" }, { id: "desc" }], take: 12,
-        select: { id: true, name: true },
+        select: { id: true },
       }) : [];
       const latest = !projectId ? await tx.deployment.findFirst({
         where: { workspaceId }, orderBy: [{ createdAt: "desc" }, { id: "desc" }],
@@ -55,8 +55,8 @@ assistantContextRouter.get("/context", requireAuth, async (req, res) => {
       }) : null;
       const effectiveProjectId = projectId ?? latest?.projectId;
       const selectedDeploymentId = deploymentId ?? latest?.id;
-      const projectList = projects.map(({ id, name }) => ({
-        name: name.slice(0, 100), dashboardPath: `/dashboard/projects/${id}`,
+      const projectList = projects.map(({ id }) => ({
+        dashboardPath: `/dashboard/projects/${id}`,
       }));
       const alerts = includeEvidence ? await tx.alertIncident.findMany({
         where: {
@@ -84,7 +84,7 @@ assistantContextRouter.get("/context", requireAuth, async (req, res) => {
               runtimeInstances: {
                 take: 1, orderBy: { runtimeAttempt: "desc" },
                 select: {
-                  status: true, restartCount: true, exitCode: true,
+                  id: true, status: true, restartCount: true, exitCode: true,
                   healthStates: {
                     take: 1, orderBy: { generation: "desc" },
                     select: {
@@ -110,18 +110,19 @@ assistantContextRouter.get("/context", requireAuth, async (req, res) => {
       const logDeploymentId = selectedDeploymentId ?? (includeEvidence ? project.deployments[0]?.id : undefined);
       if (logDeploymentId) {
         const buildId = project.deployments[0]?.deploymentBuilds[0]?.id;
+        const runtimeId = project.deployments[0]?.runtimeInstances[0]?.id;
         const build = buildId ? await tx.$queryRaw<{ message: string }[]>`
           SELECT left(message, 768) AS message FROM public.deployment_build_logs
           WHERE "workspaceId" = ${workspaceId}::uuid AND "projectId" = ${effectiveProjectId}::uuid
             AND "deploymentId" = ${logDeploymentId}::uuid AND "buildId" = ${buildId}::uuid
           ORDER BY sequence DESC LIMIT 40
         ` : [];
-        const runtime = await tx.$queryRaw<{ message: string }[]>`
+        const runtime = runtimeId ? await tx.$queryRaw<{ message: string }[]>`
           SELECT left(message, 768) AS message FROM public.deployment_log_entries
           WHERE "workspaceId" = ${workspaceId}::uuid AND "projectId" = ${effectiveProjectId}::uuid
-            AND "deploymentId" = ${logDeploymentId}::uuid AND "runtimeInstanceId" IS NOT NULL
+            AND "deploymentId" = ${logDeploymentId}::uuid AND "runtimeInstanceId" = ${runtimeId}::uuid
           ORDER BY sequence DESC LIMIT 40
-        `;
+        ` : [];
         logs = { build: summarizeAssistantLogs(build), runtime: summarizeAssistantLogs(runtime) };
       }
       return {
@@ -133,11 +134,17 @@ assistantContextRouter.get("/context", requireAuth, async (req, res) => {
           projects: projectList,
           alerts,
           configuration: project.buildConfiguration,
-          deployments: project.deployments.map(({ id, deploymentBuilds, runtimeInstances, ...deployment }) => ({
-            ...deployment, buildStatus: deploymentBuilds[0]?.status ?? null,
-            runtime: runtimeInstances[0] ?? null,
-            logsPath: `/dashboard/logs?${new URLSearchParams({ project: effectiveProjectId, deployment: id })}`,
-          })),
+          deployments: project.deployments.map(({ id, deploymentBuilds, runtimeInstances, ...deployment }) => {
+            const runtime = runtimeInstances[0];
+            return {
+              ...deployment, buildStatus: deploymentBuilds[0]?.status ?? null,
+              runtime: runtime ? {
+                status: runtime.status, restartCount: runtime.restartCount, exitCode: runtime.exitCode,
+                healthStates: runtime.healthStates,
+              } : null,
+              logsPath: `/dashboard/logs?${new URLSearchParams({ project: effectiveProjectId, deployment: id })}`,
+            };
+          }),
           logs,
         },
       };
