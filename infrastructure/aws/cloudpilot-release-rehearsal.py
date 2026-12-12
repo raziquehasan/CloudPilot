@@ -73,12 +73,13 @@ def response(url, body=None, cookie=None, origin=None):
         return error
 
 
-def ready(root):
+def ready(root, worker_stopped=False):
     def healthy(url):
         with response(url) as result:
             return result.status == 200
 
-    assert all(prop(unit, "WorkingDirectory") == str(root) and prop(unit, "ActiveState") == "active"
+    assert all(prop(unit, "WorkingDirectory") == str(root)
+               and prop(unit, "ActiveState") == ("inactive" if worker_stopped and unit == UNITS[-1] else "active")
                for unit in UNITS)
     api, web = (8101, 3101) if CONSOLE and root == NEW else (8000, 3000)
     for url in (f"http://127.0.0.1:{api}/api/v1/health/ready", f"http://127.0.0.1:{web}/login"):
@@ -94,7 +95,10 @@ def ready(root):
         return ("CloudPilot worker startup completed" in journal
                 or "Worker maintenance supervision state" in journal)
 
-    eventually(worker_booted)
+    if worker_stopped:
+        assert prop(UNITS[-1], "MainPID") == "0"
+    else:
+        eventually(worker_booted)
     if PHASE6 and root == NEW:
         result = command("runuser", "-u", "www-data", "--", "curl", "-q", "--noproxy", "*", "--max-time", "3",
                          "--unix-socket", "/run/cloudpilot-hosting/edge.sock", "-s", "-o", "/dev/null",
@@ -103,7 +107,7 @@ def ready(root):
 
 
 def smoke(root, scratch):
-    ready(root)
+    ready(root, worker_stopped=PHASE6 and root == OLD and (STATE / "rollback-verified").is_file())
     console_target = CONSOLE and root == NEW
     api, web = (8101, 3101) if console_target else (8000, 3000)
     origin = "https://getcloudpilot.in" if console_target else "http://localhost:3100"
@@ -289,7 +293,7 @@ def runner(tool, mode, expected_failure, arguments=()):
                             sent.add(token)
                             continue
                     elif token == "OLD-HEALTH-VERIFIED":
-                        ready(OLD)
+                        ready(OLD, worker_stopped=PHASE6)
                     os.write(master, approval + b"\n")
                     sent.add(token)
         else:

@@ -151,6 +151,16 @@ bounded() {
             [[ $fault != live-submission-barrier ]]
             return
           fi
+          if [[ ${!#} == check-stopped-previous-worker ]]; then
+            [[ $fault != stopped-worker-unapproved && $fault != live-submission-barrier &&
+               $(property cloudpilot-worker.service ActiveState) == inactive &&
+               $(property cloudpilot-worker.service WorkingDirectory) == "$old" ]]
+            return
+          fi
+          if [[ ${!#} == check-candidate-worker-maintenance ]]; then
+            [[ $fault != candidate-worker-unsafe ]]
+            return
+          fi
           [[ ${!#} == recovery-scope ]] || return 1
           cat "$sandbox/approved-scope" ;;
       esac ;;
@@ -470,6 +480,34 @@ class ReleaseTests(unittest.TestCase):
         self.release("deploy", "live-submission-barrier", "live-submission-barrier")
         self.assertFalse((self.state / "interruption-started").exists())
 
+    def test_phase6_preserves_a_verified_stopped_previous_worker_through_cutover_and_rollback(self):
+        self.enable_phase6()
+        (self.root / f"{WORKER}.stopped").touch()
+        self.release("preflight", "stopped-worker-unapproved", "stopped-previous-worker")
+        self.release("preflight", "live-submission-barrier", "stopped-previous-worker")
+        self.release("preflight")
+        self.release("deploy")
+        log = self.root / "log"
+        self.assertNotIn(f"stop {WORKER}", log.read_text())
+        self.assertIn(f"start {WORKER}", log.read_text())
+        self.assertTrue((self.state / "previous-worker-stopped").is_file())
+        log.write_text("")
+        self.release("rollback")
+        self.assertIn(f"stop {WORKER}", log.read_text())
+        self.assertNotIn(f"start {WORKER}", log.read_text())
+        self.assert_restored()
+
+    def test_phase6_rejects_an_inactive_api_or_web_even_with_stopped_worker(self):
+        self.enable_phase6()
+        (self.root / f"{WORKER}.stopped").touch()
+        for unit in (API, WEB):
+            with self.subTest(unit=unit):
+                stopped = self.root / f"{unit}.stopped"
+                stopped.touch()
+                self.release("deploy", failure="previous-override-verification")
+                self.assertFalse((self.state / "interruption-started").exists())
+                stopped.unlink()
+
     def test_phase6_checks_nginx_before_interrupting_services(self):
         self.enable_phase6()
         self.release("deploy", "nginx", "workload-nginx-configuration")
@@ -511,7 +549,7 @@ class ReleaseTests(unittest.TestCase):
         for unit in (API, WEB, WORKER):
             self.assertTrue(self.override(unit).is_file())
             self.assertTrue(self.override(unit).samefile(self.previous_state / f"{unit}.conf"))
-            self.assertFalse((self.root / f"{unit}.stopped").exists())
+            self.assertEqual((self.root / f"{unit}.stopped").exists(), unit == WORKER)
 
     def test_phase6_upgrade_interrupted_deploy_resumes_and_rolls_back(self):
         self.enable_phase6_upgrade()
@@ -573,7 +611,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue((self.state / "rollback-verified").is_file())
         for unit in (API, WEB, WORKER):
             self.assertTrue(self.override(unit).samefile(self.previous_state / f"{unit}.conf"))
-            self.assertFalse((self.root / f"{unit}.stopped").exists())
+            self.assertEqual((self.root / f"{unit}.stopped").exists(), unit == WORKER)
         # The operational overlay is operator-owned and survives rollback.
         self.assertTrue(self.ops_env.is_file())
         self.assertIn("WORKLOAD_MULTI_TENANT_ENABLED=true", self.ops_env.read_text())
@@ -809,7 +847,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual((self.root / "unrelated.conf").read_text(), "# fixture\n")
         for unit in (API, WEB, WORKER):
             self.assertFalse(self.override(unit).exists())
-            self.assertFalse((self.root / f"{unit}.stopped").exists())
+            self.assertEqual((self.root / f"{unit}.stopped").exists(), self.phase6 and unit == WORKER)
             self.assertFalse((self.root / f"{unit}.loaded").exists())
 
     def test_legacy_rendering_reproduces_a_false_mismatch(self):

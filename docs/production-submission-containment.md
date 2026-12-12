@@ -1,6 +1,6 @@
 # CloudPilot production submission containment
 
-**NO-GO pending operator verification.** Control plane: `ip-172-31-8-205`. Isolated execution: `ip-172-31-14-213`. The approved starting application is `c2fd7324f4e83da878f03deefd2b4c7a1236d72d`, with admission open at epoch 15. The already prepared `7d827695eea478d797cf03b7492e323cea86db13` release includes PR #57. Package a fresh signed merge commit containing both PR #57 and this change.
+Use the existing control plane `ip-172-31-8-205` and isolated host `ip-172-31-14-213`. Record the live application and backend pins, current audited admission epoch and fence state from authenticated sources. Package a fresh signed merge commit from protected main that preserves the deployment reliability, containment and Persona changes.
 
 The closure sequence is **block ingress → close admission → drain accepted work → seal database, Redis and backend dispatch → activate**. The PostgreSQL triggers and Redis ACLs operate below both application pins. The isolated host applies the same HTTP policy in front of both backend images. An operator still supplies the three genuine Phase 6 attestations. Keep hosted containers running and preserve the existing host firewall, backend isolation configuration, workload edge, and operational overlays.
 
@@ -18,7 +18,7 @@ git merge-base --is-ancestor $base $commit
 $checkout = Join-Path $env:LOCALAPPDATA "CloudPilot-checkout-$commit"
 git worktree add --detach $checkout $commit
 $release = Join-Path $checkout 'infrastructure/aws/ConsoleRelease.ps1'
-$private = Join-Path $env:LOCALAPPDATA "CloudPilot-submission-$commit"
+$private = Join-Path $env:LOCALAPPDATA "CloudPilot-submission-$commit-$([guid]::NewGuid().ToString('N').Substring(0,12))"
 & $release -Action NewRecipient -PrivateDirectory $private
 & $release -Action Request -Ref main -Phase6Commit $commit -Certificate (Join-Path $private 'transport.pem')
 
@@ -35,9 +35,11 @@ $control = Read-Host 'Approved control-plane SSH alias'
 $isolated = Read-Host 'Approved isolated-host SSH alias'
 $archive = Join-Path $private 'signed-stage.tar.gz'
 tar.exe -czf $archive -C $stage .
+$bootstrap = Join-Path $checkout 'infrastructure/aws/cloudpilot-release-console-bundle.py'
+$digestFiles = @($archive, $bootstrap, (Join-Path $stage 'manifest.json'), (Join-Path $stage 'manifest.sig'))
+Get-FileHash -Algorithm SHA256 -LiteralPath $digestFiles | Format-List
 scp $archive "${control}:cloudpilot-$commit.tar.gz"
 scp $archive "${isolated}:cloudpilot-$commit.tar.gz"
-$bootstrap = Join-Path $checkout 'infrastructure/aws/cloudpilot-release-console-bundle.py'
 scp $bootstrap "${control}:cloudpilot-materialize-$commit.py"
 scp $bootstrap "${isolated}:cloudpilot-materialize-$commit.py"
 ```
@@ -56,6 +58,12 @@ read -rp 'Expected EC2 hostname: ' expected_host
 [[ $commit =~ ^[0-9a-f]{40}$ && $trusted_key_sha =~ ^[0-9a-f]{64}$ ]]
 [[ $expected_host == ip-172-31-8-205 || $expected_host == ip-172-31-14-213 ]]
 [[ $(hostname -s) == "$expected_host" ]]
+df -h "$HOME" /var/lib /usr/local
+read -rp 'Approved signed-stage archive SHA-256: ' archive_sha
+read -rp 'Approved materializer SHA-256: ' bootstrap_sha
+[[ $archive_sha =~ ^[0-9a-f]{64}$ && $bootstrap_sha =~ ^[0-9a-f]{64}$ ]]
+[[ $(sha256sum "$HOME/cloudpilot-$commit.tar.gz" | cut -d ' ' -f1) == "$archive_sha" ]]
+[[ $(sha256sum "$HOME/cloudpilot-materialize-$commit.py" | cut -d ' ' -f1) == "$bootstrap_sha" ]]
 tag="phase6-$commit"
 stage="/var/lib/cloudpilot-staging/$tag"
 app="/home/ubuntu/cloudpilot-releases/$commit"
@@ -84,9 +92,10 @@ On the **isolated host** build the backend before closure. Record the previous i
 
 ```bash
 [[ $(hostname -s) == ip-172-31-14-213 ]]
-sudo docker build --label "org.opencontainers.image.revision=$commit" \
+sudo docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$commit" \
   -f "$app/apps/isolated-backend/Dockerfile" -t "cloudpilot-isolated-backend:$commit" "$app"
 backend_image=$(sudo docker image inspect --format '{{.Id}}' "cloudpilot-isolated-backend:$commit")
+[[ $(sudo docker image inspect --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$backend_image") == "linux/amd64 $commit" ]]
 sudo docker run --rm --entrypoint python3 "$backend_image" --version
 ```
 
@@ -96,15 +105,17 @@ Prepare the installed Nginx service on the isolated host using the existing host
 
 ## Control plane during the maintenance window
 
-Prepare a verified database backup and execute a read-only restore rehearsal as in the Phase 6 runbook. Stage the approved `baseline.json`, `migration.json`, release env files and per-mode observer inputs. The baseline must identify the active unit directory and prior pin `c2fd7324f4e83da878f03deefd2b4c7a1236d72d`. The migration credentials remain private to the owner/migration service. Configure `api_db_role` and `worker_db_role` as `cloudpilot_api` and `cloudpilot_worker`. Pin the actual closed admission epoch in the migration input after closure.
+Require independently approved disk headroom for both verified releases, the backup and expansion during build or materialization. Prepare a verified database backup and execute a read-only restore rehearsal as in the Phase 6 runbook. Stage the approved `baseline.json`, `migration.json`, release env files and per-mode observer inputs. Verify the prior pin and working directory against all three systemd units. The migration credentials remain private to the owner/migration service. Configure `api_db_role` and `worker_db_role` as `cloudpilot_api` and `cloudpilot_worker`. Pin the actual closed admission epoch in the migration input after closure. Where containment is already installed, reconfirm the gates and dependency identities using the existing configuration and skip completed one-time installations.
 
 Inventory all upstream API and webhook listeners, systemd timers, cron, direct database and Redis credentials, and backend clients. Disable external timers and direct publishers during the window. Keep the existing dependency containers, workload routes and authenticated ingress configuration in your backup. Rotate any operator or legacy privileged secrets distributed to applications, including copies in previous release env files, and terminate the old sessions. Keep database ownership, the migration ledger, named maintenance operator, and read-only observers available throughout.
 
 ```bash
 [[ $(hostname -s) == ip-172-31-8-205 ]]
-old=c2fd7324f4e83da878f03deefd2b4c7a1236d72d
-previous=$(systemctl show cloudpilot-api.service -p WorkingDirectory --value)
-[[ "$previous" == "/home/ubuntu/cloudpilot-releases/$old" ]]
+read -rp 'Independently reviewed prior application commit: ' old
+[[ $old =~ ^[0-9a-f]{40}$ ]]
+for unit in cloudpilot-api.service cloudpilot-web.service cloudpilot-worker.service; do
+  [[ $(systemctl show "$unit" -p WorkingDirectory --value) == "/home/ubuntu/cloudpilot-releases/$old" ]]
+done
 sudo install -d -o root -g root -m 0755 /var/lib/cloudpilot-submission
 sudo install -o root -g root -m 0644 "$tool/submission-ingress.nginx.inc" /etc/nginx/cloudpilot/submission-ingress.inc
 read -rp 'Verified real control-plane HTTPS vhost file: ' vhost
@@ -132,10 +143,19 @@ transition() {
 SELECT public.cloudpilot_set_maintenance(:'open'::boolean, :'epoch'::bigint, :'request'::uuid, :'ref');
 SQL
 }
-close_request=$(cat /proc/sys/kernel/random/uuid)
-printf '%s\n' "$close_request" | sudo tee "$stage/close-request" >/dev/null
-epoch=$(transition false 15 "$close_request")
-[[ $epoch == 16 ]]
+read -rp 'Independently approved observed admission epoch: ' observed_epoch
+[[ $observed_epoch =~ ^[0-9]+$ ]]
+state=$(owner_psql -qAt -c "SELECT open::text || ':' || epoch FROM public.maintenance_admission WHERE singleton;")
+case "$state" in
+  "true:$observed_epoch")
+    close_request=$(cat /proc/sys/kernel/random/uuid)
+    printf '%s\n' "$close_request" | sudo tee "$stage/close-request" >/dev/null
+    epoch=$(transition false "$observed_epoch" "$close_request")
+    [[ $epoch == "$((observed_epoch + 1))" ]] ;;
+  "false:$observed_epoch")
+    epoch=$observed_epoch ;;
+  *) printf '%s\n' 'Admission does not match the approved observation' >&2; exit 1 ;;
+esac
 owner_psql -f "$tool/submission-database-roles.sql" -f "$tool/submission-database-fence.sql"
 owner_psql -v observer="$db_observer" <<'SQL'
 GRANT SELECT ON public.maintenance_admission, public.maintenance_admission_audit, public.submission_fence TO :"observer";
@@ -256,13 +276,14 @@ Use private curl configuration files for both scoped Bearer credentials and comp
 
 ## Control-plane release and CDN publication
 
-Start the prior release on the new credentials while both fences are sealed. Confirm local readiness, healthy hosted routes, and normal read-only access to the isolated backend. A worker that includes the sealed-maintenance lifecycle observes the database fence directly: while `submission_fence.sealed` is true it keeps queue consumers and fenced producers stopped, publishes unavailable heartbeats, and resumes them automatically after the fence is unsealed. It must not be described as processing queue work during the sealed window. Before starting a worker build that relies on this observation, re-apply the newly materialized release toolkit `submission-database-fence.sql` once as the owner (not the previously installed toolkit copy, which predates the grant) so the scoped `cloudpilot_worker` role holds the read-only `SELECT` grant on `maintenance_admission` and `submission_fence`; without it the worker fails closed into maintenance mode.
+Keep the prior API and Web running on the scoped credentials. If the prior Worker predates sealed-maintenance supervision, drain accepted work and stop it before sealing Redis. Keep it stopped throughout the sealed cutover. For this transition, independently approve `"previous_worker_stopped": true` in each fresh preflight and deploy observer scope. The verifier checks the old pin, unit identity, inactive state, cgroup and dedicated UID, along with the live database, Redis, ingress and backend fences. A previously running Worker that already supports sealed maintenance can use the existing running-unit path.
+
+Before starting the candidate, confirm the scoped `cloudpilot_worker` role can read `maintenance_admission` and `submission_fence`. Install the verified release toolkit's `submission-database-fence.sql` as the owner if the grant is missing. The candidate observes the sealed database fence, suppresses consumers and fenced producers, and publishes unavailable heartbeats until the fence is unsealed. For a cutover from a stopped Worker, deploy and resume require the candidate invocation's journal to confirm it observed the sealed fence and entered maintenance.
 
 ```bash
 [[ $(hostname -s) == ip-172-31-8-205 ]]
-sudo systemctl start cloudpilot-worker.service cloudpilot-api.service
 curl -fsS http://127.0.0.1:8101/api/v1/health/ready >/dev/null
-sudo systemctl is-active cloudpilot-worker.service cloudpilot-api.service cloudpilot-web.service
+sudo systemctl is-active cloudpilot-api.service cloudpilot-web.service
 
 observer="/etc/cloudpilot/release-$tag-observers.json"
 scope() {
@@ -289,6 +310,10 @@ collect() {
   fi
 }
 scope preflight
+# Required when the independently approved observer scope covers a stopped prior Worker.
+if [[ $(systemctl show --property=ActiveState --value cloudpilot-worker.service) == inactive ]]; then
+  sudo python3 -I "$tool/cloudpilot-release-evidence.py" --phase6 "$commit" preflight check-stopped-previous-worker
+fi
 collect preflight
 sudo "$tool/cloudpilot-release.sh" --phase6 "$commit" preflight
 scope deploy
@@ -300,19 +325,19 @@ If the sealed observers find late work, keep ingress and admission closed. Revie
 
 ### Rolling back while sealed
 
-A worker built before the sealed-maintenance lifecycle has no fence observation: started against sealed Redis ACLs it retries forbidden queue commands without bound. The official runner always starts `cloudpilot-worker.service`, so a rollback executed while Redis remains sealed would recreate the denial storm. Use the authorized drain transition instead — it is the same fail-closed posture the runner already verifies:
+Run the official rollback with both fences sealed. The runner restores the prior configuration and starts API and Web. It verifies the restored Worker remains stopped and verifies the barrier before recording rollback success.
 
-1. On the control plane, restore scoped queue privileges and unseal the database fence while admission stays CLOSED at its current epoch. Public submission remains closed (ingress and dispatch stay sealed; the admission guard still rejects new work and permits only continuation).
+If accepted work must settle after rollback, obtain separate approval for drain mode. Keep public ingress and admission closed at the existing epoch. Confirm the isolated backend pin and its drain permissions before allowing continuation. Restore scoped Redis ACLs and unseal the database fence before starting the restored Worker.
 
 ```bash
 [[ $(hostname -s) == ip-172-31-8-205 ]]
 sudo python3 -I "$tool/cloudpilot-submission-redis.py" apply open /etc/cloudpilot/submission-redis.json
 owner_psql -v epoch="$epoch" -v sealed=false -f "$tool/submission-database-seal.sql"
+sudo systemctl start cloudpilot-worker.service
+sudo systemctl is-active cloudpilot-worker.service
 ```
 
-2. Run the official runner rollback/resume against the previous pin. The previous worker operates normally in drain mode and settles accepted continuation work.
-3. After rollback verification, deploy the new worker release. Only a worker with the sealed-maintenance lifecycle may be running when the fences are re-sealed; re-sealing with the old worker still running recreates the storm, so reseal only after the new worker is active (or keep the worker unit stopped until then).
-4. To return to sealed maintenance, reseal in the documented order and confirm the worker reports `phase: maintenance` in its supervision log while heartbeats stay unavailable.
+To return to sealed maintenance, verify the fresh drain, stop a Worker that predates sealed-maintenance supervision, then reseal in the documented order. Obtain fresh scope approvals and evidence before resuming release operations.
 
 The operator prepares each approved observer file under the indicated name using the [Phase 6 evidence contract](phase-6-workload-release.md). Refresh it after Redis container replacement, on mode changes, and if any approved host or workload observation changes. The runner enforces the 900-second release and 120-second drain lifetimes. If evidence expires, refresh it under the same independently approved scope. Resolve any timeout or scope mismatch before continuing. For an interrupted verified activation use `scope resume; collect resume` and the runner's `resume` action. Follow the signed migration-recovery procedure for an uncertain migration.
 
@@ -375,6 +400,10 @@ SQL
 ```
 
 On the isolated host, run `sudo docker inspect --type container --format '{{.Id}} {{.Image}} {{.State.Status}} {{json .Config.Labels}} {{json .NetworkSettings.Ports}}' "$verified_container_id"` using the verified DB result. Compare the immutable image, scoped labels and actual private binding. From Windows use `curl.exe --fail --silent --show-error --dump-header - "https://$verifiedPortfolioHostname/"` and verify deployment-specific content. Save the reviewed identities, health, and URL evidence privately.
+
+For backend and live-log acceptance, reapprove `raziquehasan/cloudpilot-demo-app` at commit `a85719391e8c754a9e999475055c87b47f12d0a9`. Its application root is the repository root. The root Dockerfile copies the package and server directly, uses Node 22, runs as `node`, and starts `node server.js` on port 3000. It sets `PORT=3000` and `NODE_ENV=production` and requires no additional environment variables. Use the normal dashboard workflow and watch new build and runtime lines while the deployment is active. Reconnect and verify cursor replay, tenant scoping and credential redaction. Independently approve exact repository and commit pairs for frontend-only, full-stack and the actual portfolio. For each pair verify the application root, listener, build and start commands, public content marker and required environment before submission.
+
+During the signed cutover keep feature policies as required by the release gates. Evaluate monitoring, health polling and manual recovery in separate approved activation steps with an isolated test deployment. Confirm data freshness and correct unavailable states for the platform and per-deployment views. Require a recorded health event, one authorized bounded manual recovery, and a separate reviewed automatic recovery test before endorsing automatic recovery for production.
 
 ## Rollback
 
