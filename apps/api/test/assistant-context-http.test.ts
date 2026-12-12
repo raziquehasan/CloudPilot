@@ -59,6 +59,10 @@ test("assistant context HTTP route revalidates session, workspace membership, an
             : null,
       },
       project: {
+        findMany: async ({ where }: { where: { workspaceId: string } }) => {
+          assert.equal(where.workspaceId, workspaceId);
+          return [{ id: projectId, name: "Portfolio" }];
+        },
         findFirst: async ({ where, select }: {
           where: { id: string; workspaceId: string };
           select: { deployments: { where?: { id: string } } };
@@ -68,7 +72,7 @@ test("assistant context HTTP route revalidates session, workspace membership, an
           const deployments = selected
             ? selected === deploymentId && selectedDeploymentId === deploymentId
               ? [{
-                  status: "FAILED",
+                  id: deploymentId, status: "FAILED",
                   environment: "production",
                   createdAt: new Date("2026-11-30T12:00:00.000Z"),
                   failureCode: "BUILD_FAILED",
@@ -82,6 +86,19 @@ test("assistant context HTTP route revalidates session, workspace membership, an
             buildConfiguration: { applicationPort: 8080, buildTimeoutSeconds: 300 },
             deployments,
           };
+        },
+      },
+      deployment: {
+        findFirst: async ({ where }: { where: { workspaceId: string } }) => {
+          assert.equal(where.workspaceId, workspaceId);
+          return { id: deploymentId, projectId };
+        },
+      },
+      alertIncident: {
+        findMany: async ({ where }: { where: { workspaceId: string; scope: string } }) => {
+          assert.equal(where.workspaceId, workspaceId);
+          assert.equal(where.scope, "WORKSPACE");
+          return [{ severity: "WARNING", state: "ACTIVE", occurrenceCount: 2 }];
         },
       },
       $queryRaw: async () => {
@@ -146,6 +163,16 @@ test("assistant context HTTP route revalidates session, workspace membership, an
   assert.doesNotMatch(JSON.stringify(body), /private-fixture-secret/);
   assert.deepEqual(body.data.evidence.logs, { build: { linesExamined: 1, signals: { access_denied: 1 } }, runtime: { linesExamined: 1, signals: { access_denied: 1 } } });
   assert.equal(logQueryCount, 2);
+
+  const latest = await get(`workspaceId=${workspaceId}&includeEvidence=true`);
+  assert.equal(latest.status, 200);
+  const { data: { evidence } } = await latest.json();
+  assert.equal(evidence.scope, "latest deployment in active workspace");
+  assert.equal(evidence.projects[0].name, "Portfolio");
+  assert.equal(evidence.deployments[0].failureCode, "BUILD_FAILED");
+  assert.equal(evidence.deployments[0].logsPath, `/dashboard/logs?project=${projectId}&deployment=${deploymentId}`);
+  assert.deepEqual(evidence.logs, body.data.evidence.logs);
+  assert.deepEqual(evidence.alerts, [{ severity: "WARNING", state: "ACTIVE", occurrenceCount: 2 }]);
 
   databaseUnavailable = true;
   const unavailable = await get(selection);
