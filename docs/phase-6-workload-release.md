@@ -162,6 +162,8 @@ pg_restore --exit-on-error --single-transaction --dbname="service=$DISPOSABLE_RE
 
 Close maintenance admission using the existing approved operator function. Pin its resulting epoch in `migration.json`. Phase 6 preflight verifies that the actual migration role can exercise ownership of `github_installations` and has the schema, ledger, and foreign-key privileges needed for the migration. Resolve an ownership refusal with the database owner before cutover. Allow existing trusted runtime containers to stay running only if their verified runtime IDs appear in the `retained_runtimes` observer scope. The Phase 6 database observer checks the running DB cohort against that list, checks expected total counts for the four workload tables, and requires empty active leases and durable dispatch. Preserve containers and leave queue producers blocked during the release. Set up the same observer files and scope as the existing console, using `/etc/cloudpilot/release-$tag-observers.json`, `/etc/cloudpilot/release-$tag-observer.pg_service.conf`, and `/etc/cloudpilot/release-$tag-observer.pgpass`. Use one independently approved reference per phase and retain the prior evidence before populating an empty evidence directory for the next phase. [Existing observer and gate setup](production-console.md)
 
+Generate all Phase 6 evidence with the candidate toolkit. Each record carries the approved scope digest in `dependency_binding`, including preflight and deploy. If the scope or the stopped-Worker decision changes, retain the previous evidence and collect a fresh set under the new approval.
+
 ```bash
 export tool PHASE6_COMMIT
 release_evidence() {

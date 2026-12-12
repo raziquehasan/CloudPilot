@@ -73,12 +73,13 @@ def response(url, body=None, cookie=None, origin=None):
         return error
 
 
-def ready(root):
+def ready(root, worker_stopped=False):
     def healthy(url):
         with response(url) as result:
             return result.status == 200
 
-    assert all(prop(unit, "WorkingDirectory") == str(root) and prop(unit, "ActiveState") == "active"
+    assert all(prop(unit, "WorkingDirectory") == str(root)
+               and prop(unit, "ActiveState") == ("inactive" if worker_stopped and unit == UNITS[-1] else "active")
                for unit in UNITS)
     api, web = (8101, 3101) if CONSOLE and root == NEW else (8000, 3000)
     for url in (f"http://127.0.0.1:{api}/api/v1/health/ready", f"http://127.0.0.1:{web}/login"):
@@ -94,7 +95,10 @@ def ready(root):
         return ("CloudPilot worker startup completed" in journal
                 or "Worker maintenance supervision state" in journal)
 
-    eventually(worker_booted)
+    if worker_stopped:
+        assert prop(UNITS[-1], "MainPID") == "0"
+    else:
+        eventually(worker_booted)
     if PHASE6 and root == NEW:
         result = command("runuser", "-u", "www-data", "--", "curl", "-q", "--noproxy", "*", "--max-time", "3",
                          "--unix-socket", "/run/cloudpilot-hosting/edge.sock", "-s", "-o", "/dev/null",
@@ -103,7 +107,7 @@ def ready(root):
 
 
 def smoke(root, scratch):
-    ready(root)
+    ready(root, worker_stopped=PHASE6 and root == OLD and (STATE / "rollback-verified").is_file())
     console_target = CONSOLE and root == NEW
     api, web = (8101, 3101) if console_target else (8000, 3000)
     origin = "https://getcloudpilot.in" if console_target else "http://localhost:3100"
@@ -199,10 +203,26 @@ def fresh_evidence(mode, tool, scratch):
                                           for kind, name in (("postgres", "release-fixture-pg"), ("redis", "release-fixture-redis"))}
     if PHASE6:
         scope["retained_runtimes"] = []
+    if os.environ.get("CLOUDPILOT_REHEARSAL_SCENARIO") == "stopped-worker":
+        assert psql("fixture_observer", "fixture-observer",
+                    "SELECT NOT open AND sealed FROM public.maintenance_admission CROSS JOIN public.submission_fence"
+                    ).stdout.strip() == "t"
+        assert psql("fixture_observer", "fixture-observer", """
+SELECT count(*) FROM pg_trigger
+WHERE tgenabled = 'A' AND tgfoid IN ('public.cloudpilot_guard_submission()'::regprocedure,
+                                     'public.cloudpilot_require_unsealed()'::regprocedure)
+""").stdout.strip() == "16"
+        denial = command("redis-cli", "-p", "56379", "--user", "fixture_admin",
+                         "ACL", "DRYRUN", "fixture_app", "LPUSH", "rehearsal:diagnostic:wait", "fixture",
+                         env={"REDISCLI_AUTH": "fixture-redis-admin"})
+        assert "no permissions" in denial.stdout.lower() and "OK" not in denial.stdout
+        if mode in {"preflight", "deploy"}:
+            assert prop(UNITS[-1], "ActiveState") == "inactive" and prop(UNITS[-1], "MainPID") == "0"
+            scope["previous_worker_stopped"] = True
     scope_path = obs.scope_path()
     scope_path.write_text(json.dumps(scope))
     scope_path.chmod(0o600)
-    binding = obs.recovery_binding(mode, scope)
+    binding = obs.evidence_binding(mode, scope)
 
     def publish(gate):
         obs.publish(directory, obs.evidence(gate, mode, identity, ref, int(time.time()), binding), identity, binding)
@@ -289,7 +309,7 @@ def runner(tool, mode, expected_failure, arguments=()):
                             sent.add(token)
                             continue
                     elif token == "OLD-HEALTH-VERIFIED":
-                        ready(OLD)
+                        ready(OLD, worker_stopped=PHASE6)
                     os.write(master, approval + b"\n")
                     sent.add(token)
         else:
@@ -336,6 +356,7 @@ if __name__ == "__main__":
                    "deploy-trust-rotation": "deploy/migration-apply",
                    "deploy-startup-failure": "deploy/start cloudpilot-api.service",
                    "deploy-interrupted-cutover": "deploy/confirm-new-runtime",
+                   "deploy-stopped-worker": "deploy/confirm-new-runtime",
                    "deploy-gateway-failure": "deploy/workload-gateway",
                    "deploy-nginx-failure": "deploy/workload-nginx-configuration",
                    "rollback-migration-failure": "rollback/rollback-migration-state"}.get(action)

@@ -1907,6 +1907,45 @@ function validateWorkerConfiguration(): void {
 // idempotent and serialized by the supervisor.
 // ==================================================
 
+// The workload edge gateway is maintenance-safe infrastructure: it
+// binds the private unix socket and answers the release healthcheck,
+// but every proxied request still requires a freshly verified hosting
+// peer. While the submission fence is sealed the isolated backend is
+// unreachable, so requests fail closed; the socket itself must stay
+// available so sealed deploys can verify the edge. Reconciliation —
+// which writes route state — remains active-phase only.
+async function ensureHostingGateway(): Promise<void> {
+  if (hostingGateway || shuttingDown) {
+    return;
+  }
+
+  const hostingConfig = readHostingConfig(process.env);
+  if (!hostingConfig) {
+    return;
+  }
+
+  const hostingExecutor = runtimeExecutor &&
+    typeof runtimeExecutor.inspectHostingPeer === "function"
+    ? runtimeExecutor
+    : null;
+  if (!hostingExecutor) {
+    return;
+  }
+
+  hostingGateway = await startHostingGateway(hostingConfig, hostingExecutor);
+}
+
+async function startMaintenanceEdge(): Promise<void> {
+  try {
+    await ensureHostingGateway();
+  } catch (error) {
+    workerLogger.warn(
+      { workerId, ...sanitizedError(error) },
+      "Hosting edge gateway could not start in maintenance mode",
+    );
+  }
+}
+
 async function suspendWorkers(reason: string): Promise<void> {
   producersActive = false;
   startupCompleted = false;
@@ -1935,12 +1974,6 @@ async function suspendWorkers(reason: string): Promise<void> {
     const monitor = healthMonitor;
     healthMonitor = null;
     await shutdownStep("stop-health-monitor", () => monitor.stop());
-  }
-
-  if (hostingGateway) {
-    hostingGateway.close();
-    hostingGateway.closeAllConnections();
-    hostingGateway = null;
   }
 
   if (hostingTask) {
@@ -1972,6 +2005,8 @@ async function suspendWorkers(reason: string): Promise<void> {
       runtimeLogManager.stopAll(),
     );
   }
+
+  await startMaintenanceEdge();
 
   await refreshHeartbeats().catch(() => {});
 
@@ -2107,7 +2142,10 @@ async function activateWorkers(): Promise<void> {
           !workerEnv.BUILD_TRUSTED_REPOSITORIES.some(value => value.toLowerCase() === repository))) {
         throw new Error("Public hosting requires an approved trusted runtime and build policy");
       }
-      hostingGateway = await startHostingGateway(hostingConfig, hostingExecutor);
+      // The edge may already be bound from maintenance mode;
+      // ensureHostingGateway is idempotent and the policy
+      // checks above still gate activation.
+      await ensureHostingGateway();
       const hostExecutor = hostingExecutor;
       const signal = workerSignal();
       hostingTask = (async () => {
@@ -2392,6 +2430,12 @@ async function start(): Promise<void> {
 
     signal: shutdownController.signal,
   });
+
+  // The edge socket must exist before the first supervision
+  // decision: a worker that boots straight into sealed
+  // maintenance still has to answer the release gateway
+  // healthcheck. Requests remain peer-verified per call.
+  await startMaintenanceEdge();
 
   maintenanceObserverTask = supervisor.run();
 }

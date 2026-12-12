@@ -19,6 +19,53 @@ GATE = "queue-drain"
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_approved_stopped_worker_requires_an_empty_identity_and_live_barrier(self):
+        properties = {
+            "LoadState": "loaded", "ActiveState": "inactive", "SubState": "dead", "Result": "success",
+            "MainPID": "0", "ControlPID": "0", "NeedDaemonReload": "no", "ControlGroup": "",
+            "User": "cloudpilot-worker", "Group": "cloudpilot-worker", "WorkingDirectory": collector.OLD_ROOT,
+        }
+        scope = {"previous_worker_stopped": True}
+        with (patch.object(collector, "PHASE6", True),
+              patch.object(collector, "unit_property", side_effect=lambda _, key: properties[key]),
+              patch.object(Path, "exists", return_value=False),
+              patch.object(collector, "run", side_effect=lambda command: "1002" if command[0] == "id" else "0\n1001") as run,
+              patch.object(collector, "live_submission_barrier") as barrier):
+            collector.verify_stopped_previous_worker("preflight", scope)
+            barrier.assert_called_once_with("preflight", scope)
+            for key, value in (("ActiveState", "failed"), ("MainPID", "9"), ("ControlPID", "9"),
+                               ("User", "ubuntu"), ("WorkingDirectory", "/wrong"), ("ControlGroup", "/")):
+                with self.subTest(key=key), patch.dict(properties, {key: value}), self.assertRaises(collector.Refusal):
+                    collector.verify_stopped_previous_worker("deploy", scope)
+            with self.assertRaisesRegex(collector.Refusal, "not-approved"):
+                collector.verify_stopped_previous_worker("deploy", {})
+            with patch.dict(properties, {"ActiveState": "failed", "SubState": "failed", "Result": "exit-code"}):
+                collector.verify_stopped_previous_worker("rollback", {})
+                with self.assertRaisesRegex(collector.Refusal, "worker-state"):
+                    collector.verify_stopped_previous_worker("deploy", scope)
+            run.side_effect = ["1002", "0\n1002"]
+            with self.assertRaisesRegex(collector.Refusal, "worker-process"):
+                collector.verify_stopped_previous_worker("deploy", scope)
+            barrier.side_effect = collector.Refusal("database-submission-fence-unverified")
+            run.side_effect = ["1002", "0"]
+            with self.assertRaisesRegex(collector.Refusal, "database-submission-fence-unverified"):
+                collector.verify_stopped_previous_worker("deploy", scope)
+            with (patch.object(Path, "exists", return_value=True),
+                  patch.object(Path, "read_text", return_value="populated 1\nfrozen 0\n"),
+                  self.assertRaisesRegex(collector.Refusal, "worker-cgroup")):
+                collector.verify_stopped_previous_worker("rollback", {})
+
+    def test_candidate_worker_reports_the_observed_sealed_state(self):
+        properties = {"InvocationID": "a" * 32, "WorkingDirectory": collector.NEW_ROOT, "ActiveState": "active"}
+        entry = {"msg": "Worker maintenance supervision state", "phase": "maintenance",
+                 "observed": True, "sealed": True, "redisDenied": False}
+        with (patch.object(collector, "unit_property", side_effect=lambda _, key: properties[key]),
+              patch.object(collector, "run", side_effect=lambda *_: json.dumps(entry))):
+            collector.verify_candidate_worker_maintenance()
+            for key, value in (("phase", "normal"), ("observed", False), ("sealed", False), ("redisDenied", True)):
+                with self.subTest(key=key), patch.dict(entry, {key: value}), self.assertRaises(collector.Refusal):
+                    collector.verify_candidate_worker_maintenance()
+
     def test_durable_dispatch_requires_all_tables_closed_and_settled(self):
         empty = {"closed_admission": 1, "unsettled_intents": 0, "scheduled_dispatch": 0}
         with patch.object(collector, "postgres", side_effect=[{"durable_tables": 3}, empty]):
@@ -37,7 +84,21 @@ class EvidenceTests(unittest.TestCase):
                                side_effect=collector.Refusal("fixture verification reached")) as verify,
                   self.assertRaisesRegex(collector.Refusal, "fixture verification reached")):
                 collector.firewall_check(mode)
-            verify.assert_called_once_with(allow_stopped=mode in {"recover-migration", "resume", "rollback"})
+            verify.assert_called_once_with(allow_stopped=mode in {"recover-migration", "resume", "rollback"},
+                                           stopped_worker=False)
+
+    def test_phase6_preflight_and_deploy_evidence_bind_the_approved_observation(self):
+        scope = {"reference": "fixture", "previous_worker_stopped": True,
+                 "expected_workloads": {"deployments": 0}, "redis_auth": "fixture-secret"}
+        with patch.object(collector, "PHASE6", True):
+            for mode in ("preflight", "deploy"):
+                binding = collector.evidence_binding(mode, scope)
+                record = collector.evidence(GATE, mode, IDENTITY, "fixture", NOW, binding)
+                self.assertEqual(collector.evidence_binding(mode, dict(scope, redis_auth="rotated")), binding)
+                for change in ({"previous_worker_stopped": False}, {"expected_workloads": {"deployments": 1}}):
+                    with self.assertRaisesRegex(collector.Refusal, "conflicting-evidence"):
+                        collector.validate_record(record, GATE, mode, IDENTITY, NOW,
+                                                  collector.evidence_binding(mode, dict(scope, **change)))
 
     def record(self):
         return collector.evidence(GATE, MODE, IDENTITY, "review-1", NOW)

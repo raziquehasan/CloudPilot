@@ -22,6 +22,7 @@ stop_order=(cloudpilot-web.service cloudpilot-api.service cloudpilot-worker.serv
 start_order=(cloudpilot-api.service cloudpilot-web.service cloudpilot-worker.service)
 step=initialization
 transaction=no
+previous_worker_stopped=no
 approved_recovery_scope=
 release_trust=
 rotation_digest=
@@ -103,7 +104,7 @@ check_evidence() {
   esac
   step="evidence-$phase-directory"
   [[ -d $directory && ! -L $directory && $(stat -c "%u:%a" "$directory") == 0:700 ]] || fail
-  if [[ $phase6 == yes && $mode =~ ^(recover-migration|resume|rollback)$ ]]; then
+  if [[ $phase6 == yes ]]; then
     step='evidence-recovery-scope'
     scope=$(bounded 45s python3 -I "$toolkit/cloudpilot-release-evidence.py" --phase6 "$new_sha" "$mode" recovery-scope) || fail
     [[ $scope =~ ^([A-Za-z0-9][A-Za-z0-9._-]{0,127})\ ([a-f0-9]{64})$ ]] || fail
@@ -166,6 +167,33 @@ check_submission_barrier() {
     step='live-submission-barrier'
     bounded 55s python3 -I "$toolkit/cloudpilot-release-evidence.py" \
       --phase6 "$new_sha" "$mode" check-submission-barrier >/dev/null || fail
+  fi
+}
+
+check_stopped_previous_worker() {
+  step='stopped-previous-worker'
+  bounded 55s python3 -I "$toolkit/cloudpilot-release-evidence.py" \
+    --phase6 "$new_sha" "$mode" check-stopped-previous-worker >/dev/null || fail
+}
+
+verify_previous_unit() {
+  if [[ $1 == cloudpilot-worker.service && ${previous_worker_stopped:-no} == yes ]]; then
+    check_stopped_previous_worker
+  else
+    live_unit "$1" "$old" || fail
+  fi
+}
+
+check_candidate_worker_maintenance() {
+  if [[ ${previous_worker_stopped:-no} == yes ]]; then
+    step='candidate-worker-maintenance'
+    local attempt
+    for ((attempt=1; attempt<=8; attempt++)); do
+      if bounded 10s python3 -I "$toolkit/cloudpilot-release-evidence.py" --phase6 "$new_sha" \
+        "$mode" check-candidate-worker-maintenance >/dev/null; then return 0; fi
+      if (( attempt < 8 )); then sleep 2; fi
+    done
+    fail
   fi
 }
 
@@ -433,6 +461,14 @@ input_fingerprints() {
   done
 }
 
+transaction_input_fingerprints() {
+  input_fingerprints || return 1
+  if [[ -e $state/previous-worker-stopped || -L $state/previous-worker-stopped ]]; then
+    private_input "$state/previous-worker-stopped" || return 1
+    sha256sum -- "$state/previous-worker-stopped" || return 1
+  fi
+}
+
 verify_artifacts() {
   local digest origin
   local -a profile=() config_profile=()
@@ -695,6 +731,10 @@ stop_units() {
     step="stop $unit"
     group=$(property "$unit" ControlGroup)
     status=$(property "$unit" ActiveState)
+    if [[ $mode == deploy && $unit == cloudpilot-worker.service && ${previous_worker_stopped:-no} == yes ]]; then
+      check_stopped_previous_worker
+      continue
+    fi
     if [[ $mode == rollback ]]; then
       case $status in
         inactive|failed)
@@ -738,6 +778,10 @@ start_units() {
   for unit in "${start_order[@]}"; do
     step="start $unit"
     dependencies_unchanged || fail
+    if [[ $phase6 == yes && $root == "$old" && $unit == cloudpilot-worker.service ]]; then
+      check_stopped_previous_worker
+      continue
+    fi
     [[ $(property "$unit" ActiveState) =~ ^(inactive|failed)$ ]] || fail
     bounded 150s systemctl --job-mode=fail start "$unit" >/dev/null
     live_unit "$unit" "$root" || fail
@@ -763,7 +807,11 @@ start_units() {
 
   for unit in "${units[@]}"; do
     step="start-postconditions-live $unit"
-    live_unit "$unit" "$root" || fail
+    if [[ $phase6 == yes && $root == "$old" && $unit == cloudpilot-worker.service ]]; then
+      check_stopped_previous_worker
+    else
+      live_unit "$unit" "$root" || fail
+    fi
   done
   if [[ $phase6 == yes && $root == "$new" ]]; then verify_hosting_gateway; fi
 }
@@ -961,7 +1009,14 @@ check_state() {
        $(stat -c '%u:%a' "$state/$expected") == 0:600 ]] || fail
   done
   [[ $(<"$state/prepared") == "$release_tag-fingerprint-v2" ]] || fail
-  input_fingerprints | cmp -s - "$state/inputs.sha256" || fail
+  previous_worker_stopped=no
+  if [[ -e $state/previous-worker-stopped || -L $state/previous-worker-stopped ]]; then
+    [[ $phase6 == yes ]] || fail
+    private_input "$state/previous-worker-stopped" || fail
+    [[ $(<"$state/previous-worker-stopped") == "$old_sha" ]] || fail
+    previous_worker_stopped=yes
+  fi
+  transaction_input_fingerprints | cmp -s - "$state/inputs.sha256" || fail
   for unit in "${units[@]}"; do
     path=$(override "$unit")
     expected=$(dropin_record "$unit")
@@ -1223,16 +1278,19 @@ elif [[ $mode != rollback && $mode != resume ]]; then
     migration baseline || fail
   fi
   step='previous-override-verification'
+  if [[ $phase6 == yes && $(property cloudpilot-worker.service ActiveState) == inactive ]]; then
+    previous_worker_stopped=yes
+  fi
   for unit in "${units[@]}"; do
     path=$(override "$unit")
     safe_override_dir "${path%/*}" || fail
     if [[ -e $path || -L $path ]]; then
       approved_previous_override "$unit" "$path" || fail
     fi
-    live_unit "$unit" "$old" || fail
+    verify_previous_unit "$unit"
   done
   if [[ $mode == preflight ]]; then
-    printf 'Local release and running-unit checks passed. Maintenance drain and activation remain pending.\n'
+    printf 'Local release and previous-unit checks passed. Maintenance drain and activation remain pending.\n'
     exit 0
   fi
 
@@ -1241,7 +1299,7 @@ elif [[ $mode != rollback && $mode != resume ]]; then
   ask "DEPLOY-$release_tag" 'Confirm production interruption, verified backup, migration, and recorded dependency risk acceptance.'
   step=drain-systemd-jobs
   wait_for_idle_systemd || fail
-  for unit in "${units[@]}"; do live_unit "$unit" "$old" || fail; done
+  for unit in "${units[@]}"; do verify_previous_unit "$unit"; done
   check_stage
 
   check_evidence release
@@ -1260,7 +1318,10 @@ elif [[ $mode != rollback && $mode != resume ]]; then
   step=record-prepared
   printf '%s\n' "$docker_invocation" >"$state/docker-invocation"
   printf '%s\n' "$firewall_invocation" >"$state/firewall-invocation"
-  input_fingerprints >"$state/inputs.sha256"
+  if [[ ${previous_worker_stopped:-no} == yes ]]; then
+    printf '%s\n' "$old_sha" >"$state/previous-worker-stopped"
+  fi
+  transaction_input_fingerprints >"$state/inputs.sha256" || fail
   printf '%s-fingerprint-v2\n' "$release_tag" >"$state/prepared"
   sync -f "$state"
   check_state
@@ -1297,8 +1358,11 @@ elif [[ $mode != rollback && $mode != resume ]]; then
   check_submission_barrier
   start_units "$new"
   check_submission_barrier
+  check_candidate_worker_maintenance
   step=confirm-new-runtime
   ask "HEALTH-$release_tag-VERIFIED" 'Confirm the private post-start worker, dependency, flag, firewall and workload evidence.'
+  check_submission_barrier
+  check_candidate_worker_maintenance
   for unit in "${units[@]}"; do live_unit "$unit" "$new" || fail; done
   no_jobs || fail
   dependencies_unchanged || fail
@@ -1407,6 +1471,7 @@ elif [[ $mode == resume ]]; then
 
   step=resume-postconditions
   check_submission_barrier
+  check_candidate_worker_maintenance
   if [[ $phase6 == yes ]]; then verify_hosting_gateway; fi
   migration closed || fail
   no_jobs || fail
@@ -1414,6 +1479,8 @@ elif [[ $mode == resume ]]; then
 
   step='health-authorization'
   ask "HEALTH-$release_tag-VERIFIED" 'Confirm private post-start worker, dependency, flag, firewall and workload evidence.'
+  check_submission_barrier
+  check_candidate_worker_maintenance
 
   for unit in "${units[@]}"; do
     live_unit "$unit" "$new" || fail
@@ -1437,7 +1504,7 @@ else
     for unit in "${units[@]}"; do
       path=$(override "$unit")
       original_override_matches "$unit" || fail
-      live_unit "$unit" "$old" || fail
+      verify_previous_unit "$unit"
     done
     verify_config "$old"
     printf 'Original service configuration and processes verified. No interruption was recorded. Retain transaction evidence.\n'
@@ -1447,7 +1514,7 @@ else
      $(stat -c "%u:%a" "$state/interruption-started") == 0:600 ]] || fail
   [[ $(git_read "$old" rev-parse --verify HEAD) == "$old_sha" ]] || fail
   step='rollback-authorization'
-  ask "ROLLBACK-DRAIN-$release_tag-VERIFIED" 'Confirm ingress remains blocked, workloads are drained, jobs have settled, and the old release is safe to start.'
+  ask "ROLLBACK-DRAIN-$release_tag-VERIFIED" 'Confirm ingress remains blocked, workloads are drained, and jobs have settled.'
   ask "ROLLBACK-$release_tag-TO-${old_sha:0:7}" 'Confirm production interruption to restore the existing release.'
   check_state
   check_evidence release
@@ -1484,11 +1551,18 @@ else
   start_units "$old"
   check_submission_barrier
   step=confirm-old-runtime
-  ask OLD-HEALTH-VERIFIED 'Confirm old worker, dependency, flag, firewall and workload evidence before completing rollback.'
-  for unit in "${units[@]}"; do live_unit "$unit" "$old" || fail; done
+  ask OLD-HEALTH-VERIFIED 'Confirm restored service, dependency, flag, firewall and workload evidence before completing rollback.'
+  for unit in "${units[@]}"; do
+    if [[ $phase6 == yes && $unit == cloudpilot-worker.service ]]; then
+      check_stopped_previous_worker
+    else
+      live_unit "$unit" "$old" || fail
+    fi
+  done
   no_jobs || fail
   dependencies_unchanged || fail
   step=record-verified-rollback
   touch -- "$state/rollback-verified"
+  if [[ $phase6 == yes ]]; then printf 'Previous Worker remains stopped under the sealed barrier.\n'; fi
   printf 'Rollback verified. Keep submissions blocked until the owner approves reopening.\n'
 fi

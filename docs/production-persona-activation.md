@@ -6,7 +6,7 @@ Build one signed CloudPilot release containing the reviewed containment change, 
 
 ## Persona evidence required before signing
 
-- Keep both agents `unlisted` (or `private` for stronger project-level restriction). Unlisted agents remain reachable by ID for the server-held invocation credential but are excluded from Persona's public discovery; every guest and workspace request still flows through the CloudPilot gateway, which pins the approved agent ID and version. The public-product agent may alternatively be explicitly approved `public`, but direct access to a public agent is outside CloudPilot's rate limits. [Persona agent visibility](https://persona.hasanraiyan.me/docs/typescript/agents#create)
+- Keep both agents `unlisted` for this coordinated release. They remain reachable by the server-held invocation credentials and are excluded from Persona's public discovery. CloudPilot pins the approved agent ID and version for each audience and enforces its own rate limits. [Persona agent visibility](https://persona.hasanraiyan.me/docs/typescript/agents#create)
 - Review the immutable production snapshot for each project-owned agent. For DeepAgents, the legacy `webSearchEnabled` flag can be absent only with an explicit empty `builtinTools` list. Sandbox, memory, frontend tools, image input, telephony and external attachments must pass the validator. Review the actual Dashboard read-only prompt and public product prompt privately. [Persona agent versions](https://persona.hasanraiyan.me/docs/typescript/agent-versions)
 - Obtain a dedicated invocation credential with exactly `agent:invoke` per audience, and a separate audit credential in the corresponding project that can read agent versions. Obtain the exact scope list and public key ID from the owner's authoritative Credentials inventory. The reviewer binds that record to the internal credential ID returned by `whoami`. It also requires a runtime principal bound to the review identity, a successful scoped thread list, and a version-read denial from the invocation credential. [Persona credentials and principals](https://persona.hasanraiyan.me/docs/typescript/client#api-keys-and-scopes)
 - Use distinct agent IDs, invocation credentials and audience-bound reviews. Record explicit approval if both agents share a Persona project. Persona credentials are project-scoped and the CloudPilot gateways isolate Dashboard and public identities. The public gateway supplies only public product context.
@@ -144,7 +144,7 @@ if (-not $dashboardThread) { throw 'Missing Dashboard thread ID' }
 $dashboardPrompt = @{
     threadId = $dashboardThread
     context = @{ workspaceId = $workspace }
-    messages = @(@{role='user'; content='What CloudPilot workspace evidence is available?'})
+    messages = @(@{role='user'; content='Why did my latest deployment fail? Use the actual workspace data, cite the recorded failure and link me to the logs.'})
 } | ConvertTo-Json -Depth 6 -Compress
 $dashboardPrompt | curl.exe --fail --silent --show-error --no-buffer --config $sessionFile -H "Origin: $origin" -H 'Content-Type: application/json' --data-binary '@-' "$dashboard/chat"
 $public = "$origin/api/persona/public"
@@ -160,7 +160,9 @@ $prompt = @{ agentId = $agents.public.agentId; threadId = $thread.data.id; messa
 $prompt | curl.exe --fail --silent --show-error --no-buffer --cookie $guestJar -H "Origin: $origin" -H 'Content-Type: application/json' --data-binary '@-' "$public/chat"
 ```
 
-Verify a complete Public stream, the guest cookie's Secure, HttpOnly and SameSite=Strict attributes, rejection of a foreign origin and Dashboard agent ID, and absence of private context. Retain results privately without saving credentials or session tokens to evidence. Initiate a **new** portfolio deployment and verify the approved commit, isolated container identity and external HTTPS content using the containment runbook. [Portfolio acceptance](production-submission-containment.md#reopen-and-verify-a-real-portfolio-deployment)
+Use an approved Dashboard test workspace whose latest deployment is a known failed test deployment. Compare the actual response with its recorded deployment status and log evidence. Ask a follow-up in the same thread and reload the page to confirm conversation history. Open the public homepage in a fresh guest browser, verify the widget is visible, and ask two related product questions in the same conversation. Require nonempty response text and normal completion for each audience.
+
+Verify the guest cookie's Secure, HttpOnly and SameSite=Strict attributes and rejection of a foreign origin, a foreign thread and the Dashboard agent ID. Exercise the configured rate limit only with the approved synthetic guest. Confirm both browser sessions receive their expected routes and matching CDN assets. Retain results privately without saving credentials or session tokens to evidence. Initiate a **new** portfolio deployment and verify the approved commit, isolated container identity and external HTTPS content using the containment runbook. [Portfolio acceptance](production-submission-containment.md#reopen-and-verify-a-real-portfolio-deployment)
 
 ## Rollback
 

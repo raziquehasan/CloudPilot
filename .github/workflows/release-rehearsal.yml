@@ -55,6 +55,8 @@ jobs:
           - profile: phase6
             scenario: interrupted-cutover
           - profile: phase6
+            scenario: stopped-worker
+          - profile: phase6
             scenario: gateway-failure
           - profile: phase6
             scenario: nginx-failure
@@ -101,9 +103,12 @@ jobs:
         env:
           PROFILE: ${{ matrix.profile }}
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq postgresql-client redis-tools nftables
-          if [[ $PROFILE == phase6 ]]; then sudo apt-get install -y -qq nginx; fi
+          apt_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources
+                       -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
+          packages=(postgresql-client redis-tools nftables)
+          if [[ $PROFILE == phase6 ]]; then packages+=(nginx); fi
+          sudo apt-get "${apt_sources[@]}" update -qq
+          sudo apt-get "${apt_sources[@]}" install -y -qq "${packages[@]}"
           sudo env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_ACTIONS="$GITHUB_ACTIONS" \
             GITHUB_RUN_ID="$GITHUB_RUN_ID" bash infrastructure/aws/cloudpilot-release-rehearsal.sh \
             "$RUNNER_TEMP/original" "$RUNNER_TEMP/target" "$(command -v node)" '${{ matrix.scenario }}' '${{ matrix.profile }}'

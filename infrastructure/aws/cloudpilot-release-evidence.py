@@ -192,7 +192,7 @@ def scope_identity():
 def evidence(gate, mode, identity, reference, observed_at, binding=None):
     record = dict(gate=gate, mode=mode, old_sha=OLD, new_sha=NEW, **identity,
                   observed_at=observed_at, verdict="pass", source="observer", reference=reference)
-    if PHASE6 and mode in STOPPED_MODES:
+    if PHASE6:
         require(isinstance(binding, str) and re.fullmatch(r"[a-f0-9]{64}", binding), "invalid-dependency-binding")
         record["dependency_binding"] = binding
     return record
@@ -624,7 +624,7 @@ def metadata_probe(identity, address, ipv6=False):
         run(["runuser", "-u", identity, "--", *command])
 
 
-def verify_service_network_and_identities(allow_stopped=False):
+def verify_service_network_and_identities(allow_stopped=False, stopped_worker=False):
     host_namespace = os.stat("/proc/1/ns/net").st_ino
     identities = {}
     for role in ("api", "web", "worker"):
@@ -645,7 +645,8 @@ def verify_service_network_and_identities(allow_stopped=False):
                     and os.stat(Path("/proc") / pid / "ns/net").st_ino == host_namespace,
                     "firewall-service-identity")
         else:
-            require(allow_stopped and state in ("inactive", "failed") and pid == "0",
+            require((allow_stopped and state in ("inactive", "failed")
+                     or stopped_worker and role == "worker" and state == "inactive") and pid == "0",
                     "firewall-service-process")
         identities[role] = int(uid)
     require(len(set(identities.values())) == 3, "firewall-service-identity")
@@ -770,10 +771,11 @@ def verify_docker_egress_nat(container_pid):
             process.wait(timeout=2)
 
 
-def firewall_check(mode="preflight"):
+def firewall_check(mode="preflight", *, stopped_worker=False):
     require(mode in MODES, "invalid-evidence-mode")
     require(rehearsal_run_id() is not None, "firewall-topology-review-required")
-    identities = verify_service_network_and_identities(allow_stopped=mode in STOPPED_MODES)
+    identities = verify_service_network_and_identities(allow_stopped=mode in STOPPED_MODES,
+                                                       stopped_worker=stopped_worker)
     nft_policy(json.loads(run(["nft", "-j", "-n", "list", "table", "inet", "cloudpilot_metadata"])),
                identities["api"])
     nft_hook_reachability(json.loads(run(["nft", "-j", "-n", "list", "ruleset"])))
@@ -872,10 +874,14 @@ def console_dependency_health(scope):
 
 
 def console_firewall(mode, scope):
+    stopped_worker = stopped_previous_worker_requested(mode, scope)
+    if stopped_worker:
+        verify_stopped_previous_worker(mode, scope)
     if rehearsal_run_id() is not None:
-        firewall_check(mode)
+        firewall_check(mode, stopped_worker=stopped_worker)
         return ()
-    identities = verify_service_network_and_identities(allow_stopped=mode in STOPPED_MODES)
+    identities = verify_service_network_and_identities(allow_stopped=mode in STOPPED_MODES,
+                                                       stopped_worker=stopped_worker)
     nft_policy(json.loads(run(["nft", "-j", "-n", "list", "table", "inet", "cloudpilot_metadata"])), identities["api"])
     nft_hook_reachability(json.loads(run(["nft", "-j", "-n", "list", "ruleset"])))
     docker_forwarding(run(["iptables-save", "-c"]))
@@ -924,8 +930,8 @@ def unit_dependency_environment(unit, keys=DEPENDENCY_ENV):
         return properties[key]["data"]
 
     require(value("PAMName", "s") == ""
-            and not DEPENDENCY_ENV.intersection(value("PassEnvironment", "as"))
-            and not DEPENDENCY_ENV.intersection(entry.split("=", 1)[0] for entry in value("UnsetEnvironment", "as")),
+            and not keys.intersection(value("PassEnvironment", "as"))
+            and not keys.intersection(entry.split("=", 1)[0] for entry in value("UnsetEnvironment", "as")),
             "ambiguous-service-dependency-environment")
     values = {}
     for entry in value("Environment", "as"):
@@ -1011,6 +1017,76 @@ def recovery_binding(mode, scope):
     return hashlib.sha256(json.dumps(addresses, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
+def evidence_binding(mode, scope):
+    if not PHASE6:
+        return None
+    keys = ("reference", "interval_seconds", "previous_worker_stopped", "redis_port", "redis_db", "redis_prefix",
+            "redis_username", "approved_repositories", "dependency_containers", "expected_workloads",
+            "retained_runtimes")
+    approved = {key: scope[key] for key in keys if key in scope}
+    return hashlib.sha256(json.dumps((approved, recovery_binding(mode, scope)), sort_keys=True,
+                                     separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def stopped_previous_worker_requested(mode, scope):
+    return PHASE6 and mode in {"preflight", "deploy"} and scope.get("previous_worker_stopped") is True
+
+
+def verify_candidate_worker_maintenance():
+    unit = "cloudpilot-worker.service"
+    invocation = unit_property(unit, "InvocationID")
+    require(re.fullmatch(r"[0-9a-f]{32}", invocation) and
+            unit_property(unit, "WorkingDirectory") == NEW_ROOT, "candidate-maintenance-identity")
+    output = run(["journalctl", "--no-pager", "-q", "-o", "cat", "-n", "250",
+                  f"_SYSTEMD_UNIT={unit}", f"_SYSTEMD_INVOCATION_ID={invocation}"])
+    for line in reversed(output.splitlines()):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get("msg") == "Worker maintenance supervision state":
+            require(entry.get("phase") == "maintenance" and entry.get("sealed") is True
+                    and entry.get("observed") is True and entry.get("redisDenied") is False
+                    and unit_property(unit, "InvocationID") == invocation
+                    and unit_property(unit, "ActiveState") == "active", "candidate-worker-maintenance-unverified")
+            return
+    raise Refusal("candidate-worker-maintenance-unverified")
+
+
+def verify_stopped_previous_worker(mode, scope):
+    require(PHASE6 and (mode == "rollback" or stopped_previous_worker_requested(mode, scope)),
+            "stopped-previous-worker-not-approved")
+    unit = "cloudpilot-worker.service"
+    expected = {
+        "LoadState": "loaded", "MainPID": "0", "ControlPID": "0",
+        "NeedDaemonReload": "no", "User": "cloudpilot-worker", "Group": "cloudpilot-worker",
+        "WorkingDirectory": OLD_ROOT,
+    }
+
+    def check_unit():
+        state = (unit_property(unit, "ActiveState"), unit_property(unit, "SubState"))
+        require((state == ("inactive", "dead") and unit_property(unit, "Result") == "success")
+                or (mode == "rollback" and state in {("inactive", "dead"), ("failed", "failed")}),
+                "stopped-previous-worker-state")
+        require(all(unit_property(unit, key) == value for key, value in expected.items()),
+                "stopped-previous-worker-configuration")
+        group = unit_property(unit, "ControlGroup")
+        require(not group or re.fullmatch(r"/[A-Za-z0-9_.@/-]+/cloudpilot-worker\.service", group)
+                and ".." not in Path(group).parts, "stopped-previous-worker-cgroup")
+        for candidate in {group, "/system.slice/cloudpilot-worker.service"} - {""}:
+            directory = Path("/sys/fs/cgroup") / candidate.lstrip("/")
+            if directory.exists():
+                require("populated 0" in (directory / "cgroup.events").read_text().splitlines(),
+                        "stopped-previous-worker-cgroup")
+        uid = run(["id", "-u", "cloudpilot-worker"])
+        require(re.fullmatch(UID, uid) and uid not in run(["ps", "-e", "-o", "euid=", "-o", "ruid="]).split(),
+                "stopped-previous-worker-process")
+
+    check_unit()
+    live_submission_barrier(mode, scope)
+    check_unit()
+
+
 def console_effective_flags(mode, scope):
     config = runpy.run_path(str(Path(__file__).with_name("cloudpilot-release-console-config.py")))
     api, web = config["validate"](CONSOLE_INPUTS, NEW if PHASE6 else None)
@@ -1027,6 +1103,12 @@ def console_effective_flags(mode, scope):
         root = unit_property(unit, "WorkingDirectory")
         pid = unit_property(unit, "MainPID")
         invocation = unit_property(unit, "InvocationID")
+        disabled = {"api": {"AWS_INVENTORY_ENABLED", "AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED"},
+                    "web": {"PERSONA_ASSISTANT_READ_ONLY"},
+                    "worker": {"AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED", "HEALTH_MONITORING_ENABLED"}}[role]
+        trusted = ({"RUNTIME_TRUSTED_LOCAL_ONLY"} if role != "web" else set())
+        if role == "worker":
+            trusted.add("BUILD_TRUSTED_LOCAL_ONLY")
         require(unit_property(unit, "NeedDaemonReload") == "no"
                 and root in (OLD_ROOT, NEW_ROOT)
                 and (
@@ -1046,6 +1128,10 @@ def console_effective_flags(mode, scope):
                     [path for path, _optional in unit_environment_files(unit) if path in approved], role, PHASE6)
                 expected = dict(expected, **ops)
                 require(all(values.get(key) == value for key, value in expected.items()), "console-process-configuration-mismatch")
+        elif role == "worker" and stopped_previous_worker_requested(mode, scope):
+            verify_stopped_previous_worker(mode, scope)
+            values = unit_dependency_environment(
+                unit, DEPENDENCY_ENV | disabled | trusted | {"BUILD_TRUSTED_REPOSITORIES"})
         else:
             require(mode in STOPPED_MODES and state in {"failed", "inactive"} and pid == "0",
                     "unverified-service-process")
@@ -1053,12 +1139,8 @@ def console_effective_flags(mode, scope):
             # the recorded full unit fingerprints before starting rollback units.
             snapshot.append((unit, root, state, invocation, pid))
             continue
-        disabled = {"api": {"AWS_INVENTORY_ENABLED", "AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED"},
-                    "web": {"PERSONA_ASSISTANT_READ_ONLY"},
-                    "worker": {"AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED", "HEALTH_MONITORING_ENABLED"}}[role]
         require(all(values.get(flag) == "false" for flag in disabled), "unsafe-effective-feature-policy")
         if role != "web":
-            trusted = {"RUNTIME_TRUSTED_LOCAL_ONLY"} | ({"BUILD_TRUSTED_LOCAL_ONLY"} if role == "worker" else set())
             require(all(values.get(flag) == "true" for flag in trusted)
                     and "BUILD_TRUSTED_REPOSITORIES" in values, "untrusted-execution-enabled")
             seen = set(filter(None, (name.strip().lower() for name in values.get("BUILD_TRUSTED_REPOSITORIES", "").split(","))))
@@ -1085,13 +1167,13 @@ def collect(mode, gate, write):
     if CONSOLE and gate in ("dependency-health", "metadata-firewall", "effective-flags"):
         identity = scope_identity()
         scope = load_scope(identity, mode, "dependency-health")
-        binding = recovery_binding(mode, scope)
+        binding = evidence_binding(mode, scope)
         observer = {"dependency-health": lambda: console_dependency_health(scope),
                     "metadata-firewall": lambda: console_firewall(mode, scope),
                     "effective-flags": lambda: console_effective_flags(mode, scope)}[gate]
         first = observer()
         require(first == observer() and scope_identity() == identity and secure_json(scope_path()) == scope
-                and recovery_binding(mode, scope) == binding,
+                and evidence_binding(mode, scope) == binding,
                 "observation-scope-changed")
         if write:
             publish(evidence_directory(), evidence(gate, mode, identity, scope["reference"], int(time.time()), binding),
@@ -1105,7 +1187,7 @@ def collect(mode, gate, write):
     require(mode != "preflight", "drain-requires-deploy-or-rollback")
     identity = scope_identity()
     scope = load_scope(identity, mode, gate)
-    binding = recovery_binding(mode, scope)
+    binding = evidence_binding(mode, scope)
     observer = {"queue-drain": queue_counts, "database-outbox-drain": database_counts,
                 "recovery-drain": recovery_counts}[gate]
     if gate == "database-outbox-drain":
@@ -1118,7 +1200,7 @@ def collect(mode, gate, write):
     second = observer(scope)
     require(first == second, "unstable-drain-observation")
     require(scope_identity() == identity and load_scope(identity, mode, gate) == scope
-            and recovery_binding(mode, scope) == binding,
+            and evidence_binding(mode, scope) == binding,
             "observation-scope-changed")
     if write:
         publish(evidence_directory(), evidence(gate, mode, identity, scope["reference"], observed_at, binding),
@@ -1205,13 +1287,13 @@ def attest(mode, gate):
             and (gate != "submission-barrier" or mode != "preflight"), "operator-attestation-not-allowed")
     identity = scope_identity()
     scope = load_scope(identity, mode, gate)
-    binding = recovery_binding(mode, scope)
+    binding = evidence_binding(mode, scope)
     if gate == "submission-barrier":
         live_submission_barrier(mode, scope)
     token = f"approve {gate} {scope['reference']}"
     print("Confirm the independently reviewed evidence for this pinned gate. Type " + token, file=sys.stderr)
     require(input() == token and scope_identity() == identity and load_scope(identity, mode, gate) == scope
-            and recovery_binding(mode, scope) == binding,
+            and evidence_binding(mode, scope) == binding,
             "operator-attestation-not-confirmed")
     if gate == "submission-barrier":
         live_submission_barrier(mode, scope)
@@ -1222,20 +1304,21 @@ def attest(mode, gate):
 
 
 def recovery_scope(mode):
-    require(PHASE6 and mode in STOPPED_MODES and os.geteuid() == 0, "invalid-recovery-scope-query")
+    require(PHASE6 and mode in MODES and os.geteuid() == 0, "invalid-recovery-scope-query")
     identity = scope_identity()
     scope = load_scope(identity, mode, "dependency-health")
-    binding = recovery_binding(mode, scope)
+    binding = evidence_binding(mode, scope)
     postgres("")  # Validate the configured observer's actual primary and database, even for stored evidence.
     require(scope_identity() == identity and load_scope(identity, mode, "dependency-health") == scope
-            and recovery_binding(mode, scope) == binding, "observation-scope-changed")
+            and evidence_binding(mode, scope) == binding, "observation-scope-changed")
     return scope["reference"], binding
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=MODES)
-    parser.add_argument("gate", choices=(*GATES, "recovery-scope", "check-submission-barrier"))
+    parser.add_argument("gate", choices=(*GATES, "recovery-scope", "check-submission-barrier",
+                                         "check-stopped-previous-worker", "check-candidate-worker-maintenance"))
     write = parser.add_mutually_exclusive_group()
     write.add_argument("--publish", action="store_true")
     write.add_argument("--attest", action="store_true")
@@ -1258,6 +1341,21 @@ def main():
             identity = scope_identity()
             live_submission_barrier(args.mode, load_scope(identity, args.mode, "submission-barrier"))
             print("Submission barrier check passed")
+            return 0
+        if args.gate == "check-stopped-previous-worker":
+            require(PHASE6 and os.geteuid() == 0 and not args.publish and not args.attest,
+                    "invalid-stopped-previous-worker-check")
+            identity = scope_identity()
+            scope = load_scope(identity, args.mode, "submission-barrier")
+            verify_stopped_previous_worker(args.mode, scope)
+            require(scope_identity() == identity and load_scope(identity, args.mode, "submission-barrier") == scope,
+                    "observation-scope-changed")
+            print("Stopped previous worker verified")
+            return 0
+        if args.gate == "check-candidate-worker-maintenance":
+            require(PHASE6 and os.geteuid() == 0 and args.mode in {"deploy", "resume"}
+                    and not args.publish and not args.attest, "invalid-candidate-worker-maintenance-check")
+            verify_candidate_worker_maintenance()
             return 0
         result = attest(args.mode, args.gate) if args.attest else collect(args.mode, args.gate, args.publish)
     except Refusal as error:

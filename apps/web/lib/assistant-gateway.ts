@@ -15,7 +15,10 @@ const scope = new AsyncLocalStorage<{ identity: string; signal: AbortSignal }>()
 const requests = new Map<string, { count: number; expires: number }>();
 const privateHeaders = { "Cache-Control": "private, no-store" };
 type PersonaRuntime = ReturnType<typeof createPersonaHandler>;
-type AuthorizedContext = { userId: string; workspaceId: string; evidence?: unknown };
+type AuthorizedContext = {
+  userId: string; workspaceId: string; evidence?: unknown;
+  monitoringSelection?: { projectId?: string; deploymentId?: string } | null;
+};
 type AuthorizationResult = { data: AuthorizedContext } | { error: Response };
 export type AssistantGatewayOverrides = {
   apiBaseUrl?: string;
@@ -33,6 +36,7 @@ const policy = [
   "Separate observed facts, hypotheses and suggested verification. State explicitly when context, logs, or metrics are unavailable.",
   "Only suggest commands for the operator to review. Prefer read-only diagnostics and use placeholders for environment-specific data.",
   "Explain that log signal counts describe a bounded sample and do not prove root cause.",
+  "Use the dashboard paths in the evidence for relevant links.",
 ].join(" ");
 
 function fail(status: number, error: string): Response {
@@ -149,6 +153,54 @@ async function authorizedInventory(
   };
 }
 
+async function authorizedDeploymentMetrics(
+  selection: AuthorizedContext["monitoringSelection"], cookie: string,
+  signal: AbortSignal, requestFetch: typeof fetch, apiBaseUrl: string,
+) {
+  const { projectId, deploymentId } = selection ?? {};
+  if (!workspaceIdPattern.test(projectId ?? "") || !workspaceIdPattern.test(deploymentId ?? "")) return "unavailable";
+  const root = `${apiBaseUrl}/api/v1/projects/${projectId}/deployments/${deploymentId}/monitoring`;
+  const now = Date.now();
+  const timeout = AbortSignal.any([signal, AbortSignal.timeout(9500)]);
+  const result = await Promise.all([
+    { key: "memory", path: "current", metric: "infra.container_memory_bytes", unit: "bytes" },
+    { key: "cpu", path: "history", metric: "infra.container_cpu_ratio", unit: "percentage" },
+  ].map(async ({ key, path, metric, unit }) => {
+    try {
+      const query = new URLSearchParams({ metric });
+      if (path === "history") {
+        query.set("startMs", String(now - 60_000));
+        query.set("endMs", String(now));
+      }
+      const response = await requestFetch(`${root}/${path}?${query}`, {
+        headers: { cookie }, cache: "no-store", redirect: "error", signal: timeout,
+      });
+      if (!response.ok) return [key, "unavailable"] as const;
+      const { data } = await response.json();
+      if (data?.status !== "available" || data.metric !== metric || data.unit !== unit ||
+          !Array.isArray(data.segments)) return [key, "unavailable"] as const;
+      const segments: Array<{ points?: unknown }> = data.segments;
+      const points: Array<{ timestampMs?: unknown; value?: unknown } | null> = segments.slice(0, 120).flatMap(
+        segment => Array.isArray(segment?.points) ? segment.points.slice(0, 120) : [],
+      );
+      let point: { timestampMs: number; value: number } | undefined;
+      for (const sample of points) {
+        const { timestampMs, value } = sample ?? {};
+        if (typeof timestampMs === "number" && Number.isSafeInteger(timestampMs) && timestampMs >= now - 60_000 &&
+            timestampMs <= now + 1000 && typeof value === "number" && Number.isFinite(value) && value >= 0 &&
+            (!point || timestampMs > point.timestampMs)) {
+          point = { timestampMs, value };
+        }
+      }
+      return [key, point ? { value: point.value, unit, observedAt: new Date(point.timestampMs).toISOString() }
+        : "unavailable"] as const;
+    } catch {
+      return [key, "unavailable"] as const;
+    }
+  }));
+  return Object.fromEntries(result);
+}
+
 async function assistant(req: Request, ctx: NextRouteContext, overrides: AssistantGatewayOverrides = {}): Promise<Response> {
   const requestFetch = overrides.fetch ?? fetch;
   const apiBaseUrl = overrides.apiBaseUrl ?? API;
@@ -167,10 +219,11 @@ async function assistant(req: Request, ctx: NextRouteContext, overrides: Assista
   if (!cookie) return fail(401, "Sign in to use the assistant.");
   const signal = AbortSignal.any([req.signal, AbortSignal.timeout(overrides.requestDeadlineMs ?? 60_000)]);
   try {
-    const authorize = async (projectId?: string, deploymentId?: string): Promise<AuthorizationResult> => {
+    const authorize = async (projectId?: string, deploymentId?: string, includeEvidence = false): Promise<AuthorizationResult> => {
       const query = new URLSearchParams({ workspaceId });
       if (projectId) query.set("projectId", projectId);
       if (deploymentId) query.set("deploymentId", deploymentId);
+      if (includeEvidence) query.set("includeEvidence", "true");
       const response = await requestFetch(`${apiBaseUrl}/api/v1/assistant/context?${query}`, {
         headers: { cookie }, cache: "no-store", redirect: "error",
         signal: AbortSignal.any([signal, AbortSignal.timeout(overrides.authorizationDeadlineMs ?? 6500)]),
@@ -202,9 +255,12 @@ async function assistant(req: Request, ctx: NextRouteContext, overrides: Assista
     if (isChat && !turn) return fail(400, "Invalid assistant message or context.");
 
     let data = baseAuthorization.data;
-    if (turn?.projectId) {
-      const selection = await authorize(turn.projectId, turn.deploymentId);
+    if (turn) {
+      const selection = await authorize(turn.projectId, turn.deploymentId, true);
       if ("error" in selection) return selection.error;
+      if (selection.data.userId !== baseAuthorization.data.userId) {
+        return fail(403, "Assistant authorization changed.");
+      }
       data = selection.data;
     }
     const runtime = Object.hasOwn(overrides, "runtime") ? overrides.runtime ?? null : persona(approval);
@@ -214,13 +270,19 @@ async function assistant(req: Request, ctx: NextRouteContext, overrides: Assista
 
     let body: Record<string, unknown> | undefined;
     if (turn) {
-      const inventory = turn.includeInfrastructure
-        ? await authorizedInventory(
+      const [inventory, deploymentMetrics] = await Promise.all([
+        turn.includeInfrastructure ? authorizedInventory(
           cookie, workspaceId, signal, requestFetch, apiBaseUrl, overrides.inventoryDeadlineMs ?? 9500,
-        ) : "not requested";
+        ) : "not requested",
+        authorizedDeploymentMetrics(data.monitoringSelection, cookie, signal, requestFetch, apiBaseUrl),
+      ]);
+      const evidence = JSON.stringify(
+        { project: data.evidence ?? "unavailable", inventory, deploymentMetrics },
+        (_key, value) => typeof value === "string" ? redactAssistantText(value) : value,
+      );
       body = {
         agentId, messages: turn.messages, threadId: turn.threadId,
-        contextOverride: `${policy}\nAuthorized evidence: ${JSON.stringify({ project: data.evidence ?? "not selected", inventory })}`,
+        contextOverride: `${policy}\nAuthorized evidence: ${evidence}`,
       };
     } else if (req.method === "POST" && path[0] === "threads") {
       body = { agentId };

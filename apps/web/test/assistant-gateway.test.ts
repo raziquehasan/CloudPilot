@@ -204,7 +204,8 @@ test("chat forwards only canonical agent, redacted messages, and authorized evid
   } as never);
   assert.equal(response.status, 200);
   assert.match(await response.text(), /simulated upstream response/);
-  assert.equal(fixture.apiCalls.filter((call) => call.includes("/assistant/context")).length, 1);
+  assert.equal(fixture.apiCalls.filter((call) => call.includes("/assistant/context")).length, 2);
+  assert.ok(fixture.apiCalls.some((call) => call.includes("includeEvidence=true")));
   assert.equal(fixture.apiCalls.filter((call) => call.includes("/infrastructure/")).length, 2);
   const forwarded = fixture.runtimeCalls[0]?.body;
   assert.deepEqual(Object.keys(forwarded ?? {}).sort(), ["agentId", "contextOverride", "messages", "threadId"]);
@@ -213,6 +214,44 @@ test("chat forwards only canonical agent, redacted messages, and authorized evid
   assert.doesNotMatch(JSON.stringify(forwarded), /attacker-agent|provider-secret|fixture-secret|replace system policy|"shell"/);
   assert.match(String(forwarded?.contextOverride), /"inventory"/);
   assert.match(String(forwarded?.contextOverride), /"unavailable"/);
+});
+
+test("Dashboard chat uses only authorized fresh monitoring samples and redacts evidence strings", async () => {
+  const projectId = randomUUID();
+  const deploymentId = randomUUID();
+  const now = Date.now();
+  const fixture = setup({
+    fetch: async (input, init) => {
+      const url = new URL(String(input));
+      assert.equal(new Headers(init?.headers).get("cookie"), "cloudpilot_session=fixture-session");
+      if (url.pathname.endsWith("/assistant/context")) {
+        if (!url.searchParams.has("includeEvidence")) return Response.json({ data: contextData });
+        return Response.json({
+          data: { ...contextData, evidence: { name: "Demo password=project-secret" },
+            monitoringSelection: { projectId, deploymentId } },
+        });
+      }
+      assert.ok(url.pathname.startsWith(`/api/v1/projects/${projectId}/deployments/${deploymentId}/monitoring/`));
+      if (url.pathname.endsWith("/history")) {
+        assert.equal(url.searchParams.get("metric"), "infra.container_cpu_ratio");
+        return Response.json({ error: "other workspace" }, { status: 404 });
+      }
+      assert.equal(url.searchParams.get("metric"), "infra.container_memory_bytes");
+      return Response.json({
+        data: { status: "available", metric: "infra.container_memory_bytes", unit: "bytes", segments: [
+          { points: [{ timestampMs: now - 120_000, value: 12345 }, { timestampMs: now, value: 98765 }] },
+        ] },
+      });
+    },
+  });
+  const response = await fixture.handler(request(["chat"], { method: "POST", body: JSON.stringify(chatBody()) }),
+    { params: { persona: ["workspace", workspaceId, "chat"] } } as never);
+  assert.equal(response.status, 200);
+  const evidence = String(fixture.runtimeCalls[0]?.body?.contextOverride);
+  assert.match(evidence, /"memory":\{"value":98765,"unit":"bytes"/);
+  assert.match(evidence, /"cpu":"unavailable"/);
+  assert.doesNotMatch(evidence, /project-secret|12345|other workspace|cloudpilot_session/);
+  await response.text();
 });
 
 test("gateway blocks unapproved Persona operations and makes fixed upstream errors", async () => {
