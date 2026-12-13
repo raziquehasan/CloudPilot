@@ -25,6 +25,7 @@ import { importVerifiedArtifact } from "../src/artifact-importer.js";
 
 const BUILD_TOKEN = "build-token-0123456789abcdef";
 const RUNTIME_TOKEN = "runtime-token-0123456789abcdef";
+const RELEASE_OBSERVER_TOKEN = "release-observer-token-0123456789abcdef";
 const PROJECT_ID = "02dda312-fd33-4a81-a0c0-4a97bc0a6080";
 const OTHER_PROJECT_ID = "934ca7a0-293d-4531-a478-a28268eac929";
 const WORKSPACE_ID = "63f80524-a4b7-4409-8ce6-b7ac4c0f72eb";
@@ -57,6 +58,8 @@ interface FakeContainer {
   ImageID: string;
   Name: string;
   Labels: Record<string, string>;
+  inspection?: Record<string, unknown>;
+  publishedPorts?: Array<{ IP: string; PublicPort: number }>;
 }
 
 interface FakeNetwork {
@@ -154,13 +157,13 @@ class FakeDocker implements DockerApi {
 
     if (method === "GET" && path === "/containers/json") {
       const filters = options?.query?.filters;
-      const ancestor =
-        typeof filters === "string"
-          ? (JSON.parse(filters) as { ancestor?: string[] }).ancestor ?? []
-          : [];
-      const wanted = new Set(ancestor);
-      const data = this.containers.filter((c) => wanted.has(c.ImageID));
-      return { status: 200, data: data as T };
+      if (typeof filters === "string") {
+        const wanted = new Set((JSON.parse(filters) as { ancestor?: string[] }).ancestor ?? []);
+        return { status: 200, data: this.containers.filter((c) => wanted.has(c.ImageID)) as T };
+      }
+      return { status: 200, data: this.containers.map((c) => ({
+        Id: c.Id, Labels: c.Labels, Ports: c.publishedPorts ?? [],
+      })) as T };
     }
 
     if (method === "GET" && path.startsWith("/networks/")) {
@@ -197,6 +200,7 @@ class FakeDocker implements DockerApi {
           State: { Status: "running", Running: true, ExitCode: 0 },
           Config: { Image: container.ImageID, Labels: container.Labels },
           NetworkSettings: { Ports: { "8080/tcp": [{ HostIp: "0.0.0.0", HostPort: "0" }] } },
+          ...container.inspection,
         } as T,
       };
     }
@@ -394,6 +398,81 @@ function fixture(): { env: BackendEnv; docker: FakeDocker; stateRoot: string } {
   docker.addNetwork(NETWORK_NAME);
   return { env: testEnv(stateRoot, workRoot), docker, stateRoot };
 }
+
+test("release observer reads a running private-IP binding and enforces backend and image ownership", async () => {
+  const { env, docker, stateRoot } = fixture();
+  env.RELEASE_OBSERVER_TOKEN = RELEASE_OBSERVER_TOKEN;
+  env.HOST_BIND_ADDRESS = "172.31.14.213";
+  const network = docker.networks.get(NETWORK_NAME)!;
+  network.Id = "c".repeat(64);
+  seedRegistry(stateRoot, [{ id: MANAGED_ID, tags: [] }]);
+  docker.addImage(MANAGED_ID);
+  docker.addImage(FOREIGN_ID);
+  const Id = "d".repeat(64);
+  const StartedAt = "2026-01-01T00:00:00.123456789Z";
+  const binding = { HostIp: env.HOST_BIND_ADDRESS, HostPort: "32768" };
+  const container: FakeContainer = {
+    Id, ImageID: MANAGED_ID, Name: "release-fixture",
+    Labels: {
+      ...NETWORK_LABELS,
+      "cloudpilot.managed": "true",
+      "cloudpilot.backend": env.BACKEND_ID,
+      "cloudpilot.image-id": MANAGED_ID,
+      "cloudpilot.runtimeInstanceId": "00000001-1000-4000-8000-000000000001",
+      "cloudpilot.deploymentId": "00000002-1000-4000-8000-000000000002",
+      "cloudpilot.attempt": "1",
+    },
+    inspection: {
+      Image: MANAGED_ID, HostConfig: { Privileged: false }, RestartCount: 0,
+      State: { Status: "running", Running: true, StartedAt },
+      NetworkSettings: {
+        Networks: { [NETWORK_NAME]: { NetworkID: network.Id } },
+        Ports: { "3000/tcp": [binding], "8080/tcp": null },
+      },
+    },
+  };
+  docker.containers.push(container);
+  await withServer(env, docker, async (base) => {
+    const inventory = (token: string) => fetch(`${base}/v1/release/running-runtimes`, { headers: auth(token) });
+    for (const token of [BUILD_TOKEN, RUNTIME_TOKEN, "incorrect-token"]) {
+      assert.equal((await inventory(token)).status, 401);
+    }
+    const read = await inventory(RELEASE_OBSERVER_TOKEN);
+    assert.equal(read.status, 200);
+    assert.equal(read.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await read.json(), {
+      backend_id: env.BACKEND_ID, bind_address: env.HOST_BIND_ADDRESS, network_prefix: "cloudpilot",
+      runtimes: [{
+        container_id: Id, image_id: MANAGED_ID, runtime_id: container.Labels["cloudpilot.runtimeInstanceId"],
+        deployment_id: container.Labels["cloudpilot.deploymentId"], project_id: PROJECT_ID, workspace_id: WORKSPACE_ID,
+        attempt: "1", network_name: NETWORK_NAME, network_id: network.Id, ports: { "3000/tcp": [binding] },
+        started_at: StartedAt, restart_count: 0,
+      }],
+    });
+    assert.equal((await fetch(`${base}/v1/containers/${Id}`, {
+      method: "DELETE", headers: auth(RELEASE_OBSERVER_TOKEN),
+    })).status, 401);
+    docker.containers.push({
+      Id: "e".repeat(64), Name: "unapproved-runtime", ImageID: MANAGED_ID, Labels: {},
+      publishedPorts: [{ IP: env.HOST_BIND_ADDRESS, PublicPort: 32769 }],
+    });
+    assert.equal((await inventory(RELEASE_OBSERVER_TOKEN)).status, 409);
+    docker.containers.pop();
+    container.Labels["cloudpilot.backend"] = "wrong-backend";
+    assert.equal((await inventory(RELEASE_OBSERVER_TOKEN)).status, 409);
+    container.Labels["cloudpilot.backend"] = env.BACKEND_ID;
+    network.Labels["cloudpilot.workspaceId"] = OTHER_WORKSPACE_ID;
+    assert.equal((await inventory(RELEASE_OBSERVER_TOKEN)).status, 409);
+    network.Labels["cloudpilot.workspaceId"] = WORKSPACE_ID;
+    docker.failInspect = true;
+    assert.equal((await inventory(RELEASE_OBSERVER_TOKEN)).status, 502);
+    docker.failInspect = false;
+    container.inspection!.Image = FOREIGN_ID;
+    container.Labels["cloudpilot.image-id"] = FOREIGN_ID;
+    assert.equal((await inventory(RELEASE_OBSERVER_TOKEN)).status, 409);
+    assert.equal(docker.containers[0]?.Id, Id);
+  });
+});
 
 /** Minimal valid ustar archive containing one file. */
 function tarWithFile(name: string, content: string): Buffer {

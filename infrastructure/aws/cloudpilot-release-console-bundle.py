@@ -44,6 +44,7 @@ PHASE6_TOOLKIT = (
     "infrastructure/nginx/alerts-dedicated.conf",
     "infrastructure/nginx/access-restricted-alerts.conf",
     "infrastructure/aws/cloudpilot-release-phase6.py",
+    "infrastructure/aws/cloudpilot-firewall-snapshot.sh",
     "infrastructure/aws/cloudpilot-release-hosting-schema.json",
     "infrastructure/aws/workload-hosting",
     "infrastructure/nginx/workload-site.conf.template",

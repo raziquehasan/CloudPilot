@@ -1,5 +1,6 @@
 """Offline collector regressions. Filesystem tests require a disposable Linux root."""
 import importlib.util
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,160 @@ IDENTITY = {"boot_id": "12345678-1234-1234-1234-123456789abc",
 NOW = 123456789
 MODE = "deploy"
 GATE = "queue-drain"
+RUNTIME = "00000001-1000-4000-8000-000000000001"
+DEPLOYMENT = "00000002-1000-4000-8000-000000000002"
+PROJECT = "00000003-1000-4000-8000-000000000003"
+WORKSPACE = "00000004-1000-4000-8000-000000000004"
+BUILD = "00000005-1000-4000-8000-000000000005"
+
+
+def retention_scope():
+    return dict(IDENTITY, old_sha=collector.OLD, new_sha=collector.NEW, mode="deploy", reference="approval-1",
+                interval_seconds=1, retained_runtimes=[RUNTIME],
+                expected_workloads=dict.fromkeys(list(collector.DB_TABLES)[:4], 1),
+                backend_transport={
+                    "topology": "ssh-tunnel", "unit": "cloudpilot-execution-tunnel.service",
+                    "listen": "127.0.0.1", "local_port": 18094, "destination": "cloudpilot-tunnel@172.31.14.213",
+                    "remote_listen": "127.0.0.1", "remote_port": 18094,
+                    "identity_file": "/fixture/key", "known_hosts": "/fixture/hosts",
+                    "host_key_sha256": "SHA256:" + "A" * 43, "upstream_port": 18090,
+                }, isolated_retention={
+                    "backend_id": "backend-test", "bind_address": "172.31.14.213", "network_prefix": "cloudpilot",
+                    "port_min": 20000, "port_max": 60999, "network": {
+                        "region": "ap-south-1", "vpc_id": "vpc-01234567", "backend_instance": "i-01234567",
+                        "control_instance": "i-12345678", "control_sg": "sg-01234567", "control_address": "172.31.8.205",
+                        "firewall_sha256": "f" * 64,
+                    }, "runtimes": [{
+                        "runtime_id": RUNTIME, "deployment_id": DEPLOYMENT, "project_id": PROJECT,
+                        "workspace_id": WORKSPACE, "container_id": "a" * 64, "image_id": "sha256:" + "b" * 64,
+                        "network_id": "c" * 64, "attempt": 1, "container_port": 3000, "host_port": 32768,
+                        "started_at": "2026-01-01T00:00:00.123456789Z", "restart_count": 0, "health_path": "/",
+                    }],
+                })
+
+
+class RetentionTests(unittest.TestCase):
+    def test_scope_validation_rejects_unapproved_addresses_and_tampering(self):
+        scope = retention_scope()
+        self.assertEqual(collector.approved_retention(scope)[0], [RUNTIME])
+        with patch.object(collector, "PHASE6", True), patch.object(collector, "secure_json", return_value=scope):
+            self.assertEqual(collector.load_scope(IDENTITY, "deploy", "database-outbox-drain"), scope)
+            for address in ("172.31.14.214", "8.8.8.8", "0.0.0.0", "127.0.0.1"):
+                with self.subTest(address=address), patch.dict(scope["isolated_retention"], bind_address=address):
+                    with self.assertRaisesRegex(collector.Refusal, "invalid-isolated-runtime-policy"):
+                        collector.load_scope(IDENTITY, "deploy", "database-outbox-drain")
+            for port in (0, 19999, 61000, 65536, True):
+                with self.subTest(port=port), patch.dict(scope["isolated_retention"]["runtimes"][0], host_port=port):
+                    with self.assertRaisesRegex(collector.Refusal, "invalid-isolated-runtime-approval"):
+                        collector.load_scope(IDENTITY, "deploy", "database-outbox-drain")
+            with patch.dict(scope, arbitrary_override=True):
+                with self.assertRaisesRegex(collector.Refusal, "unapproved-observer-scope"):
+                    collector.load_scope(IDENTITY, "deploy", "database-outbox-drain")
+            with self.assertRaisesRegex(collector.Refusal, "unapproved-observer-scope"):
+                collector.load_scope(IDENTITY, "resume", "database-outbox-drain")
+
+    def test_isolated_approval_changes_invalidate_evidence(self):
+        scope = retention_scope()
+        with (patch.object(collector, "PHASE6", True),
+              patch.object(collector, "verify_backend_transport", return_value={"invocation": "fixture"})):
+            binding = collector.evidence_binding("deploy", scope)
+            record = collector.evidence("database-outbox-drain", "deploy", IDENTITY, "approval-1", NOW, binding)
+            for path, key, value in (
+                (("isolated_retention",), "backend_id", "different-backend"),
+                (("isolated_retention",), "bind_address", "172.31.14.214"),
+                (("isolated_retention",), "port_min", 21000),
+                (("isolated_retention", "network"), "firewall_sha256", "0" * 64),
+                (("isolated_retention", "runtimes", 0), "container_id", "e" * 64),
+                (("isolated_retention", "runtimes", 0), "host_port", 32769),
+            ):
+                modified = deepcopy(scope)
+                target = modified
+                for part in path:
+                    target = target[part]
+                target[key] = value
+                digest = collector.evidence_binding("deploy", modified)
+                with self.subTest(key=key), self.assertRaisesRegex(collector.Refusal, "conflicting-evidence"):
+                    collector.validate_record(record, "database-outbox-drain", "deploy", IDENTITY, NOW, digest)
+
+    def test_backend_runtime_observation_refuses_identity_binding_or_restart_drift(self):
+        policy = retention_scope()["isolated_retention"]
+        document = {"backend_id": "backend-test", "bind_address": "172.31.14.213", "network_prefix": "cloudpilot",
+                    "runtimes": [{
+                        "runtime_id": RUNTIME, "deployment_id": DEPLOYMENT, "project_id": PROJECT,
+                        "workspace_id": WORKSPACE, "container_id": "a" * 64, "image_id": "sha256:" + "b" * 64,
+                        "network_id": "c" * 64, "attempt": "1", "network_name": "cloudpilot-net-" + PROJECT,
+                        "ports": {"3000/tcp": [{"HostIp": "172.31.14.213", "HostPort": "32768"}]},
+                        "started_at": "2026-01-01T00:00:00.123456789Z", "restart_count": 0,
+                    }]}
+        collector.verify_retained_backend(document, policy)
+        with patch.dict(document, backend_id="other"), self.assertRaises(collector.Refusal):
+            collector.verify_retained_backend(document, policy)
+        for key, value in (("container_id", "d" * 64), ("image_id", "sha256:" + "d" * 64),
+                           ("runtime_id", PROJECT), ("project_id", WORKSPACE), ("deployment_id", RUNTIME),
+                           ("workspace_id", PROJECT), ("restart_count", 1), ("started_at", "2026-01-01T00:00:01Z"),
+                           ("ports", {"3000/tcp": [{"HostIp": "0.0.0.0", "HostPort": "32768"}]})):
+            with self.subTest(key=key), patch.dict(document["runtimes"][0], {key: value}):
+                with self.assertRaises(collector.Refusal):
+                    collector.verify_retained_backend(document, policy)
+        with patch.dict(document, runtimes=document["runtimes"] * 2), self.assertRaises(collector.Refusal):
+            collector.verify_retained_backend(document, policy)
+
+    def test_backend_authentication_and_availability(self):
+        scope = retention_scope()
+        with (patch.object(collector, "secure_json", return_value={"token": "t" * 32}),
+              patch.object(collector.http.client, "HTTPConnection") as factory):
+            connection = factory.return_value
+            response = connection.getresponse.return_value.__enter__.return_value
+            for status, reason in ((401, "authentication-failed"), (403, "authentication-failed"),
+                                   (409, "observation-unavailable"), (503, "observation-unavailable")):
+                response.status = status
+                with self.subTest(status=status), self.assertRaisesRegex(collector.Refusal, reason):
+                    collector.fetch_retained_backend(scope["backend_transport"])
+            connection.request.side_effect = ConnectionRefusedError()
+            with self.assertRaisesRegex(collector.Refusal, "observation-unavailable"):
+                collector.fetch_retained_backend(scope["backend_transport"])
+            factory.assert_called_with("127.0.0.1", 18094, timeout=5)
+
+    def test_live_security_group_allows_only_pinned_control_plane_and_retained_ports(self):
+        policy = retention_scope()["isolated_retention"]
+        pins = policy["network"]
+        group = "sg-01234568"
+        owner = "123456789012"
+        def interface(instance, address, attached_group):
+            return {"VpcId": pins["vpc_id"], "OwnerId": owner, "Status": "in-use", "PrivateIpAddress": address,
+                    "Attachment": {"InstanceId": instance, "Status": "attached"}, "Groups": [{"GroupId": attached_group}]}
+        backend = interface(pins["backend_instance"], policy["bind_address"], group)
+        control = interface(pins["control_instance"], pins["control_address"], pins["control_sg"])
+        rule = {"GroupId": group, "GroupOwnerId": owner, "IsEgress": False, "IpProtocol": "tcp",
+                "FromPort": 20000, "ToPort": 60999, "ReferencedGroupInfo": {"GroupId": pins["control_sg"], "UserId": owner}}
+        def verify(rules, sources):
+            with patch.object(collector, "aws_network_read", side_effect=[
+                {"NetworkInterfaces": [backend]}, {"NetworkInterfaces": sources}, {"SecurityGroupRules": rules},
+            ]):
+                collector.verify_isolated_security_groups(policy)
+        verify([rule], [control])
+        for combined, sources, reason in (
+            ([rule, dict(rule, CidrIpv4="0.0.0.0/0")], [control], "ingress-source"),
+            ([rule, dict(rule, CidrIpv6="::/0")], [control], "ingress-source"),
+            ([dict(rule, IpProtocol="-1")], [control], "ingress-protocol"),
+            ([dict(rule, FromPort=32769)], [control], "port-not-authorized"),
+            ([rule], [control, dict(control)], "network-interfaces"),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(collector.Refusal, reason):
+                verify(combined, sources)
+
+    def test_phase6_drain_observes_backend_twice_and_rejects_drift(self):
+        for mode in ("deploy", "resume", "rollback"):
+            scope = dict(retention_scope(), mode=mode)
+            with (self.subTest(mode=mode), patch.object(collector, "PHASE6", True),
+                  patch.object(collector, "database_counts", return_value={"retained_runtimes": 1}),
+                  patch.object(collector, "require_dispatch_settled", return_value={}),
+                  patch.object(collector.time, "sleep"), patch.object(collector, "observe_isolated_retention") as observe):
+                collector.observe_drain("database-outbox-drain", scope)
+                self.assertEqual(observe.call_count, 2)
+                observe.side_effect = [None, collector.Refusal("unapproved-backend-runtime-observation")]
+                with self.assertRaisesRegex(collector.Refusal, "unapproved-backend-runtime-observation"):
+                    collector.observe_drain("database-outbox-drain", scope)
 
 
 class EvidenceTests(unittest.TestCase):
@@ -30,7 +185,7 @@ class EvidenceTests(unittest.TestCase):
                     return stack.enter_context(patch.object(collector, name, **kwargs))
 
                 mock("PHASE6", new=True)
-                stack.enter_context(patch.object(collector.os, "geteuid", return_value=0))
+                stack.enter_context(patch.object(collector.os, "geteuid", return_value=0, create=True))
                 stack.enter_context(patch.object(collector.sys.stdin, "isatty", return_value=True))
                 stack.enter_context(patch.object(collector.time, "time", return_value=NOW))
                 identity = mock("scope_identity", return_value=IDENTITY)
@@ -575,6 +730,122 @@ class DisposableServiceTests(unittest.TestCase):
                 with self.assertRaisesRegex(collector.Refusal, "unexpected-database-status"):
                     collector.database_counts(scope)
 
+
+@unittest.skipUnless(os.environ.get("CLOUDPILOT_DISPOSABLE_FIXTURE") == "yes" and os.environ.get("FIXTURE_POSTGRES_PORT"),
+                     "requires an explicitly disposable PostgreSQL server")
+class DisposableRetentionTests(unittest.TestCase):
+    def test_phase6_retained_cohort_on_postgresql(self):
+        port = os.environ["FIXTURE_POSTGRES_PORT"]
+        client = os.environ.get("FIXTURE_PSQL", "psql")
+        db = "retention_fixture"
+        fixture_user = "retention_reader"
+        runtime_columns = """
+ id uuid, "deploymentId" uuid, "projectId" uuid, "workspaceId" uuid, "readyAt" timestamptz,
+ "hostBindingAddress" text, "hostPort" integer, "containerId" text, "imageId" text,
+ "runtimeAttempt" integer, "containerPort" integer, "networkName" text, "buildId" uuid
+"""
+        def execute(sql, database=db):
+            result = subprocess.run([client, "-XwqAt", "-F", "|", "-v", "ON_ERROR_STOP=1",
+                                     "-h", "127.0.0.1", "-p", port, "-U", "postgres", "-d", database],
+                                    env=dict(os.environ, PGPASSWORD="fixture-admin"), input=sql, text=True,
+                                    capture_output=True, check=True, timeout=10)
+            return result.stdout.strip()
+
+        execute(f"CREATE ROLE {fixture_user} LOGIN PASSWORD 'fixture-retention';", "postgres")
+        self.addCleanup(execute, f"DROP ROLE {fixture_user};", "postgres")
+        execute(f"CREATE DATABASE {db}", "postgres")
+        self.addCleanup(execute, f"DROP DATABASE {db};", "postgres")
+        tables = []
+        for table, (_, *columns) in collector.DB_TABLES.items():
+            fields = [f'"{column}" {"uuid" if column.endswith("Token") else "timestamptz"}' for column in columns]
+            extras = {"deployments": 'id uuid, "projectId" uuid, "workspaceId" uuid',
+                      "deployment_builds": 'id uuid, "deploymentId" uuid, "projectId" uuid, "workspaceId" uuid, "imageId" text',
+                      "deployment_runtime_instances": runtime_columns}.get(table)
+            tables.append(f"CREATE TABLE public.{table} ({', '.join(['status text NOT NULL', *fields] + ([extras] if extras else []))});")
+        execute("\n".join(tables) + f"""
+CREATE TABLE public.projects (id uuid, "workspaceId" uuid);
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO {fixture_user};
+GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {fixture_user};
+INSERT INTO public.projects VALUES ('{PROJECT}', '{WORKSPACE}');
+INSERT INTO public.deployments (status, id, "projectId", "workspaceId")
+ VALUES ('RUNNING', '{DEPLOYMENT}', '{PROJECT}', '{WORKSPACE}');
+INSERT INTO public.deployment_builds (status, id, "deploymentId", "projectId", "workspaceId", "imageId")
+ VALUES ('SUCCEEDED', '{BUILD}', '{DEPLOYMENT}', '{PROJECT}', '{WORKSPACE}', 'sha256:{"b" * 64}');
+INSERT INTO public.deployment_source_preparations (status) VALUES ('READY');
+""")
+        database_oid, system_identifier = map(int, execute(
+            "SELECT oid, (SELECT system_identifier FROM pg_control_system()) "
+            "FROM pg_database WHERE datname=current_database();").split("|"))
+        scope = retention_scope()
+        runtime = scope["isolated_retention"]["runtimes"][0]
+        insert = f"""
+INSERT INTO public.deployment_runtime_instances
+(status, id, "deploymentId", "projectId", "workspaceId", "readyAt", "hostBindingAddress", "hostPort", "containerId",
+ "imageId", "runtimeAttempt", "containerPort", "networkName", "buildId")
+VALUES ('RUNNING', '{RUNTIME}', '{DEPLOYMENT}', '{PROJECT}', '{WORKSPACE}', now(), '172.31.14.213',
+        32768, '{runtime["container_id"]}', '{runtime["image_id"]}', 1, 3000, 'cloudpilot-net-{PROJECT}', '{BUILD}');
+"""
+        execute(insert)
+        def run(args, sql, environment, **kwargs):
+            result = subprocess.run([client, *args[1:]], input=sql, text=True, capture_output=True,
+                                    env={**os.environ, **environment, "PGPASSWORD": "fixture-retention"},
+                                    timeout=kwargs.get("deadline", 8))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+
+        with (patch.object(collector, "PHASE6", True), patch.object(collector, "run", side_effect=run),
+              patch.object(collector, "postgres_target", return_value={
+                  "port": port, "dbname": db, "user": fixture_user, "host": "127.0.0.1"}),
+              patch.object(collector, "migration_target", return_value={
+                  "database": db, "database_oid": database_oid, "system_identifier": system_identifier})):
+            self.assertEqual(collector.database_counts(scope)["retained_runtimes"], 1)
+            for assignment in (
+                '"hostBindingAddress" = \'172.31.14.214\'', '"hostBindingAddress" = \'8.8.8.8\'',
+                '"hostBindingAddress" = \'0.0.0.0\'', '"hostBindingAddress" = \'127.0.0.1\'',
+                '"hostPort" = 65536', '"hostPort" = 19999', '"hostPort" = 32769', '"readyAt" = NULL',
+                f'''"containerId" = '{"e" * 64}' ''', f'''"imageId" = 'sha256:{"e" * 64}' ''',
+                f'''"workspaceId" = '{PROJECT}' ''', f'''"projectId" = '{WORKSPACE}' ''',
+                f'''"deploymentId" = '{RUNTIME}' ''', '"runtimeAttempt" = 2', '"containerPort" = 3001',
+                '"networkName" = \'different\'',
+            ):
+                with self.subTest(assignment=assignment):
+                    execute(f"UPDATE public.deployment_runtime_instances SET {assignment}")
+                    with self.assertRaisesRegex(collector.Refusal, "unapproved-running-workload"):
+                        collector.database_counts(scope)
+                    execute("DELETE FROM public.deployment_runtime_instances;" + insert)
+            for mutation, cleanup, reason in (
+                (f"""UPDATE public.deployment_runtime_instances SET "executionLeaseToken" = '{RUNTIME}'""",
+                 'UPDATE public.deployment_runtime_instances SET "executionLeaseToken" = NULL', "database-leases-present"),
+                ('''UPDATE public.deployments SET "executionLeaseExpiresAt" = now()''',
+                 'UPDATE public.deployments SET "executionLeaseExpiresAt" = NULL', "database-leases-present"),
+                (f"""INSERT INTO public.deployments (status, id) VALUES ('RUNNING', '{RUNTIME}')""",
+                 f"DELETE FROM public.deployments WHERE id = '{RUNTIME}'", "unapproved-running-workload"),
+                (insert.replace(RUNTIME, DEPLOYMENT),
+                 f"DELETE FROM public.deployment_runtime_instances WHERE id = '{DEPLOYMENT}'",
+                 "unapproved-running-workload"),
+                ("INSERT INTO public.deployment_builds (status) VALUES ('FAILED')",
+                 "DELETE FROM public.deployment_builds WHERE status = 'FAILED'", "workload-cohort-mismatch"),
+                ("DELETE FROM public.projects", f"INSERT INTO public.projects VALUES ('{PROJECT}', '{WORKSPACE}')",
+                 "unapproved-running-workload"),
+                ('''UPDATE public.deployment_builds SET "imageId" = 'different' ''',
+                 f'''UPDATE public.deployment_builds SET "imageId" = '{runtime["image_id"]}' ''',
+                 "unapproved-running-workload"),
+            ):
+                with self.subTest(reason=reason, mutation=mutation):
+                    execute(mutation)
+                    with self.assertRaisesRegex(collector.Refusal, reason):
+                        collector.database_counts(scope)
+                    execute(cleanup)
+            execute("""UPDATE public.deployment_runtime_instances SET "hostBindingAddress" = '127.0.0.1'""")
+            local = {k: v for k, v in scope.items() if k not in ("isolated_retention", "backend_transport")}
+            with patch.object(collector, "observe_loopback_retention", return_value="a" * 64) as observe:
+                self.assertEqual(collector.database_counts(local)["retained_runtimes"], 1)
+                self.assertEqual(observe.call_args.args[0][0]["containerId"], runtime["container_id"])
+                execute(insert.replace(RUNTIME, DEPLOYMENT).replace("172.31.14.213", "127.0.0.1")
+                        .replace(runtime["container_id"], "d" * 64))
+                execute(f"INSERT INTO public.deployments (status, id) VALUES ('RUNNING', '{RUNTIME}')")
+                with self.assertRaisesRegex(collector.Refusal, "unapproved-running-workload"):
+                    collector.database_counts(dict(local, retained_runtimes=[RUNTIME, DEPLOYMENT]))
 
 @unittest.skipUnless(hasattr(os, "geteuid"), "POSIX filesystem semantics required")
 class TransportTests(unittest.TestCase):
