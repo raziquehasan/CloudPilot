@@ -6,6 +6,7 @@ import configparser
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -44,6 +45,11 @@ GATES = (
 )
 REFER = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
 UID = r"[1-9][0-9]*"
+UUID = r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
+DOCKER_ID = r"[a-f0-9]{64}"
+IMAGE_ID = "sha256:" + DOCKER_ID
+STARTED_AT = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z"
+PRIVATE_NETWORKS = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 DEPENDENCY_ENV = {"DATABASE_URL", "REDIS_URL", "QUEUE_PREFIX"}
 QUEUES = ("deployment", "build", "runtime", "rollback", "diagnostic")
 STATES = {
@@ -270,6 +276,72 @@ def publish(path, record, identity, binding=None):
                     pass
 
 
+def matches(value, pattern):
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def private_ipv4(value):
+    try:
+        address = ipaddress.IPv4Address(value)
+    except ipaddress.AddressValueError:
+        return False
+    return any(address in net for net in PRIVATE_NETWORKS)
+
+
+def approved_retention(scope):
+    retained = scope.get("retained_runtimes")
+    require(isinstance(retained, list) and len(retained) <= 16
+            and all(matches(item, UUID) for item in retained)
+            and len(set(retained)) == len(retained), "invalid-retained-runtimes")
+    if "isolated_retention" not in scope:
+        return retained, None
+    policy = scope["isolated_retention"]
+    require(isinstance(policy, dict) and set(policy) == {
+        "backend_id", "bind_address", "network_prefix", "port_min", "port_max", "runtimes", "network",
+    }, "invalid-isolated-retention")
+    transport = approved_backend_transport(scope)
+    address = policy["bind_address"]
+    require(matches(address, r"[0-9.]{7,15}") and private_ipv4(address)
+            and transport is not None and address == transport["destination"].partition("@")[2]
+            and matches(policy["backend_id"], REFER)
+            and matches(policy["network_prefix"], r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}")
+            and type(policy["port_min"]) is int and type(policy["port_max"]) is int
+            and 1024 <= policy["port_min"] <= policy["port_max"] <= 65535,
+            "invalid-isolated-runtime-policy")
+    network = policy["network"]
+    require(isinstance(network, dict) and set(network) == {
+        "region", "vpc_id", "backend_instance", "control_instance", "control_sg",
+        "control_address", "firewall_sha256",
+    } and matches(network["region"], r"[a-z]{2}(?:-[a-z]+)+-[0-9]")
+        and matches(network["vpc_id"], r"vpc-[a-f0-9]{8}(?:[a-f0-9]{9})?")
+        and all(matches(network[key], r"i-[a-f0-9]{8}(?:[a-f0-9]{9})?")
+                for key in ("backend_instance", "control_instance"))
+        and network["backend_instance"] != network["control_instance"]
+        and matches(network["control_sg"], r"sg-[a-f0-9]{8}(?:[a-f0-9]{9})?")
+        and matches(network["control_address"], r"[0-9.]{7,15}") and private_ipv4(network["control_address"])
+        and network["control_address"] != address
+        and matches(network["firewall_sha256"], DOCKER_ID), "invalid-isolated-network-policy")
+    runtimes = policy["runtimes"]
+    require(isinstance(runtimes, list) and len(runtimes) == len(retained), "invalid-isolated-runtime-cohort")
+    for item in runtimes:
+        require(isinstance(item, dict) and set(item) == {
+            "runtime_id", "deployment_id", "project_id", "workspace_id", "container_id", "image_id",
+            "attempt", "container_port", "host_port", "started_at", "restart_count", "network_id", "health_path",
+        } and all(matches(item[key], UUID) for key in ("runtime_id", "deployment_id", "project_id", "workspace_id"))
+            and matches(item["container_id"], DOCKER_ID) and matches(item["image_id"], IMAGE_ID)
+            and matches(item["network_id"], DOCKER_ID) and matches(item["started_at"], STARTED_AT)
+            and type(item["attempt"]) is int and 1 <= item["attempt"] <= 2147483647
+            and type(item["restart_count"]) is int and 0 <= item["restart_count"] <= 2147483647
+            and type(item["container_port"]) is int and 1 <= item["container_port"] <= 65535
+            and matches(item["health_path"], r"/[A-Za-z0-9/_.~-]{0,255}")
+            and type(item["host_port"]) is int and policy["port_min"] <= item["host_port"] <= policy["port_max"],
+            "invalid-isolated-runtime-approval")
+    require({item["runtime_id"] for item in runtimes} == set(retained)
+            and all(len({item[key] for item in runtimes}) == len(retained)
+                    for key in ("deployment_id", "container_id", "host_port")), "invalid-isolated-runtime-cohort")
+    return retained, policy
+
+
 def load_scope(identity, mode, gate):
     scope = secure_json(scope_path())
     require(scope.get("old_sha") == OLD and scope.get("new_sha") == NEW
@@ -288,15 +360,18 @@ def load_scope(identity, mode, gate):
                 and isinstance(scope.get("redis_username"), str)
                 and re.fullmatch(REFER, scope["redis_username"])
                 and isinstance(scope.get("redis_auth"), str) and scope["redis_auth"], "invalid-redis-scope")
-    if gate == "database-outbox-drain":
+    if gate == "database-outbox-drain" or (PHASE6 and "isolated_retention" in scope):
         expected = scope.get("expected_workloads")
         require(isinstance(expected, dict) and set(expected) == set(list(DB_TABLES)[:4])
                 and all(type(n) is int and n >= 0 for n in expected.values()), "missing-approved-workload-counts")
         if PHASE6:
-            retained = scope.get("retained_runtimes")
-            require(isinstance(retained, list) and len(retained) <= 16
-                    and all(isinstance(item, str) and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", item)
-                            for item in retained) and len(set(retained)) == len(retained), "invalid-retained-runtimes")
+            approved_retention(scope)
+    if PHASE6 and "isolated_retention" in scope:
+        require(set(scope) <= set(identity) | {
+            "old_sha", "new_sha", "mode", "redis_port", "redis_db", "redis_prefix", "redis_username", "redis_auth",
+            "reference", "interval_seconds", "expected_workloads", "retained_runtimes", "isolated_retention",
+            "backend_transport", "approved_repositories", "dependency_containers", "previous_worker_stopped",
+        }, "unapproved-observer-scope")
     return scope
 
 
@@ -402,6 +477,9 @@ SELECT 'pinned_database', CASE WHEN current_database() = '{pinned["database"]}'
     rows = {}
     for line in output.splitlines():
         key, separator, count = line.partition("|")
+        if PHASE6 and separator and key == "retained_runtime_rows" and key not in rows:
+            rows[key] = json.loads(count, object_pairs_hook=unique_dict)
+            continue
         require(separator and re.fullmatch(r"[a-z_]+(?:\.(?:leases|status\.[A-Z_]+))?", key)
                 and re.fullmatch(r"[0-9]+", count) and key not in rows, "invalid-database-counts")
         rows[key] = int(count)
@@ -419,18 +497,12 @@ def database_counts(scope):
         if columns:
             queries.append(lease_sql(table, columns))
     if PHASE6:
-        retained = scope["retained_runtimes"]
-        pinned = ", ".join(f"'{item}'::uuid" for item in retained) if retained else "NULL::uuid"
-        queries.append(f"""
-SELECT 'retained_runtimes', count(*) FROM public.deployment_runtime_instances r
-JOIN public.deployments d ON d.id = r."deploymentId" AND d."projectId" = r."projectId"
- AND d."workspaceId" = r."workspaceId"
-WHERE r.id IN ({pinned}) AND r.status = 'RUNNING' AND d.status = 'RUNNING' AND r."readyAt" IS NOT NULL
- AND r."hostBindingAddress" = '127.0.0.1' AND r."hostPort" BETWEEN 1 AND 65535;
-""")
+        retained, policy = approved_retention(scope)
+        queries.append(retained_workload_query(retained, policy))
     counts = postgres("\n".join(queries))
     if PHASE6:
         require(counts["retained_runtimes"] == len(retained)
+                and counts["retained_deployments"] == len(retained)
                 and counts.get("deployment_runtime_instances.status.RUNNING", 0) == len(retained)
                 and counts.get("deployments.status.RUNNING", 0) == len(retained), "unapproved-running-workload")
     for table, (allowed, *columns) in DB_TABLES.items():
@@ -444,7 +516,98 @@ WHERE r.id IN ({pinned}) AND r.status = 'RUNNING' AND d.status = 'RUNNING' AND r
         if table in scope["expected_workloads"]:
             require(sum(cohort) == scope["expected_workloads"][table],
                     "workload-cohort-mismatch")
+    runtime_rows = counts.pop("retained_runtime_rows", None)
+    if PHASE6 and retained and policy is None:
+        require(isinstance(runtime_rows, list) and len(runtime_rows) == len(retained),
+                "missing-loopback-runtime-observations")
+        counts["loopback_runtime_binding"] = observe_loopback_retention(runtime_rows)
     return counts
+
+
+def retained_workload_query(retained, policy):
+    local_rows = policy is None and bool(retained)
+    if policy is None:
+        pinned = ", ".join(f"'{item}'::uuid" for item in retained) or "NULL::uuid"
+        predicate = f"""r.id IN ({pinned}) AND r."hostBindingAddress" = '127.0.0.1'
+ AND r."hostPort" BETWEEN 1 AND 65535"""
+        approved = ""
+    else:
+        # The approval has already validated every literal's type and alphabet. Use one
+        # composite comparison so IDs or ports cannot be borrowed from another approved row.
+        values = ",\n".join(
+            f"""('{i["runtime_id"]}'::uuid, '{i["deployment_id"]}'::uuid, '{i["project_id"]}'::uuid,
+ '{i["workspace_id"]}'::uuid, '{i["container_id"]}', '{i["image_id"]}', {i["attempt"]},
+ {i["container_port"]}, {i["host_port"]}, '{policy["network_prefix"]}-net-{i["project_id"]}')"""
+            for i in policy["runtimes"])
+        approved = f"""
+JOIN public.projects p ON p.id = r."projectId" AND p."workspaceId" = r."workspaceId"
+JOIN public.deployment_builds b ON b.id = r."buildId" AND b."deploymentId" = r."deploymentId"
+ AND b."projectId" = r."projectId" AND b."workspaceId" = r."workspaceId"
+ AND b.status = 'SUCCEEDED' AND b."imageId" = r."imageId"
+"""
+        predicate = "false"
+        if values:
+            approved += f"""
+JOIN (VALUES {values}) AS a(id, deployment, project, workspace, container, image, attempt,
+                            container_port, host_port, network)
+ ON (r.id, r."deploymentId", r."projectId", r."workspaceId", r."containerId", r."imageId",
+     r."runtimeAttempt", r."containerPort", r."hostPort", r."networkName")
+  = (a.id, a.deployment, a.project, a.workspace, a.container, a.image,
+     a.attempt, a.container_port, a.host_port, a.network)
+"""
+            predicate = f"""r."hostBindingAddress" = '{policy["bind_address"]}'
+ AND r."hostPort" BETWEEN {policy["port_min"]} AND {policy["port_max"]}"""
+    projection = """r.id, r."deploymentId", r."projectId", r."workspaceId", r."runtimeAttempt",
+ r."containerId", r."imageId", r."containerPort", r."hostPort", r."networkName" """ if local_rows else 'r."deploymentId"'
+    rows = """
+UNION ALL SELECT 'retained_runtime_rows', COALESCE(jsonb_agg(eligible), '[]'::jsonb)::text FROM eligible
+""" if local_rows else ""
+    return f"""
+WITH eligible AS (
+SELECT {projection} FROM public.deployment_runtime_instances r
+JOIN public.deployments d ON d.id = r."deploymentId" AND d."projectId" = r."projectId"
+ AND d."workspaceId" = r."workspaceId"
+{approved}
+WHERE {predicate} AND r.status = 'RUNNING' AND d.status = 'RUNNING' AND r."readyAt" IS NOT NULL
+)
+SELECT 'retained_runtimes', count(*)::text FROM eligible
+UNION ALL SELECT 'retained_deployments', count(DISTINCT "deploymentId")::text FROM eligible
+{rows};
+"""
+
+
+def observe_loopback_retention(rows):
+    pinned = {row["containerId"] for row in rows}
+    require(len(pinned) == len(rows) and all(matches(container, DOCKER_ID) for container in pinned),
+            "invalid-loopback-container-identity")
+    live = run(["docker", "ps", "--no-trunc", "--filter", "label=cloudpilot.managed=true", "--format", "{{.ID}}"])
+    require(set(live.splitlines()) == pinned, "unapproved-loopback-runtime-cohort")
+    projection = ('[ {{json .Id}}, {{json .Image}}, {{json .Config.Labels}}, {{json .State}},'
+                  ' {{json .HostConfig.Privileged}}, {{json .NetworkSettings.Ports}}, {{json .RestartCount}} ]')
+    output = run(["docker", "container", "inspect", "--format", projection, *sorted(pinned)])
+    observations = {}
+    for line in output.splitlines():
+        container, image, labels, state, privileged, ports, restarts = json.loads(line, object_pairs_hook=unique_dict)
+        require(container not in observations, "duplicate-loopback-runtime-observation")
+        observations[container] = (image, labels, state, privileged, ports, restarts)
+    require(observations.keys() == pinned, "unapproved-loopback-runtime-cohort")
+    stable = []
+    for row in sorted(rows, key=lambda item: item["id"]):
+        container = row["containerId"]
+        image, labels, state, privileged, ports, restarts = observations[container]
+        expected = {"cloudpilot.managed": "true", "cloudpilot.runtimeInstanceId": row["id"],
+                    "cloudpilot.deploymentId": row["deploymentId"], "cloudpilot.projectId": row["projectId"],
+                    "cloudpilot.workspaceId": row["workspaceId"], "cloudpilot.attempt": str(row["runtimeAttempt"])}
+        require(all(labels.get(key) == value for key, value in expected.items())
+                and matches(image, IMAGE_ID) and image == row["imageId"] and privileged is False
+                and state.get("Running") is True and state.get("Status") == "running"
+                and matches(state.get("StartedAt"), STARTED_AT) and type(restarts) is int and restarts >= 0
+                and type(row["containerPort"]) is int and 1 <= row["containerPort"] <= 65535
+                and {port: value for port, value in ports.items() if value is not None} == {f"{row['containerPort']}/tcp": [
+                    {"HostIp": "127.0.0.1", "HostPort": str(row["hostPort"])}]},
+                "unapproved-loopback-runtime-observation")
+        stable.append((row, state["StartedAt"], restarts))
+    return hashlib.sha256(json.dumps(stable, sort_keys=True).encode("ascii")).hexdigest()
 
 
 def require_dispatch_settled():
@@ -1027,7 +1190,7 @@ def evidence_binding(mode, scope):
         return None
     keys = ("reference", "interval_seconds", "previous_worker_stopped", "redis_port", "redis_db", "redis_prefix",
             "redis_username", "approved_repositories", "dependency_containers", "expected_workloads",
-            "retained_runtimes", "backend_transport")
+            "retained_runtimes", "backend_transport", "isolated_retention")
     approved = {key: scope[key] for key in keys if key in scope}
     transport = approved_backend_transport(scope)
     live_transport = verify_backend_transport(transport) if transport is not None else None
@@ -1175,8 +1338,17 @@ def collect(mode, gate, write):
         identity = scope_identity()
         scope = load_scope(identity, mode, "dependency-health")
         binding = evidence_binding(mode, scope)
+
+        def metadata_firewall():
+            snapshot = console_firewall(mode, scope)
+            if PHASE6 and mode == "preflight" and "isolated_retention" in scope:
+                counts = database_counts(scope)
+                observe_isolated_retention(scope)
+                return snapshot, counts
+            return snapshot
+
         observer = {"dependency-health": lambda: console_dependency_health(scope),
-                    "metadata-firewall": lambda: console_firewall(mode, scope),
+                    "metadata-firewall": metadata_firewall,
                     "effective-flags": lambda: console_effective_flags(mode, scope)}[gate]
         first = observer()
         require(first == observer() and scope_identity() == identity and secure_json(scope_path()) == scope
@@ -1207,7 +1379,10 @@ def collect(mode, gate, write):
 
 def observe_drain(gate, scope):
     def database_and_dispatch(selected):
-        return {**database_counts(selected), **require_dispatch_settled()}
+        counts = {**database_counts(selected), **require_dispatch_settled()}
+        if PHASE6 and "isolated_retention" in selected:
+            observe_isolated_retention(selected)
+        return counts
 
     observer = {"queue-drain": queue_counts, "database-outbox-drain": database_and_dispatch,
                 "recovery-drain": recovery_counts}[gate]
@@ -1380,6 +1555,181 @@ def verify_backend_transport(transport):
             "backend-tunnel-process")
     require(unit_property(unit, "MainPID") == pid, "backend-tunnel-process")
     return {"invocation": invocation}
+
+
+def verify_retention_worker(policy, transport):
+    expected = {
+        "RUNTIME_EXECUTOR": "isolated", "ISOLATED_BACKEND_ID": policy["backend_id"],
+        "ISOLATED_RUNTIME_HOST": policy["bind_address"], "RUNTIME_NETWORK_PREFIX": policy["network_prefix"],
+        "ISOLATED_RUNTIME_PORT_MIN": str(policy["port_min"]), "ISOLATED_RUNTIME_PORT_MAX": str(policy["port_max"]),
+        "ISOLATED_RUNTIME_BACKEND_URL": f"http://{transport['listen']}:{transport['local_port']}",
+    }
+    defaults = {"RUNTIME_NETWORK_PREFIX": "cloudpilot", "ISOLATED_RUNTIME_PORT_MIN": "20000",
+                "ISOLATED_RUNTIME_PORT_MAX": "60999"}
+    unit = "cloudpilot-worker.service"
+    state, pid, invocation = (unit_property(unit, key) for key in ("ActiveState", "MainPID", "InvocationID"))
+    require(unit_property(unit, "NeedDaemonReload") == "no", "unapproved-unit-configuration")
+    configured = unit_dependency_environment(unit, set(expected))
+    require({**defaults, **configured} == expected, "isolated-retention-worker-policy-mismatch")
+    if state == "active":
+        require(matches(pid, UID), "unverified-service-process")
+        values = dict(entry.decode().split("=", 1) for entry in
+                      Path(f"/proc/{pid}/environ").read_bytes().split(b"\0") if entry)
+        require(all(values.get(key, defaults.get(key)) == value for key, value in expected.items()),
+                "isolated-retention-worker-policy-mismatch")
+    else:
+        require(state in {"inactive", "failed"} and pid == "0", "unverified-service-process")
+    require((state, pid, invocation) == tuple(unit_property(unit, key)
+            for key in ("ActiveState", "MainPID", "InvocationID")), "service-process-changed")
+
+
+def fetch_retained_backend(transport):
+    credential = secure_json(Path("/etc/cloudpilot/release-backend-observer.json"))
+    require(set(credential) == {"token"} and matches(credential["token"], r"[A-Za-z0-9_-]{32,128}"),
+            "invalid-backend-observer-credential")
+    connection = http.client.HTTPConnection(transport["listen"], transport["local_port"], timeout=5)
+    try:
+        connection.request("GET", "/v1/release/running-runtimes",
+                           headers={"Authorization": "Bearer " + credential["token"], "Cache-Control": "no-cache"})
+        with connection.getresponse() as response:
+            require(response.status not in {401, 403}, "backend-observer-authentication-failed")
+            require(response.status == 200, "backend-runtime-observation-unavailable")
+            raw = response.read(65537)
+            require(len(raw) <= 65536, "oversized-backend-runtime-observation")
+        return json.loads(raw, object_pairs_hook=unique_dict)
+    except (OSError, http.client.HTTPException, ValueError):
+        raise Refusal("backend-runtime-observation-unavailable") from None
+    finally:
+        connection.close()
+
+
+def verify_retained_backend(document, policy):
+    expected = []
+    for item in sorted(policy["runtimes"], key=lambda item: item["runtime_id"]):
+        row = {key: value for key, value in item.items() if key not in {"host_port", "container_port", "health_path"}}
+        row.update(attempt=str(item["attempt"]), network_name=f"{policy['network_prefix']}-net-{item['project_id']}",
+                   ports={f"{item['container_port']}/tcp": [
+                       {"HostIp": policy["bind_address"], "HostPort": str(item["host_port"])}]})
+        expected.append(row)
+    require(isinstance(document, dict) and isinstance(document.get("runtimes"), list)
+            and all(isinstance(row, dict) and matches(row.get("runtime_id"), UUID) for row in document["runtimes"]),
+            "invalid-backend-runtime-observation")
+    observed = dict(document, runtimes=sorted(document["runtimes"], key=lambda item: item["runtime_id"]))
+    approved = {"backend_id": policy["backend_id"], "bind_address": policy["bind_address"],
+                "network_prefix": policy["network_prefix"], "runtimes": expected}
+    # Compare JSON encodings to keep booleans and integral floats distinct from integers.
+    require(json.dumps(observed, sort_keys=True) == json.dumps(approved, sort_keys=True),
+            "unapproved-backend-runtime-observation")
+
+
+def aws_network_read(policy, operation, *arguments):
+    credentials = Path("/etc/cloudpilot/release-network.aws-credentials")
+    verify_private_file(credentials.lstat())
+    environment = {"AWS_SHARED_CREDENTIALS_FILE": str(credentials), "AWS_CONFIG_FILE": "/dev/null",
+                   "AWS_EC2_METADATA_DISABLED": "true", "AWS_MAX_ATTEMPTS": "1"}
+    output = run(["/usr/local/bin/aws", "--region", policy["network"]["region"], "--output", "json",
+                  "--no-cli-pager", "--cli-connect-timeout", "3", "--cli-read-timeout", "5", "ec2",
+                  operation, *arguments], extra_env=environment, deadline=12)
+    return json.loads(output, object_pairs_hook=unique_dict)
+
+
+def verify_isolated_security_groups(policy):
+    pins = policy["network"]
+    backend, control, source = (pins[key] for key in ("backend_instance", "control_instance", "control_sg"))
+    interfaces = aws_network_read(policy, "describe-network-interfaces", "--include-managed-resources", "--filters",
+                                  f"Name=attachment.instance-id,Values={backend}")
+    sources = aws_network_read(policy, "describe-network-interfaces", "--include-managed-resources",
+                              "--filters", f"Name=group-id,Values={source}")
+    require(len(interfaces["NetworkInterfaces"]) == len(sources["NetworkInterfaces"]) == 1,
+            "unapproved-isolated-network-interfaces")
+    backend_eni, = interfaces["NetworkInterfaces"]
+    control_eni, = sources["NetworkInterfaces"]
+    for interface, instance, address in ((backend_eni, backend, policy["bind_address"]),
+                                          (control_eni, control, pins["control_address"])):
+        attachment = interface["Attachment"]
+        require(attachment["InstanceId"] == instance and attachment["Status"] == "attached"
+                and interface["VpcId"] == pins["vpc_id"] and interface["PrivateIpAddress"] == address
+                and interface["Status"] == "in-use", "unapproved-isolated-network-interfaces")
+    groups = {entry["GroupId"] for entry in backend_eni["Groups"]}
+    owner = control_eni["OwnerId"]
+    require(matches(owner, r"[0-9]{12}") and backend_eni["OwnerId"] == owner
+            and groups and all(matches(group, r"sg-[a-f0-9]{8}(?:[a-f0-9]{9})?") for group in groups)
+            and source in {entry["GroupId"] for entry in control_eni["Groups"]}, "unapproved-isolated-security-groups")
+    result = aws_network_read(policy, "describe-security-group-rules", "--filters",
+                              "Name=group-id,Values=" + ",".join(sorted(groups)))
+    seen, intervals = set(), []
+    for rule in result["SecurityGroupRules"]:
+        group = rule["GroupId"]
+        require(group in groups and rule["GroupOwnerId"] == owner and type(rule["IsEgress"]) is bool,
+                "unapproved-isolated-security-groups")
+        seen.add(group)
+        if rule["IsEgress"]:
+            continue
+        reference = rule.get("ReferencedGroupInfo")
+        origins = set(rule) & {"CidrIpv4", "CidrIpv6", "PrefixListId", "ReferencedGroupInfo"}
+        require((origins == {"ReferencedGroupInfo"} and reference.get("GroupId") == source
+                 and reference.get("UserId") == owner and reference.get("VpcId", pins["vpc_id"]) == pins["vpc_id"]
+                 and "VpcPeeringConnectionId" not in reference)
+                or (origins == {"CidrIpv4"} and rule["CidrIpv4"] == pins["control_address"] + "/32"),
+                "unapproved-isolated-ingress-source")
+        start, end = rule.get("FromPort"), rule.get("ToPort")
+        require(rule.get("IpProtocol") == "tcp" and type(start) is int and type(end) is int
+                and 1 <= start <= end <= 65535, "unapproved-isolated-ingress-protocol")
+        intervals.append((start, end))
+    require(seen == groups, "unverified-isolated-security-groups")
+    for item in policy["runtimes"]:
+        require(any(start <= item["host_port"] <= end for start, end in intervals),
+                "isolated-runtime-port-not-authorized")
+
+
+def verify_isolated_firewall(policy, transport):
+    key = Path("/etc/cloudpilot/release-firewall-observer")
+    hosts = Path("/etc/cloudpilot/release-firewall-known-hosts")
+    verify_private_file(key.lstat())
+    with os.fdopen(os.open(hosts, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        verify_private_file(os.fstat(file.fileno()))
+        raw = file.read(4097)
+    require(len(raw) <= 4096, "backend-firewall-host-key")
+    fields = raw.decode("ascii").split()
+    require(len(fields) == 3 and fields[0] == policy["bind_address"]
+            and ssh_host_key_fingerprint(fields[1], fields[2]) == transport["host_key_sha256"],
+            "backend-firewall-host-key")
+    # Reuse the approved host identity with a separate key restricted to the snapshot command.
+    options = ["-o", f"UserKnownHostsFile={hosts}"]
+    for option in sorted(TUNNEL_OPTIONS - {"ExitOnForwardFailure=yes"}):
+        options.extend(("-o", option))
+    output = run(["ssh", "-F", "/dev/null", "-T", *options, "-i", str(key),
+                  "cloudpilot-firewall@" + policy["bind_address"], "cloudpilot-firewall-snapshot"], deadline=10)
+    require(output == policy["network"]["firewall_sha256"], "isolated-host-firewall-policy-changed")
+
+
+def probe_retained_runtime(policy, item):
+    connection = http.client.HTTPConnection(policy["bind_address"], item["host_port"], timeout=4,
+                                            source_address=(policy["network"]["control_address"], 0))
+    try:
+        connection.request("GET", item["health_path"])
+        with connection.getresponse() as response:
+            require(response.status == 200, "retained-runtime-health-failed")
+    except (OSError, http.client.HTTPException):
+        raise Refusal("retained-runtime-health-unavailable") from None
+    finally:
+        connection.close()
+
+
+def observe_isolated_retention(scope):
+    _, policy = approved_retention(scope)
+    transport = approved_backend_transport(scope)
+    verify_retention_worker(policy, transport)
+    transport_identity = verify_backend_transport(transport)
+    verify_retained_backend(fetch_retained_backend(transport), policy)
+    with ThreadPoolExecutor(max_workers=max(3, len(policy["runtimes"]) + 2)) as observers:
+        checks = [observers.submit(verify_isolated_security_groups, policy),
+                  observers.submit(verify_isolated_firewall, policy, transport)]
+        checks.extend(observers.submit(probe_retained_runtime, policy, item) for item in policy["runtimes"])
+        for check in checks:
+            check.result()
+    verify_retention_worker(policy, transport)
+    require(verify_backend_transport(transport) == transport_identity, "backend-tunnel-changed")
 
 
 def probe_isolated_dispatch(backend_url):
@@ -1582,7 +1932,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=MODES)
     parser.add_argument("gate", choices=(*GATES, "refresh-cutover-drain", "recovery-scope", "check-submission-barrier",
-                                         "check-stopped-previous-worker", "check-candidate-worker-maintenance"))
+                                         "check-stopped-previous-worker", "check-candidate-worker-maintenance",
+                                         "check-retained-runtimes"))
     write = parser.add_mutually_exclusive_group()
     write.add_argument("--publish", action="store_true")
     write.add_argument("--attest", action="store_true")
@@ -1604,6 +1955,20 @@ def main():
         if args.gate == "recovery-scope":
             require(not args.publish and not args.attest, "invalid-recovery-scope-query")
             print(*recovery_scope(args.mode))
+            return 0
+        if args.gate == "check-retained-runtimes":
+            require(PHASE6 and os.geteuid() == 0 and not args.publish and not args.attest,
+                    "invalid-retained-runtime-check")
+            identity = scope_identity()
+            scope = load_scope(identity, args.mode, "database-outbox-drain")
+            binding = evidence_binding(args.mode, scope)
+            first = database_counts(scope)
+            if "isolated_retention" in scope:
+                observe_isolated_retention(scope)
+            require(first == database_counts(scope) and scope_identity() == identity
+                    and load_scope(identity, args.mode, "database-outbox-drain") == scope
+                    and evidence_binding(args.mode, scope) == binding, "observation-scope-changed")
+            print("Retained workload check passed")
             return 0
         if args.gate == "check-submission-barrier":
             require(PHASE6 and os.geteuid() == 0 and args.mode != "preflight"
@@ -1631,7 +1996,7 @@ def main():
     except Refusal as error:
         print(json.dumps({"gate": args.gate, "verdict": "no-go", "reason": str(error)}))
         return 1
-    except (OSError, ValueError, KeyError, TypeError, IndexError, EOFError, configparser.Error):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, EOFError, configparser.Error):
         print(json.dumps({"gate": args.gate, "verdict": "no-go", "reason": "invalid-or-unavailable-observation"}))
         return 1
     print(json.dumps(result, sort_keys=True))

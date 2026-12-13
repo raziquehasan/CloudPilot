@@ -172,6 +172,12 @@ jobs:
         run: npm run typecheck -w @cloudpilot/isolated-backend
       - name: Build isolated backend
         run: npm run build -w @cloudpilot/isolated-backend
+      - name: Verify retained private-IP workloads on disposable Docker
+        env:
+          CLOUDPILOT_DISPOSABLE_DOCKER: 'yes'
+        run: |
+          docker pull node:22-alpine
+          node apps/isolated-backend/test/release-retention.live.mjs
       - name: Build image and verify packaging
         run: npm run test:packaging -w @cloudpilot/isolated-backend
 

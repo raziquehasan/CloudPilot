@@ -50,6 +50,7 @@ const envSchema = z.object({
    */
   BUILD_TOKEN: z.string().trim().min(16).max(512),
   RUNTIME_TOKEN: z.string().trim().min(16).max(512),
+  RELEASE_OBSERVER_TOKEN: z.string().regex(/^[A-Za-z0-9_-]{32,128}$/u).optional(),
 
   /** Directory for per-build extraction workspaces. */
   WORK_ROOT: z.string().trim().min(1).default("/var/lib/cloudpilot-isolated/work"),
@@ -187,6 +188,10 @@ export function loadEnv(): BackendEnv {
   }
 
   const { NETWORK_PREFIX: legacy, RUNTIME_NETWORK_PREFIX: configured, ...data } = parsed.data;
+  if (data.RELEASE_OBSERVER_TOKEN &&
+      [data.BUILD_TOKEN, data.RUNTIME_TOKEN].includes(data.RELEASE_OBSERVER_TOKEN)) {
+    throw new Error("Invalid isolated-backend environment: release observer token must be distinct");
+  }
   const prefix = networkPrefix.safeParse(configured ?? legacy?.replace(/-$/u, "") ?? "cloudpilot");
   if (!prefix.success || (legacy && !`${prefix.data}-net-`.startsWith(legacy))) {
     throw new Error("Invalid isolated-backend environment: incompatible runtime network prefixes");

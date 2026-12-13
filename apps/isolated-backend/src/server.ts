@@ -157,6 +157,7 @@ interface DockerImageInspect {
 
 interface DockerContainerInspect {
   Id?: string;
+  Image?: string;
   Name?: string;
   State?: {
     Status?: string;
@@ -173,12 +174,14 @@ interface DockerContainerInspect {
     Labels?: Record<string, string> | null;
   };
   HostConfig?: {
+    Privileged?: boolean;
     PortBindings?: Record<
       string,
       Array<{ HostIp?: string; HostPort?: string }> | null
     > | null;
   };
   NetworkSettings?: {
+    Networks?: Record<string, { NetworkID?: string }>;
     Ports?: Record<
       string,
       Array<{ HostIp?: string; HostPort?: string }> | null
@@ -1208,6 +1211,83 @@ export function createServer(
     }
     return inspected;
   }
+
+  app.get("/v1/release/running-runtimes", async (req, res) => {
+    const token = env.RELEASE_OBSERVER_TOKEN;
+    const presented = /^Bearer (.+)$/iu.exec(req.headers.authorization ?? "")?.[1];
+    if (!token || !presented || !tokenMatches(presented, token)) {
+      res.status(401).json({ error: "unauthorized" });
+      return;
+    }
+    res.set("Cache-Control", "no-store");
+    try {
+      const { data } = await docker.json<Array<{
+        Id: string;
+        Labels: Record<string, string> | null;
+        Ports: Array<{ IP?: string; PublicPort?: number }> | null;
+      }>>("GET", "/containers/json");
+      if (!Array.isArray(data) || data.some(entry => entry.Ports !== null && !Array.isArray(entry.Ports))) {
+        res.status(502).json({ error: "runtime_observation_unavailable" });
+        return;
+      }
+      const candidates = data.filter(({ Labels, Ports }) =>
+        Labels?.["cloudpilot.managed"] === "true" || Labels?.["cloudpilot.runtimeInstanceId"] !== undefined ||
+        Ports?.some(port => port.PublicPort && (port.IP === env.HOST_BIND_ADDRESS || port.IP === "0.0.0.0" || port.IP === "::")),
+      );
+      if (candidates.length > 16 || candidates.some(entry => !/^[0-9a-f]{64}$/u.test(entry.Id))) {
+        res.status(409).json({ error: "unverified_runtime_cohort" });
+        return;
+      }
+      const runtimes = await Promise.all(candidates.map(async ({ Id }) => {
+        const entry = await ownedContainer(Id);
+        const imageId = entry?.Image;
+        const labels = entry?.Config?.Labels ?? {};
+        const networks = Object.entries(entry?.NetworkSettings?.Networks ?? {});
+        const [networkName, network] = networks[0] ?? [];
+        const scope = networkName ? networkScope(networkName, labels) : null;
+        if (!entry || entry.Id !== Id || !imageId || !isImmutableImageId(imageId) ||
+            !scope || !networkName || networks.length !== 1 ||
+            entry.HostConfig?.Privileged !== false || entry.State?.Status !== "running" ||
+            entry.State.Running !== true || entry.State.Paused || entry.State.Restarting ||
+            labels["cloudpilot.image-id"] !== imageId || !entry.NetworkSettings?.Ports) {
+          return null;
+        }
+        const networkId = ownedNetworkId(await inspectNetwork(networkName), networkName, scope);
+        const managedImage = await withImageLock(imageId, async () =>
+          registry.isManaged(imageId) ? resolveImageId(imageId) : null,
+        );
+        if (!networkId || network?.NetworkID !== networkId || managedImage !== imageId) {
+          return null;
+        }
+        return {
+          container_id: Id,
+          image_id: imageId,
+          runtime_id: labels["cloudpilot.runtimeInstanceId"],
+          deployment_id: labels["cloudpilot.deploymentId"],
+          project_id: scope.projectId,
+          workspace_id: scope.workspaceId,
+          attempt: labels["cloudpilot.attempt"],
+          network_name: networkName,
+          network_id: networkId,
+          ports: Object.fromEntries(Object.entries(entry.NetworkSettings.Ports).filter(([, binding]) => binding !== null)),
+          started_at: entry.State.StartedAt,
+          restart_count: entry.RestartCount,
+        };
+      }));
+      if (runtimes.includes(null)) {
+        res.status(409).json({ error: "unverified_runtime_cohort" });
+        return;
+      }
+      res.json({
+        backend_id: env.BACKEND_ID,
+        bind_address: env.HOST_BIND_ADDRESS,
+        network_prefix: env.RUNTIME_NETWORK_PREFIX,
+        runtimes,
+      });
+    } catch {
+      res.status(502).json({ error: "runtime_observation_unavailable" });
+    }
+  });
 
   app.post(
     "/v1/containers",

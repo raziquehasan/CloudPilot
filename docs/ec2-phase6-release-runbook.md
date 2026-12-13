@@ -1,6 +1,6 @@
 # Phase 6 EC2 deployment runbook
 
-Consolidated fail-closed procedure for one signed Phase 6 release on the production control-plane EC2 (`13.238.209.10`). Every block stops on the first unexpected result. Nothing here modifies the running release, reopens admission, or bypasses release validation. Detailed gate semantics live in [phase-6-workload-release.md](phase-6-workload-release.md) and [production-console.md](production-console.md).
+Use this procedure for a newly signed Phase 6 release on the production control-plane EC2 (`172.31.8.205`). Stop at the first unexpected result and keep admission closed through the cutover, including post-start verification. See the [workload release gates](phase-6-workload-release.md) and [console release gates](production-console.md).
 
 ## Pin the release identity
 
@@ -10,23 +10,29 @@ Fill these once from the merged `main` commit and the independently reviewed run
 PHASE6_COMMIT=<full 40-hex merged commit>
 TOOLKIT_COMMIT=<full 40-hex toolkit commit, normally equal to PHASE6_COMMIT>
 OLD_SHA=<currently running approved commit>
+PREVIOUS_ROOT=<verified WorkingDirectory of the currently running control-plane release>
 REVIEWED_RUN_ID=<github actions run id that produced the envelope>
 APPROVED_ENVELOPE_DIGEST=<sha256 of the signed envelope>
 TRUSTED_SIGNING_KEY_DIGEST=<sha256 of the offline signing public key>
 SIGNED_STAGE=<private path of the transferred signed stage on the EC2>
 MATERIALIZED=<new private materialization directory on the EC2>
+PRIVATE_INPUTS=<private directory containing approved observer and credential files>
+PRIVATE_EVIDENCE_ARCHIVE=<root-owned private directory for archived evidence>
 OFFLINE_SIGNING_KEY=<operator-held offline signing key reference, never echoed>
 TAG="phase6-${PHASE6_COMMIT:0:7}"
 TOOL="/usr/local/libexec/cloudpilot/release-$TAG"
 INPUTS="/etc/cloudpilot/release-$TAG"
 APP="/home/ubuntu/cloudpilot-releases/$PHASE6_COMMIT"
 EVIDENCE="/var/lib/cloudpilot-release-evidence-$TAG"
+STATE="/var/lib/cloudpilot-release-$TAG"
+CONTROL_IP=172.31.8.205
+EXECUTION_IP=172.31.14.213
 ```
 
 Expected host checks at the start of every EC2 block:
 
 ```bash
-hostname -I | grep -q '^13\.238\.209\.10\b' || { echo 'wrong host'; exit 1; }
+hostname -I | tr ' ' '\n' | grep -Fx "$CONTROL_IP"
 ```
 
 If a block is interrupted, keep submissions closed and inspect `$STATE` (`/var/lib/cloudpilot-release-$TAG`) before retrying. `resume` continues a verified interrupted activation; `rollback` restores the previous approved release and preserves operator-owned overlays. Never delete the transaction directory to force a retry.
@@ -49,7 +55,7 @@ Transfer the signed stage to the EC2 over the approved private channel, then on 
 
 ```bash
 set -euo pipefail
-hostname -I | grep -q '^13\.238\.209\.10\b' || { echo 'wrong host'; exit 1; }
+hostname -I | tr ' ' '\n' | grep -Fx "$CONTROL_IP"
 sudo install -d -o root -g root -m 0700 "$INPUTS" "$EVIDENCE"
 sudo install -d -o root -g root -m 0755 "$TOOL"
 sudo python3 -I infrastructure/aws/cloudpilot-release-console-bundle.py materialize "$SIGNED_STAGE" "$MATERIALIZED" --phase6-commit "$PHASE6_COMMIT"
@@ -63,17 +69,14 @@ done
 sudo python3 -I "$TOOL/cloudpilot-release-verify.py" verify "$APP" \
   "$INPUTS/manifest.json" "$INPUTS/manifest.sig" "$INPUTS/signing.pub" "$(sudo cat "$INPUTS/signing.sha256")" --immutable \
   --console-release-id "$(sudo cat "$INPUTS/console-release-id")"
-# Confirm the materialized toolkit contains the operational-overlay
-# compatibility fix and the application contains the isolated streaming fix.
-grep -q 'operational_overlays' "$TOOL/cloudpilot-release-console-config.py"
-grep -q 'duplex' "$APP/apps/worker/src/execution/isolated-backend.ts"
+sudo test -f "$TOOL/cloudpilot-firewall-snapshot.sh"
 ```
 
 ## Block 2 — Immutable install, configuration and operational overlay check (EC2)
 
 ```bash
 set -euo pipefail
-test "$(sudo git -C /home/ubuntu/CloudPilot rev-parse HEAD)" = "$OLD_SHA"
+test "$(sudo git -C "$PREVIOUS_ROOT" rev-parse HEAD)" = "$OLD_SHA"
 test ! -e "/var/lib/cloudpilot-release-$TAG" || { echo 'existing transaction state — reconcile before continuing'; exit 1; }
 # Stage the five approved private input files (baseline.json, migration.json,
 # api.env, worker.env, web.env) mode-0600 per docs/phase-6-workload-release.md.
@@ -103,7 +106,50 @@ systemctl list-jobs --no-pager
 
 The operational manifest and env file must remain root-owned `0600`, the drop-ins must still sort after the release overlay, and no unexpected trailing `EnvironmentFile` may exist. Any drift here fails `record-settings` later — resolve it before requesting the window.
 
-## Block 3 — Preflight and evidence collection (EC2)
+## Block 3 — Retained workload approval and network evidence
+
+Keep the current maintenance epoch pinned in `migration.json` and keep every submission enforcement point sealed. Record the current control-plane root in `PREVIOUS_ROOT`. Use the matching signed backend revision or a separately verified backend artifact that implements `GET /v1/release/running-runtimes`. Stage it behind the existing loopback-only proxy and pinned SSH tunnel. Use the existing backend identity, durable image registry, owned networks and private runtime bind setting. A backend replacement procedure must preserve the Docker daemon, BuildKit, existing networks and running containers. Verify the same container ID and start timestamp before and after any backend API service handoff. Treat a missing endpoint as a release blocker.
+
+On the execution host, set `VERIFIED_TOOL` to the private location of the verified toolkit and `PRIVATE_REVIEW` to the operator's mode-0700 evidence directory. Install the signed toolkit's read-only firewall witness. Review `/etc/sudoers.d/cloudpilot-firewall` with `visudo -cf`. Grant only the fixed command to a dedicated, password-locked `cloudpilot-firewall` account. Its SSH key must force the command, restrict the source to the control-plane IP and disable forwarding, PTY and user startup scripts. The observer account needs no Docker or privileged group membership.
+
+```bash
+hostname -I | tr ' ' '\n' | grep -Fx "$EXECUTION_IP"
+sudo install -o root -g root -m 0755 "$VERIFIED_TOOL/cloudpilot-firewall-snapshot.sh" \
+  /usr/local/sbin/cloudpilot-firewall-snapshot
+sudo visudo -cf /etc/sudoers.d/cloudpilot-firewall
+sudo /usr/local/sbin/cloudpilot-firewall-snapshot --review > "$PRIVATE_REVIEW/isolated-firewall.txt"
+sudo /usr/local/sbin/cloudpilot-firewall-snapshot --digest
+```
+
+The sudoers entry is `cloudpilot-firewall ALL=(root) NOPASSWD: /usr/local/sbin/cloudpilot-firewall-snapshot --digest`. Install the observer public key using the following `authorized_keys` options. Generate a dedicated Ed25519 key, and replace the example key text with its full public key.
+
+```text
+from="172.31.8.205",restrict,command="/usr/bin/sudo -n /usr/local/sbin/cloudpilot-firewall-snapshot --digest" ssh-ed25519 <observer-public-key>
+```
+
+Have the network owner review the snapshot itself and approve its SHA-256. Review external and bridge ingress after Docker DNAT, host INPUT for any userland proxy, IPv4 and IPv6, metadata and control-plane egress protection, and direct routing to tenant bridges. Require rules to admit the approved control-plane source and prevent every other workload ingress path. Confirm the backend API and dispatch proxy listen only on the approved loopback addresses. Record a successful HTTP health probe from the control plane and a negative TCP ingress probe from an approved vantage point outside the allowed source, with firewall counters or VPC flow evidence when available. Review all security groups attached to the execution ENI, plus membership of the referenced control-plane group. The observer repeats AWS read-only checks with `DescribeNetworkInterfaces` and `DescribeSecurityGroupRules` and refuses broad, unexpected or extra-source ingress. Keep the existing rules in place during verification. [Docker forwarding and DNAT](https://docs.docker.com/engine/network/firewall-iptables/) · [AWS security group rules](https://docs.aws.amazon.com/vpc/latest/userguide/security-group-rules.html)
+
+Install these approved control-plane inputs as root with mode `0600` using `sudo install -o root -g root -m 0600`. Store the backend observer token as `{"token":"<distinct 32–128 character base64url token>"}`; configure the same value as `RELEASE_OBSERVER_TOKEN` on the verified backend. Use short-lived AWS credentials for a dedicated read-only principal, in the AWS shared credentials format under `[default]`, with both describe calls authorized. Install AWS CLI v2 at `/usr/local/bin/aws`. The SSH known-hosts file has one line containing the execution private address and independently approved Ed25519 host key already pinned by the tunnel.
+
+- `/etc/cloudpilot/release-backend-observer.json`
+- `/etc/cloudpilot/release-network.aws-credentials`
+- `/etc/cloudpilot/release-firewall-observer` and `/etc/cloudpilot/release-firewall-known-hosts`
+- `/etc/cloudpilot/release-$TAG-observer.pg_service.conf` and `/etc/cloudpilot/release-$TAG-observer.pgpass`
+
+Reconcile the database runtime, deployment, build and project rows with the authenticated backend inventory. Pin actual image, network, complete container ID, start timestamp and restart count. Compare the scope with the effective Worker runtime host, backend ID, network prefix, port bounds and loopback backend API URL. Approve exact expected totals for all four workload tables. Install independently reviewed phase-specific scopes using the [observer example](phase-6-workload-release.md#retained-isolated-observer-scope).
+
+```bash
+install_scope() {
+  local phase=$1
+  sudo install -d -m 0700 -o root -g root "$PRIVATE_EVIDENCE_ARCHIVE"
+  sudo mv -T -- "$EVIDENCE" "$PRIVATE_EVIDENCE_ARCHIVE/$TAG-$phase-$(date -u +%Y%m%dT%H%M%SZ)"
+  sudo install -d -o root -g root -m 0700 "$EVIDENCE"
+  sudo install -o root -g root -m 0600 "$PRIVATE_INPUTS/$phase-observers.json" \
+    "/etc/cloudpilot/release-$TAG-observers.json"
+}
+```
+
+## Block 4 — Preflight and cutover
 
 Follow the gate procedure in `docs/phase-6-workload-release.md` exactly: preflight-scoped release gates first, then the deploy-scoped observer scope with fresh drain evidence. Evidence expires (release gates 900 s, drain gates 120 s) — collect and deploy inside one window.
 
@@ -118,53 +164,47 @@ release_evidence() {
   for gate in release-provenance identity-permissions; do
     sudo python3 -I "$TOOL/cloudpilot-release-evidence.py" --phase6 "$PHASE6_COMMIT" "$phase" "$gate" --attest || return
   done
-  if [[ $phase != preflight ]]; then
-    sudo python3 -I "$TOOL/cloudpilot-release-evidence.py" --phase6 "$PHASE6_COMMIT" "$phase" submission-barrier --attest || return
-    for gate in queue-drain database-outbox-drain recovery-drain; do
-      sudo python3 -I "$TOOL/cloudpilot-release-evidence.py" --phase6 "$PHASE6_COMMIT" "$phase" "$gate" --publish || return
-    done
-  fi
 }
+install_scope preflight
 release_evidence preflight
 sudo "$TOOL/cloudpilot-release.sh" --phase6 "$PHASE6_COMMIT" preflight
-# Switch to the approved deploy observer scope and an empty evidence directory first.
+install_scope deploy
 release_evidence deploy
 ```
 
-## Block 4 — Controlled activation and health verification (EC2)
-
-Requires the maintenance window, closed admission, drained queues, and fresh deploy evidence. The runner records previous-release fingerprints (tolerating only the manifest-approved operational overlays), installs candidate drop-ins, migrates, starts services, and verifies effective flags including operational `WORKLOAD_*` precedence.
+Start the runner in an operator terminal inside the approved maintenance window. It prompts for the approved submission-barrier reference and collects fresh submission-barrier, queue, database outbox and recovery drain evidence before service interruption. Use the same approved retained container identities for post-start verification.
 
 ```bash
 set -euo pipefail
 sudo "$TOOL/cloudpilot-release.sh" --phase6 "$PHASE6_COMMIT" deploy
+sudo python3 -I "$TOOL/cloudpilot-release-evidence.py" --phase6 "$PHASE6_COMMIT" deploy check-retained-runtimes
 sudo nginx -t
 sudo stat -c '%U:%G:%a %n' /run/cloudpilot-hosting /run/cloudpilot-hosting/edge.sock
 systemctl show cloudpilot-api.service cloudpilot-web.service cloudpilot-worker.service \
   -p ActiveState -p SubState -p WorkingDirectory -p NRestarts
 ```
 
-If the runner stops with `NO-GO`, keep submissions closed. For `resume` after an interrupted verified activation, refresh evidence and run `sudo "$TOOL/cloudpilot-release.sh" --phase6 "$PHASE6_COMMIT" resume`. For an uncertain migration, keep services stopped and reconcile the ledger with the database owner. For rollback:
+If the runner stops with `NO-GO`, keep submissions closed. For an interrupted verified activation, use `install_scope resume`, collect `release_evidence resume`, run the signed runner in `resume` mode, and repeat `resume check-retained-runtimes`. For an uncertain migration, have the database owner reconcile the ledger using the [migration recovery procedure](phase-6-migration-recovery.md). For rollback, ensure containment is sealed again, preserve the running workloads and use the original transaction directory.
 
 ```bash
-release_evidence rollback   # fresh rollback-scoped evidence first
+install_scope rollback
+release_evidence rollback
 sudo "$TOOL/cloudpilot-release.sh" --phase6 "$PHASE6_COMMIT" rollback
+sudo python3 -I "$TOOL/cloudpilot-release-evidence.py" --phase6 "$PHASE6_COMMIT" rollback check-retained-runtimes
 ```
 
 Rollback restores the previous approved drop-ins and never modifies `/etc/cloudpilot/operational-overlays`, `/etc/cloudpilot/multitenant-hosting.env`, or the `zzzzz-*` drop-ins, so effective multi-tenant hosting policy is preserved.
 
-## Block 5 — Persona/landing verification, admission and acceptance (EC2)
+## Block 5 — Staged feature activation and live canary
 
 ```bash
 set -euo pipefail
 # Stage persona-public-proxy.conf and the restricted access include per
 # docs/phase-6-workload-release.md; keep both Persona receipts absent.
 sudo nginx -t && sudo systemctl reload nginx
-# Verify session endpoint health, then publish signed browser assets and
-# reopen admission only under the existing approval procedure.
-# Dockerfile-less acceptance: import a public repo absent from any static
-# allowlist in a second workspace, build via the isolated executor, deploy,
-# and verify the automatic https://<slug>.cpapps.xyz route returns 200.
+curl --noproxy '*' --fail --silent --show-error http://127.0.0.1:8101/api/v1/health/ready
 ```
 
-Record the deployment ID, runtime identity, public URL, and evidence references privately. Do not claim production activation until every check above has actually passed on the host.
+Verify authenticated console access and signed browser assets. Stage feature changes individually using the [Phase 2 activation runbook](phase2-production-activation-runbook.md), beginning with read-only monitoring. Verify fresh CPU, RAM and network metrics and workspace isolation. Keep automatic recovery disabled and keep manual recovery disabled until its separate approval.
+
+With separate authorization for the live canary, follow the [production containment reopening commands](production-submission-containment.md#reopen-and-verify-a-real-portfolio-deployment). Open dispatch on the isolated host, restore the approved Redis permissions, unseal the database at the pinned closed epoch, and verify the active Worker commit and queue readiness. Advance the audited epoch with the maintenance operator and verify the returned OPEN epoch equals the prior epoch plus one. Restore submission ingress last with the operator-approved canary access restriction in place. Use the approved test workspace to import a Dockerfile-free public repository, build through the isolated backend, verify deployment logs, confirm the privately bound workload and its public `https://<slug>.cpapps.xyz` route return HTTP 200, and check the original retained workload still has its approved ID and start timestamp. If a canary check fails, close admission and reseal all producers before collecting rollback evidence. General admission requires a separate approval after the canary passes. Record the deployment IDs, both runtime identities, status codes, effective flags, epoch and evidence references privately.

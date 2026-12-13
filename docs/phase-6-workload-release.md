@@ -160,7 +160,69 @@ pg_restore --list "$PRIVATE_BACKUP/cloudpilot.dump" > "$PRIVATE_BACKUP/cloudpilo
 pg_restore --exit-on-error --single-transaction --dbname="service=$DISPOSABLE_RESTORE_SERVICE" "$PRIVATE_BACKUP/cloudpilot.dump"
 ```
 
-Close maintenance admission using the existing approved operator function. Pin its resulting epoch in `migration.json`. Phase 6 preflight verifies that the actual migration role can exercise ownership of `github_installations` and has the schema, ledger, and foreign-key privileges needed for the migration. Resolve an ownership refusal with the database owner before cutover. Allow existing trusted runtime containers to stay running only if their verified runtime IDs appear in the `retained_runtimes` observer scope. The Phase 6 database observer checks the running DB cohort against that list, checks expected total counts for the four workload tables, and requires empty active leases and durable dispatch. Preserve containers and leave queue producers blocked during the release. Set up the same observer files and scope as the existing console, using `/etc/cloudpilot/release-$tag-observers.json`, `/etc/cloudpilot/release-$tag-observer.pg_service.conf`, and `/etc/cloudpilot/release-$tag-observer.pgpass`. Use one independently approved reference per phase and retain the prior evidence before populating an empty evidence directory for the next phase. [Existing observer and gate setup](production-console.md)
+Close maintenance admission using the approved operator function and pin its epoch in `migration.json`. Resolve migration ownership or privilege refusals with the database owner before cutover. Approve every retained runtime in `retained_runtimes`. The observer requires the running deployment and runtime sets to match that cohort, the four workload table totals to match approval, leases to be empty, and durable dispatch to be settled. Preserve the approved containers and keep producers sealed. Use one independently approved reference per phase and archive previous evidence before collecting a fresh set. [Existing observer and gate setup](production-console.md)
+
+## Retained isolated observer scope
+
+Keep the original `retained_runtimes` UUID list for loopback workloads. The loopback observer also verifies the local Docker cohort, runtime ownership labels, immutable images and actual loopback bindings. For the isolated topology, add `backend_transport` and `isolated_retention` to the root-owned scope at `/etc/cloudpilot/release-$tag-observers.json`. The following is a shape example using fixture identities. Independently approve actual values for every field, including the existing release pins, boot and invocation IDs, Redis connection, repositories and dependency IDs. Use an empty UUID and isolated runtime list to approve a verified empty isolated cohort.
+
+```json
+{
+  "retained_runtimes": ["00000001-1000-4000-8000-000000000001"],
+  "expected_workloads": {
+    "deployments": 1,
+    "deployment_builds": 1,
+    "deployment_runtime_instances": 1,
+    "deployment_source_preparations": 1
+  },
+  "backend_transport": {
+    "topology": "ssh-tunnel",
+    "unit": "cloudpilot-execution-tunnel.service",
+    "listen": "127.0.0.1",
+    "local_port": 18094,
+    "destination": "cloudpilot-tunnel@172.31.14.213",
+    "remote_listen": "127.0.0.1",
+    "remote_port": 18094,
+    "upstream_port": 18090,
+    "identity_file": "/var/lib/cloudpilot-tunnel/.ssh/tunnel",
+    "known_hosts": "/var/lib/cloudpilot-tunnel/.ssh/known_hosts",
+    "host_key_sha256": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  },
+  "isolated_retention": {
+    "backend_id": "fixture-execution-backend",
+    "bind_address": "172.31.14.213",
+    "network_prefix": "cloudpilot",
+    "port_min": 20000,
+    "port_max": 60999,
+    "network": {
+      "region": "ap-south-1",
+      "vpc_id": "vpc-01234567",
+      "backend_instance": "i-01234567",
+      "control_instance": "i-12345678",
+      "control_sg": "sg-01234567",
+      "control_address": "172.31.8.205",
+      "firewall_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    },
+    "runtimes": [{
+      "runtime_id": "00000001-1000-4000-8000-000000000001",
+      "deployment_id": "00000002-1000-4000-8000-000000000002",
+      "project_id": "00000003-1000-4000-8000-000000000003",
+      "workspace_id": "00000004-1000-4000-8000-000000000004",
+      "container_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "image_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "network_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "attempt": 1,
+      "container_port": 3000,
+      "host_port": 32768,
+      "started_at": "2026-01-01T00:00:00.123456789Z",
+      "restart_count": 0,
+      "health_path": "/"
+    }]
+  }
+}
+```
+
+The loopback listeners carry authenticated backend API traffic. The runtime policy's private IPv4 address carries workload health traffic from the approved control-plane address. The database matches each approved runtime with its deployment, project, workspace and successful build. The backend independently confirms container and network ownership and checks the immutable image against its durable registry. The read-only observer token has no mutation authority. Each observation verifies the installed worker policy, backend inventory, reviewed host firewall snapshot, live AWS security groups and HTTP 200 from the pinned workload path. The approval digest covers these identifiers, retained workload pins, transport and network policy. Docker start time and restart count must match approval in both observations. Use the [EC2 operator procedure](ec2-phase6-release-runbook.md#block-3--retained-workload-approval-and-network-evidence) to provision credentials and verify firewall policy.
 
 Generate Phase 6 evidence with the candidate toolkit. Each record carries the approved scope digest in `dependency_binding`, including preflight and deploy. If the scope or the stopped-Worker decision changes, retain the previous evidence and collect a fresh set under the new approval. Deploy, resume, and rollback collect their four short-lived gates inside the runner, after artifact and transaction preparation. Keep the terminal open and independently confirm the displayed submission-barrier approval for the approved reference. The runner observes the three drains, checks live containment and the approved dependency identities, and validates the resulting records before changing service state. Release evidence remains valid for at most 900 seconds. Submission-barrier and drain evidence remain valid for at most 120 seconds.
 
@@ -204,7 +266,7 @@ If deploy fails before recording `interruption-started`, keep submissions sealed
 
 ## Pilot acceptance and rollback
 
-After authorization to reopen admission, find deployment `6908513d-8751-4771-b5d4-f66c564b38b6` in project `ca12b91e-631c-497b-b43e-4aac198bdf56`. Compare the deployment's current runtime owner, runtime attempt, container, build image and loopback port binding with the approved project, repository, commit and current Docker inspection. The known historical host port is informational. Use the port from the current record and verify it against Docker.
+After authorization to reopen admission, find deployment `6908513d-8751-4771-b5d4-f66c564b38b6` in project `ca12b91e-631c-497b-b43e-4aac198bdf56` when reviewing the original pilot example. For a new canary, use its independently approved project and deployment IDs. Compare the runtime owner, attempt, container, build image and binding with the approved project, repository, commit and live Docker inspection. Run Docker inspection on the host that owns the runtime. Probe the actual approved address and port from the control plane.
 
 ```bash
 psql -X "service=$APPROVED_READ_ONLY_SERVICE" -v ON_ERROR_STOP=1 <<'SQL'
@@ -223,7 +285,7 @@ sudo docker inspect --type container --format \
   "$VERIFIED_CONTAINER_ID"
 curl --noproxy '*' --proto '=http' --connect-timeout 2 --max-time 5 --silent \
   --output /dev/null --write-out '%{http_code}\n' \
-  "http://127.0.0.1:$VERIFIED_RUNTIME_PORT${WORKLOAD_HEALTH_PATH:-/}"
+  "http://$VERIFIED_RUNTIME_HOST:$VERIFIED_RUNTIME_PORT${WORKLOAD_HEALTH_PATH:-/}"
 ```
 
 Use **Publish running deployment** if the deployment is still eligible. The worker repeats the identity and readiness checks before publishing. Open and copy both URLs from an external browser. Verify a fresh approved deployment, stable promotion, a failed replacement preserving the previous healthy route, and route withdrawal on stop. Verify the control-plane console remains restricted.
