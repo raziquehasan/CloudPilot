@@ -136,6 +136,7 @@ jobs:
           for pass in 1 2; do
             node --import tsx --test apps/worker/test/application-hosting.integration.test.ts
           done
+          node --import tsx --test apps/worker/test/hosting-settlement-timeout.integration.test.ts
           npm run test:build-settlement -w @cloudpilot/worker
 
       - name: Build API for production

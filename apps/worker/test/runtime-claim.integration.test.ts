@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import test from "node:test";
 import { createServer } from "node:net";
 import type { Job } from "bullmq";
@@ -18,11 +18,31 @@ async function withRuntimeFixture(run: (fixture: {
   const workspace = await prisma.workspace.create({
     data: { name: "Runtime claim test", slug: `runtime-test-${randomUUID()}` },
   });
+  const user = await prisma.user.create({ data: { email: `${randomUUID()}@example.invalid` } });
   let deploymentId: string | undefined;
   try {
     const project = await prisma.project.create({
       data: { workspaceId: workspace.id, name: "Runtime claim test", slug: "runtime-test" },
     });
+    // Runtime dispatch revalidates repository authorization
+    // before container creation; the fixture needs an ACTIVE
+    // GitHub installation bound to the project repository.
+    const installation = await prisma.gitHubInstallation.create({ data: {
+      workspaceId: workspace.id,
+      installationId: BigInt(`0x${randomBytes(6).toString("hex")}`),
+      githubAccountId: 42n,
+      accountLogin: "fixture",
+      accountType: "User",
+      repositorySelection: "ALL",
+      authorizedGithubUserId: "42",
+      authorizedUserId: user.id,
+      installedByUserId: user.id,
+    } });
+    await prisma.repository.create({ data: {
+      workspaceId: workspace.id, projectId: project.id, provider: "GITHUB",
+      externalId: "42", name: "runtime-test", fullName: "fixture/runtime-test",
+      installationWorkspaceId: workspace.id, installationId: installation.id,
+    } });
     const deployment = await prisma.deployment.create({
       data: {
         workspaceId: workspace.id, projectId: project.id,
@@ -60,6 +80,7 @@ async function withRuntimeFixture(run: (fixture: {
       await prisma.deploymentRuntimeInstance.deleteMany({ where: { workspaceId: workspace.id, deploymentId } });
     }
     await prisma.workspace.delete({ where: { id: workspace.id } });
+    await prisma.user.delete({ where: { id: user.id } });
   }
 }
 test.after(() => prisma.$disconnect());
@@ -156,7 +177,7 @@ test("unexpected runtime failures persist the operation and code without raw err
     select: { message: true, level: true },
   });
   assert.deepEqual(logs, [{
-    message: "Runtime failed during Docker capability probe (UNEXPECTED_RUNTIME_FAILURE).",
+    message: "Runtime failed during runtime capability probe (UNEXPECTED_RUNTIME_FAILURE).",
     level: "ERROR",
   }]);
 }));

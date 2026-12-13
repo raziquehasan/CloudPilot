@@ -127,3 +127,75 @@ Interpretation:
 - Repeated `deferred` with same reason → deterministic blocker; capture `stage` + `routeRevision`.
 
 Never paste tokens, `probeToken`, or connection strings into tickets.
+
+## 4. Phase 3 addendum — verified configuration contract
+
+All names below were re-verified against `apps/worker/src/config/env.ts`,
+`apps/api/src/config/env.ts`, `apps/api/src/monitoring/config.ts` and
+`apps/api/src/alerting/config.ts` on `main` after PR #66. No environment
+variable was invented; secure defaults remain `false`/unset.
+
+### 4.1 Activation flags — verification commands
+
+| Flag | Service | Default | Stage | Verification (read-only) | Rollback |
+|---|---|---|---|---|---|
+| `HEALTH_MONITORING_ENABLED` | worker | false | C | worker heartbeat reports `healthMonitoring:true`; `deployment_health_states` rows appear | false + worker restart |
+| `HEALTH_PERSISTENCE_ENABLED` | worker | false | C | health rows persist across worker restart | false + restart |
+| `MANUAL_RECOVERY_ENABLED` | worker+api | false | F | recovery availability API returns eligible/ineligible reasons | false + restart both |
+| `AUTO_RECOVERY_ENABLED` | worker+api | false | G (owner approval) | `auto-recovery-candidates` discovery log; circuit state in DB | false + restart both |
+| `MONITORING_API_ENABLED` | api | false | A | `GET /api/monitoring/...` returns real samples, 401 without session | false + api restart |
+| `MONITORING_HISTORY_ENABLED` | api | false | A | historical range queries return retained samples | false + restart |
+| `PLATFORM_MONITORING_ENABLED` | api | false | A | platform tabs visible to authorized operators only | false + restart |
+| `PROMETHEUS_BASE_URL` | api | `http://127.0.0.1:9090` | A | internal Prometheus reachable; URL has no credentials/query | n/a |
+| `PROMETHEUS_QUERY_TIMEOUT_MS` / `MAX_CONCURRENT_QUERIES` / `MAX_RANGE_SECONDS` / `MIN_STEP_SECONDS` / `MAX_POINTS` / `MAX_SERIES` / `MAX_RESPONSE_BYTES` | api | 5000/4/604800/15/1000/100/2097152 | A | bounds enforced in `monitoring/config.ts` schema | defaults |
+| `DEPLOYMENT_LOGS_ENABLED` | worker+api | false | D | build/runtime/system log entries persisted | false + restart |
+| `LOG_STREAMING_ENABLED` | worker | false | D | SSE/polling transport live; disconnect shows non-Live state | false + restart |
+| `LOG_RUNTIME_COLLECTION_ENABLED` | worker | false | D | container stdout/stderr collected with redaction | false + restart |
+| `ALERT_PERSISTENCE_ENABLED` | worker+api | false | E | alert tables written; evaluation state durable | false + restart |
+| `ALERT_EVALUATION_ENABLED` | worker | false | E | scheduler evaluates rules on interval | false + restart |
+| `ALERT_API_ENABLED` | api | false | E | authenticated alert routes served | false + restart |
+| `DEDICATED_ALERTS_API_ENABLED` | api | false | E | dedicated alerts service profile only | false + restart |
+| `API_RUNTIME_PROFILE` | api | `primary` | E | `primary` vs dedicated profile per deployment design | `primary` |
+| `ISOLATED_RUNTIME_HOST` | worker+api | unset | F | RFC1918 literal; identical on both services; backend identity still enforced by authenticated transport + ownership labels — the flag alone is NOT trust proof | unset + restart |
+| `WORKLOAD_MULTI_TENANT_ENABLED` | worker+api | false | hosting | multi-tenant hosting eligibility requires ACTIVE GitHub installation + verified identity chain | false |
+| `RUNTIME_EXECUTOR` / `BUILD_EXECUTOR` | worker | local | release | `isolated` only with backend URL+token configured | `local` |
+
+### 4.2 Phase 3 diagnostics fix
+
+`sanitizedRouteError` now also reads `meta.driverAdapterError.cause.code`
+(and `originalCode`). Prisma modeled queries (e.g. `applicationRoute.updateMany`)
+surface lock timeouts as `P2039` with the SQLSTATE nested in the driver
+adapter cause — previously `sqlState` was always null for those failures and
+`P2039` classified as `UNCLASSIFIED`. `P2039` now maps to
+`PUBLICATION_PERSISTENCE_FAILED`; `57014`/`25P03`/`P2028`/`P2034` still map to
+`PUBLICATION_FINALIZATION_FAILED`. The §3 journal grep now yields real
+`sqlState` values for modeled-query failures.
+
+### 4.3 Capacity notes (two-EC2 envelope, §20)
+
+Measured on disposable infra (Docker Desktop, not production-sized):
+infra-metrics collector samples ≤8 container slots per cycle with a 4s
+deadline; Prometheus scrape interval per `infrastructure/monitoring` compose.
+Recommended initial production limits (owner to confirm against EC2 sizing):
+
+- `DEPLOYMENT_WORKER_CONCURRENCY`, `BUILD_MAX_CONCURRENCY`,
+  `RUNTIME_MAX_CONCURRENCY`: start at defaults; raise only with queue-depth
+  evidence. Customer builds never run on the control plane.
+- `HEALTH_MONITORING_CONCURRENCY`/`BATCH_SIZE`: keep 4/16; probes are
+  read-only and bounded.
+- Metrics cardinality is low by construction (slot + fixed label set);
+  `PROMETHEUS_MAX_SERIES=100` is sufficient for the managed fleet.
+- Log retention: `LOG_RETENTION_DAYS`, `LOG_MAX_DEPLOYMENT_BYTES`,
+  `LOG_MAX_ENTRY_BYTES` bound storage; streaming uses bounded buffers.
+- No global `docker prune`; image/runtime cleanup is ownership-scoped only.
+
+Backpressure: queue `QUEUE_*` retention/attempt bounds plus admission
+(`maintenance_admission`) are the existing control points; do not widen them
+without load evidence.
+
+### 4.4 Release-candidate identity
+
+Release candidate = `main` after the Phase 3 PR merges; record the merge SHA
+and the green CI run URL in the release evidence before owner activation.
+Activation itself remains owner-executed per §1 stages A–H; automatic
+recovery stays disabled until Stage G explicit approval.

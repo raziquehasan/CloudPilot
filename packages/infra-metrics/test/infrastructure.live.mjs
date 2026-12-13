@@ -246,10 +246,17 @@ try {
     return metric(data, 'cloudpilot_container_running{slot="1"}') === 0 && !data.includes('cloudpilot_container_memory_usage_bytes{');
   });
   docker(["start", managed]);
-  await poll("container returns with a reset CPU counter", async () => {
+  // Docker Desktop's Linux VM keeps cpu_usage.total_usage
+  // cumulative across container restarts; Linux cgroup v2
+  // resets it. The collector guards cpu_utilization_ratio on
+  // start-timestamp equality either way, so on win32 we verify
+  // recovery without requiring an observable counter reset.
+  const cpuResets = process.platform !== "win32";
+  await poll("container returns" + (cpuResets ? " with a reset CPU counter" : ""), async () => {
     const data = await readPort(9470);
     const cpu = metric(data, 'cloudpilot_container_cpu_usage_seconds_total{slot="1"}');
-    return metric(data, 'cloudpilot_container_running{slot="1"}') === 1 && cpu !== undefined && cpu < metric(appStats, 'cloudpilot_container_cpu_usage_seconds_total{slot="1"}');
+    if (metric(data, 'cloudpilot_container_running{slot="1"}') !== 1 || cpu === undefined) return false;
+    return cpuResets ? cpu < metric(appStats, 'cloudpilot_container_cpu_usage_seconds_total{slot="1"}') && data : data;
   });
   docker(["rm", "-f", managed]);
   await poll("removed container", async () => metric(await readPort(9470), 'cloudpilot_container_present{slot="1"}') === 0);
