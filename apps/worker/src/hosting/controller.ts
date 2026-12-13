@@ -7,6 +7,7 @@ import {
 import { DeploymentLogWriter } from "../logging/log-writer.js";
 import { emitSystemLog } from "../logging/system-logs.js";
 import { workerEnv } from "../config/env.js";
+import { workerLogger } from "../config/logger.js";
 import { connectVerifiedPeer, inspectPeer, samePeer, type HostingExecutor, type HostingPeer } from "./peer.js";
 import { probeHttps, probePrivate } from "./probe.js";
 import {
@@ -16,6 +17,21 @@ import {
 
 const maxAttempts = 5;
 const verificationIntervalMs = 60_000;
+
+/**
+ * Reduce an arbitrary failure to a safe diagnostic: the
+ * error class name plus an allowlisted machine code.
+ * Messages and stacks may contain infrastructure details
+ * and are never forwarded to user-visible logs.
+ */
+function sanitizedRouteError(error: unknown) {
+  const name = error instanceof Error ? error.name : "UnknownError";
+  const code = (error as { code?: unknown })?.code;
+  return {
+    errorName: /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/u.test(name) ? name : "Error",
+    errorCode: typeof code === "string" && /^[A-Za-z0-9_.-]{1,64}$/u.test(code) ? code : null,
+  };
+}
 
 function fence(route: HostingRoute) {
   return { id: route.id, revision: route.revision, probeToken: route.probeToken, leaseExpiresAt: { gt: new Date() } };
@@ -93,6 +109,12 @@ function peerData(peer: HostingPeer) {
 
 export async function settleVerifiedHosting(config: HostingConfig, route: HostingRoute, peer: HostingPeer,
   stableBefore: HostingRoute | null, promote: boolean, stableFailed: boolean, considerPromotion: boolean) {
+  // Settlement serializes on the project row and the runtime
+  // row. The default 5s interactive-transaction timeout is
+  // shorter than the project-lock queue under concurrent
+  // route reconciliation, which surfaced as unexplained
+  // ROUTE_UNAVAILABLE failures after successful HTTPS
+  // verification. Bound the wait explicitly instead.
   return prisma.$transaction(async tx => {
     if (!await lockHostingProject(tx, route.workspaceId, route.projectId)) return false;
     await tx.$queryRaw`SELECT id FROM deployment_runtime_instances WHERE id = ${route.runtimeInstanceId}::uuid FOR SHARE`;
@@ -144,7 +166,7 @@ export async function settleVerifiedHosting(config: HostingConfig, route: Hostin
         runtimeInstanceId: route.runtimeInstanceId, manual: route.promote },
     } });
     return true;
-  });
+  }, { maxWait: 10_000, timeout: 20_000 });
 }
 
 async function processRoute(config: HostingConfig, executor: HostingExecutor, candidate: HostingRoute, admissionOpen: boolean, signal: AbortSignal) {
@@ -213,8 +235,14 @@ async function processRoute(config: HostingConfig, executor: HostingExecutor, ca
     }
   } catch (error) {
     if (signal.aborted) return;
-    await failed(route, error instanceof MaintenanceAdmissionUnavailable ? "MAINTENANCE" : "ROUTE_UNAVAILABLE");
-    log("Route provisioning failed", "WARN");
+    const maintenance = error instanceof MaintenanceAdmissionUnavailable;
+    const diagnostics = sanitizedRouteError(error);
+    workerLogger.warn(
+      { routeId: route.id, deploymentId: route.deploymentId, hostname: route.hostname, stage: "provisioning", ...diagnostics },
+      "Application route provisioning failed",
+    );
+    await failed(route, maintenance ? "MAINTENANCE" : "ROUTE_UNAVAILABLE");
+    log(`Route provisioning failed (${diagnostics.errorName})`, "WARN");
   } finally {
     await writer?.stop();
   }

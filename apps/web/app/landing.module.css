@@ -277,15 +277,6 @@
   text-wrap: pretty;
 }
 
-.accessNote {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  margin-top: 17px;
-  color: var(--muted-ink);
-  font-size: 13px;
-}
-
 .preview {
   min-width: 0;
   margin: 0;
