@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
   prisma,
@@ -29,7 +30,7 @@ const imageId = `sha256:${"b".repeat(64)}`;
 function runChild(input: unknown, crashAfter: string, nodeEnv = "test", timeoutMs = 60_000, maxRunMs = 12_000): Promise<number> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ["--import", "tsx", "test/helpers/crash-child.ts"], {
-      cwd: process.cwd(),
+      cwd: fileURLToPath(new URL("..", import.meta.url)),
       env: { ...process.env, NODE_ENV: nodeEnv, CLOUDPILOT_RECOVERY_CRASH_TEST: "1", CLOUDPILOT_RECOVERY_CRASH_AFTER: crashAfter, CLOUDPILOT_CRASH_MAX_MS: String(maxRunMs), CLOUDPILOT_CRASH_INPUT: JSON.stringify(input) },
       stdio: "ignore",
     });

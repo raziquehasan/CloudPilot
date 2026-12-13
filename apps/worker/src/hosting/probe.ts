@@ -39,15 +39,31 @@ export function probePrivate(config: HostingConfig, hostname: string, socket: So
   });
 }
 
-export async function probeHttps(config: HostingConfig, hostname: string, token: string, signal: AbortSignal) {
+/**
+ * Injectable seams for deterministic fault-injection tests. Production
+ * callers omit `deps`; tests substitute DNS answers and the HTTPS
+ * request implementation to exercise failure modes that cannot be
+ * produced against real public DNS/TLS endpoints.
+ */
+export interface HttpsProbeDeps {
+  resolve4?: (hostname: string) => Promise<string[]>;
+  resolve6?: (hostname: string) => Promise<string[]>;
+  request?: typeof httpsRequest;
+}
+
+export async function probeHttps(config: HostingConfig, hostname: string, token: string, signal: AbortSignal,
+  deps: HttpsProbeDeps = {}) {
   if (!isWorkloadHost(hostname, config.domain) || signal.aborted) return false;
-  const resolver = new Resolver({ timeout: 1500, tries: 2 });
-  const abort = () => resolver.cancel();
+  const resolver = deps.resolve4 || deps.resolve6 ? null : new Resolver({ timeout: 1500, tries: 2 });
+  const abort = () => resolver?.cancel();
   signal.addEventListener("abort", abort, { once: true });
+  const resolve4 = deps.resolve4 ?? ((name: string) => resolver!.resolve4(name));
+  const resolve6 = deps.resolve6 ?? ((name: string) => resolver!.resolve6(name));
+  const send = deps.request ?? httpsRequest;
   try {
     const [addresses, ipv6] = await Promise.all([
-      resolver.resolve4(hostname),
-      resolver.resolve6(hostname).catch((error: NodeJS.ErrnoException) => {
+      resolve4(hostname),
+      resolve6(hostname).catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENODATA" || error.code === "ENOTFOUND") return [];
         throw error;
       }),
@@ -55,7 +71,7 @@ export async function probeHttps(config: HostingConfig, hostname: string, token:
     if (!addresses.length || addresses.some(address => address !== config.edgeIp) || ipv6.length || signal.aborted) return false;
     return await new Promise<boolean>(resolve => {
       // DNS is checked separately. Pin the connection to the approved edge while retaining public SNI and certificate validation.
-      const req = httpsRequest({
+      const req = send({
         hostname: config.edgeIp, servername: hostname, port: 443, agent: false,
         minVersion: "TLSv1.2", rejectUnauthorized: true, method: "GET", path: config.healthPath, signal,
         headers: { host: hostname, [verificationHeader]: token, connection: "close" },

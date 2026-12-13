@@ -136,6 +136,7 @@ jobs:
           for pass in 1 2; do
             node --import tsx --test apps/worker/test/application-hosting.integration.test.ts
           done
+          node --import tsx --test apps/worker/test/hosting-publication.integration.test.ts
           node --import tsx --test apps/worker/test/hosting-settlement-timeout.integration.test.ts
           npm run test:build-settlement -w @cloudpilot/worker
 
@@ -479,3 +480,157 @@ jobs:
           binding=$(docker port "$redis" 6379/tcp)
           CLOUDPILOT_DISPOSABLE_FIXTURE=yes CONTAINMENT_REDIS_CONTAINER="$redis" \
             CONTAINMENT_REDIS_PORT="${binding##*:}" python3 -B infrastructure/aws/cloudpilot-submission-containment.test.py -v
+
+  health-recovery:
+    name: Health and recovery integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      pipeline-redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      recovery-postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: fixture-admin
+          POSTGRES_DB: fixture
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d fixture"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://fixture:fixture@127.0.0.1:1/cloudpilot_ci
+      PGHOST: 127.0.0.1
+      PGUSER: postgres
+      PGPASSWORD: fixture-admin
+      MANUAL_RECOVERY_ENABLED: 'true'
+      RUNTIME_ENABLED: 'true'
+      HEALTH_PERSISTENCE_ENABLED: 'true'
+      BUILD_TRUSTED_REPOSITORIES: example/health-probe-test,example/circuit-test
+      LOG_LEVEL: silent
+    steps:
+      - name: Resolve disposable service ports
+        env:
+          SVC_PGPORT: ${{ job.services.recovery-postgres.ports[5432] }}
+          SVC_REDIS_PORT: ${{ job.services.pipeline-redis.ports[6379] }}
+        run: |
+          echo "PGPORT=$SVC_PGPORT" >> "$GITHUB_ENV"
+          echo "REDIS_URL=redis://127.0.0.1:$SVC_REDIS_PORT" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Generate Prisma client and build internal workspace packages
+        run: |
+          npm run db:generate
+          npm run db:build
+          npm run queue:build
+          npm run build:runtime-packages
+      - name: Install local PostgreSQL client
+        run: |
+          if ! command -v createdb >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+      - name: Create and migrate the scheduling template database
+        run: |
+          createdb cloudpilot_health_test_tpl
+          DATABASE_URL="postgresql://postgres:fixture-admin@127.0.0.1:$PGPORT/cloudpilot_health_test_tpl" npm run db:migrate:deploy
+      - name: Serial scheduling passes (enabled then disabled, repeated)
+        run: |
+          psql "postgresql://postgres:fixture-admin@127.0.0.1:$PGPORT/postgres" \
+            -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='cloudpilot_health_test_tpl' AND pid<>pg_backend_pid()"
+          dropdb --if-exists cloudpilot_health_test_serial
+          createdb -T cloudpilot_health_test_tpl cloudpilot_health_test_serial
+          export SERIAL_URL="postgresql://postgres:fixture-admin@127.0.0.1:$PGPORT/cloudpilot_health_test_serial"
+          DATABASE_URL="$SERIAL_URL" AUTO_RECOVERY_ENABLED=true \
+            node --import tsx --test apps/worker/test/auto-recovery-scheduling.integration.test.ts
+          DATABASE_URL="$SERIAL_URL" AUTO_RECOVERY_ENABLED=true \
+            node --import tsx --test apps/worker/test/auto-recovery-scheduling-enabled.integration.test.ts
+          DATABASE_URL="$SERIAL_URL" AUTO_RECOVERY_ENABLED=false \
+            node --import tsx --test apps/worker/test/auto-recovery-scheduling.integration.test.ts
+          DATABASE_URL="$SERIAL_URL" AUTO_RECOVERY_ENABLED=false \
+            node --import tsx --test apps/worker/test/auto-recovery-scheduling-disabled.integration.test.ts
+          DATABASE_URL="$SERIAL_URL" AUTO_RECOVERY_ENABLED=true \
+            node --import tsx --test apps/worker/test/auto-recovery-scheduling-enabled.integration.test.ts
+      - name: Parallel scheduling passes (one database per file)
+        run: |
+          psql "postgresql://postgres:fixture-admin@127.0.0.1:$PGPORT/postgres" \
+            -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='cloudpilot_health_test_tpl' AND pid<>pg_backend_pid()"
+          for db in pa pb pc pd; do
+            dropdb --if-exists "cloudpilot_health_test_$db"
+            createdb -T cloudpilot_health_test_tpl "cloudpilot_health_test_$db"
+          done
+          run_file() {
+            local db=$1 file=$2 auto=$3
+            DATABASE_URL="postgresql://postgres:fixture-admin@127.0.0.1:$PGPORT/cloudpilot_health_test_$db" \
+              AUTO_RECOVERY_ENABLED=$auto \
+              node --import tsx --test "apps/worker/test/$file.integration.test.ts"
+          }
+          run_file pa auto-recovery-scheduling true & p1=$!
+          run_file pb auto-recovery-scheduling-enabled true & p2=$!
+          run_file pc auto-recovery-scheduling false & p3=$!
+          run_file pd auto-recovery-scheduling-disabled false & p4=$!
+          wait $p1 $p2 $p3 $p4
+      - name: Shared recovery and health suite (serial, admission opened once)
+        run: |
+          dropdb --if-exists cloudpilot_health_test_shared
+          createdb -T cloudpilot_health_test_tpl cloudpilot_health_test_shared
+          export SHARED_URL="postgresql://postgres:fixture-admin@127.0.0.1:$PGPORT/cloudpilot_health_test_shared"
+          psql "$SHARED_URL" -v ON_ERROR_STOP=1 <<'SQL'
+            SELECT epoch FROM public.maintenance_admission WHERE singleton \gset
+            SELECT public.cloudpilot_set_maintenance(true, :epoch, gen_random_uuid(), 'ci-health-recovery') AS epoch;
+          SQL
+          for file in \
+            auto-recovery-circuit.integration \
+            auto-recovery-candidates.integration \
+            recovery.integration \
+            runtime-health.integration \
+          ; do
+            DATABASE_URL="$SHARED_URL" node --import tsx --test "apps/worker/test/$file.test.ts"
+          done
+      - name: Resilience fault suite against dedicated disposable containers
+        run: |
+          docker run -d --name cloudpilot-resilience-579-postgres \
+            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=fixture-admin -e POSTGRES_DB=fixture \
+            -p 127.0.0.1::5432 postgres:17
+          docker run -d --name cloudpilot-resilience-579-redis \
+            -p 127.0.0.1::6379 redis:7.4-alpine
+          trap 'docker rm -fv cloudpilot-resilience-579-postgres cloudpilot-resilience-579-redis' EXIT
+          for i in $(seq 1 30); do
+            if docker exec cloudpilot-resilience-579-postgres pg_isready -U postgres -d fixture >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker exec cloudpilot-resilience-579-postgres pg_isready -U postgres -d fixture
+          PGPORT2=$(docker port cloudpilot-resilience-579-postgres 5432/tcp | head -1 | cut -d: -f2)
+          REDISPORT=$(docker port cloudpilot-resilience-579-redis 6379/tcp | head -1 | cut -d: -f2)
+          psql "postgresql://postgres:fixture-admin@127.0.0.1:$PGPORT2/postgres" -c "CREATE DATABASE cloudpilot_health_test_resilience"
+          export RESILIENCE_URL="postgresql://postgres:fixture-admin@127.0.0.1:$PGPORT2/cloudpilot_health_test_resilience"
+          DATABASE_URL="$RESILIENCE_URL" npm run db:migrate:deploy
+          psql "$RESILIENCE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+            SELECT epoch FROM public.maintenance_admission WHERE singleton \gset
+            SELECT public.cloudpilot_set_maintenance(true, :epoch, gen_random_uuid(), 'ci-resilience') AS epoch;
+          SQL
+          export REDIS_URL="redis://127.0.0.1:$REDISPORT" CLOUDPILOT_RESILIENCE_FAULT=1
+          for file in \
+            recovery-resilience.integration \
+            recovery-stalled.integration \
+            recovery-fault-injection.integration \
+            recovery-crash.integration \
+          ; do
+            DATABASE_URL="$RESILIENCE_URL" node --import tsx --test "apps/worker/test/$file.test.ts"
+          done

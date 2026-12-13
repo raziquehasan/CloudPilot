@@ -280,7 +280,13 @@ const stageLogMessage: Readonly<Record<RouteStage, string | null>> = {
   settlement: "Publication finalized",
 };
 
-async function processRoute(config: HostingConfig, executor: HostingExecutor, candidate: HostingRoute, admissionOpen: boolean, signal: AbortSignal) {
+export interface ProcessRouteDeps {
+  /** Test seam: replaces the public HTTPS/DNS verification probe. */
+  probe?: typeof probeHttps;
+}
+
+export async function processRoute(config: HostingConfig, executor: HostingExecutor, candidate: HostingRoute, admissionOpen: boolean, signal: AbortSignal,
+  deps: ProcessRouteDeps = {}) {
   const startedAt = performance.now();
   let route = await claimRoute(candidate);
   if (!route) return;
@@ -346,7 +352,8 @@ async function processRoute(config: HostingConfig, executor: HostingExecutor, ca
     route = { ...route, status };
     log(stageLogMessage["route-staging"]!);
     stage = "https-verification";
-    if (!await probeHttps(config, route.hostname, route.probeToken!, scope)) { await failed(route, "HTTPS_VERIFICATION"); return; }
+    const verify = deps.probe ?? probeHttps;
+    if (!await verify(config, route.hostname, route.probeToken!, scope)) { await failed(route, "HTTPS_VERIFICATION"); return; }
     log(stageLogMessage["https-verification"]!);
     const stableHostname = expectedHostname(config, runtime, "STABLE");
     const stable = route.kind === "PREVIEW" ?
@@ -357,7 +364,7 @@ async function processRoute(config: HostingConfig, executor: HostingExecutor, ca
       (!stable || stable.deploymentId !== route.deploymentId || stable.status !== "ACTIVE" ||
         stable.verificationKey !== hostingVerificationKey(runtime, { ...stable, ...peerData(peer) }))));
     stage = "promotion-probe";
-    const promotedProbe = canPromote && await probeHttps(config, stableHostname, route.probeToken!, scope);
+    const promotedProbe = canPromote && await verify(config, stableHostname, route.probeToken!, scope);
     stage = "settlement";
     if (!samePeer(peer, await inspectPeer(executor, runtime, scope))) {
       await failed(route, "RUNTIME_IDENTITY");

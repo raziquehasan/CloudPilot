@@ -199,3 +199,150 @@ Release candidate = `main` after the Phase 3 PR merges; record the merge SHA
 and the green CI run URL in the release evidence before owner activation.
 Activation itself remains owner-executed per §1 stages A–H; automatic
 recovery stays disabled until Stage G explicit approval.
+
+## 5. Phase 4 addendum — executable owner-operated activation sequence
+
+This section sequences the full activation. Every block is **owner-executed**;
+no block was run by engineering. Release mechanics (signed envelope,
+materialization, activation, rollback transactions) follow
+`docs/ec2-phase6-release-runbook.md` — this addendum adds the Phase 4
+verification gates around it. If any check fails, stop, keep admission
+closed, and inspect state before retrying.
+
+Pin once (fill from the merged `main` commit and reviewed CI run):
+
+```bash
+# Windows local repository (PowerShell)
+git fetch origin main; git switch main; git pull --ff-only origin main
+git rev-parse HEAD    # expected: $PHASE4_COMMIT (40-hex)
+```
+
+### 5.1 Release discovery and pinning
+
+```powershell
+# Windows workstation — confirm the release artifact identity before transfer
+& '.\infrastructure\aws\ConsoleRelease.ps1' -Action Download `
+  -Phase6Commit $PHASE4_COMMIT -ToolkitCommit $PHASE4_COMMIT `
+  -RunId $REVIEWED_RUN_ID -EnvelopeSha256 $APPROVED_ENVELOPE_DIGEST `
+  -PrivateDirectory $private
+```
+
+Expected: signed stage directory contains `manifest.json`, `manifest.sig`,
+`signing.pub`, `signing.sha256`, `frontend-origin`, `console-release-id`.
+
+### 5.2 Signed release verification + effective configuration (control plane)
+
+```bash
+# EC2 control plane ip-172-31-8-205 — verify host first
+hostname -I | grep -q '^172\.31\.8\.205\b' || { echo 'wrong host'; exit 1; }
+sudo python3 -I /usr/local/libexec/cloudpilot/release-$TAG/cloudpilot-release-verify.py \
+  verify --manifest "$INPUTS/manifest.json" --signature "$INPUTS/manifest.sig" \
+  --public-key "$INPUTS/signing.pub" --key-digest "$TRUSTED_SIGNING_KEY_DIGEST"
+```
+
+Expected: `verify: OK` and release id matches the pinned commit. Then diff the
+effective environment of each service against runbook §0 — every flag name
+must exist in the env schema; no ad-hoc variables.
+
+### 5.3 Admission closure verification
+
+```bash
+# control plane psql (read-only check)
+psql "$DATABASE_URL" -c "SELECT open, epoch FROM public.maintenance_admission;"
+```
+
+Expected: `open = f`. If not, close via the existing admission procedure
+(`cloudpilot_set_maintenance`) before proceeding.
+
+### 5.4 Database backup + restore rehearsal + migrations
+
+```bash
+# control plane
+ts=$(date -u +%Y%m%dT%H%M%SZ)
+sudo -u postgres pg_dump -Fc cloudpilot > "/var/backups/cloudpilot-pre-phase4-$ts.dump"
+# Restore rehearsal on a disposable database (never over production):
+sudo -u postgres createdb cloudpilot_restore_rehearsal
+sudo -u postgres pg_restore -d cloudpilot_restore_rehearsal "/var/backups/cloudpilot-pre-phase4-$ts.dump"
+sudo -u postgres dropdb cloudpilot_restore_rehearsal
+npm run db:status   # migration ledger clean before deploy
+```
+
+Expected: dump non-empty, restore succeeds, ledger shows no pending drift.
+
+### 5.5 Dependency readiness + isolated backend identity + worker readiness
+
+```bash
+# isolated backend ip-172-31-14-213 — verify host first
+hostname -I | grep -q '^172\.31\.14\.213\b' || { echo 'wrong host'; exit 1; }
+docker version --format '{{.Server.Version}}'
+systemctl is-active cloudpilot-infra-metrics cloudpilot-worker 2>/dev/null || true
+curl -fsS http://127.0.0.1:9465/metrics -H "Authorization: Bearer $TOKEN" -o /dev/null \
+  && echo 'worker metrics endpoint reachable (loopback only)'
+```
+
+Expected: Docker reachable, infra-metrics serving 127.0.0.1:9470-9472,
+worker heartbeat fresh. Backend identity is proven by the authenticated
+capability probe + ownership labels — never by IP alone.
+
+### 5.6 Release activation
+
+Follow `docs/ec2-phase6-release-runbook.md` Block 2+ (materialize → verify →
+activate → health gate). Expected: `console-release-id` reports the pinned
+commit; admission remains closed.
+
+### 5.7 Staged feature flag activation
+
+Apply runbook §1 Stages A–E in order, one stage at a time, verifying each
+before the next (verification commands in §4.1). Stage F (`AUTO_RECOVERY_ENABLED`)
+requires separate explicit owner approval and is the last gate.
+
+### 5.8 Hosting reconciliation + controlled canary
+
+```bash
+# control plane — reconcile pending routes before canary (read-only first)
+psql "$DATABASE_URL" -c \
+  "SELECT id, hostname, status, \"routeRevision\", \"nextAttemptAt\" FROM application_routes WHERE status <> 'ACTIVE';"
+```
+
+Then run one controlled deployment (My-Portfolio, no custom Dockerfile) and
+verify per checklist §C: durable settlement → verified HTTPS URL → logs →
+metrics → health.
+
+### 5.9 Post-canary verification
+
+- Monitoring: platform + deployment metrics show real samples (checklist §D).
+- Logs: build/runtime/system entries with working live indicator (§D).
+- Health: `deployment_health_states` current; probes bounded to authorized
+  targets (§E).
+- Manual recovery: authorized restart on the canary deployment; unauthorized
+  rejected (§E).
+- Alerts: at least one real alert lifecycle (fire → acknowledge → resolve)
+  observed (§E).
+
+### 5.10 Automatic recovery approval (Stage G, separate decision)
+
+Only after §5.9 evidence is reviewed: `AUTO_RECOVERY_ENABLED=true` on
+worker+api, restart via release procedure, observe
+`cloudpilot_recovery_attempts_total` and circuit state. Rollback = set false
++ restart.
+
+### 5.11 Controlled admission reopening
+
+```bash
+# control plane — reopen admission deliberately
+psql "$DATABASE_URL" -c \
+  "SELECT public.cloudpilot_set_maintenance(true, epoch, gen_random_uuid(), 'phase4-activation');"
+```
+
+Expected: `open = t`, epoch incremented, audit row present. Monitor queue
+depth and error rates for the first hour.
+
+### 5.12 Rollback
+
+- Flag-level: set flag to previous value + restart owning service (no
+  migration needed; published routes persist).
+- Release-level: follow `docs/ec2-phase6-release-runbook.md` rollback to the
+  previous signed artifact; re-close admission first if the rollback is
+  caused by a deployment defect.
+- Never delete `application_routes` rows or transaction state directories to
+  force a retry — inspect `$STATE` first.
