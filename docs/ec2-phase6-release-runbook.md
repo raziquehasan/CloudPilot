@@ -10,11 +10,14 @@ Fill these once from the merged `main` commit and the independently reviewed run
 PHASE6_COMMIT=<full 40-hex merged commit>
 TOOLKIT_COMMIT=<full 40-hex toolkit commit, normally equal to PHASE6_COMMIT>
 OLD_SHA=<currently running approved commit>
+PREVIOUS_ROOT=<verified WorkingDirectory of the currently running control-plane release>
 REVIEWED_RUN_ID=<github actions run id that produced the envelope>
 APPROVED_ENVELOPE_DIGEST=<sha256 of the signed envelope>
 TRUSTED_SIGNING_KEY_DIGEST=<sha256 of the offline signing public key>
 SIGNED_STAGE=<private path of the transferred signed stage on the EC2>
 MATERIALIZED=<new private materialization directory on the EC2>
+PRIVATE_INPUTS=<private directory containing approved observer and credential files>
+PRIVATE_EVIDENCE_ARCHIVE=<root-owned private directory for archived evidence>
 OFFLINE_SIGNING_KEY=<operator-held offline signing key reference, never echoed>
 TAG="phase6-${PHASE6_COMMIT:0:7}"
 TOOL="/usr/local/libexec/cloudpilot/release-$TAG"
@@ -107,7 +110,7 @@ The operational manifest and env file must remain root-owned `0600`, the drop-in
 
 Keep the current maintenance epoch pinned in `migration.json` and keep every submission enforcement point sealed. Record the current control-plane root in `PREVIOUS_ROOT`. Use the matching signed backend revision or a separately verified backend artifact that implements `GET /v1/release/running-runtimes`. Stage it behind the existing loopback-only proxy and pinned SSH tunnel. Use the existing backend identity, durable image registry, owned networks and private runtime bind setting. A backend replacement procedure must preserve the Docker daemon, BuildKit, existing networks and running containers. Verify the same container ID and start timestamp before and after any backend API service handoff. Treat a missing endpoint as a release blocker.
 
-On the execution host, install the signed toolkit's read-only firewall witness. Review `/etc/sudoers.d/cloudpilot-firewall` with `visudo -cf`. Grant only the fixed command to a dedicated, password-locked `cloudpilot-firewall` account. Its SSH key must force the command, restrict the source to the control-plane IP and disable forwarding, PTY and user startup scripts. The observer account needs no Docker or privileged group membership.
+On the execution host, set `VERIFIED_TOOL` to the private location of the verified toolkit and `PRIVATE_REVIEW` to the operator's mode-0700 evidence directory. Install the signed toolkit's read-only firewall witness. Review `/etc/sudoers.d/cloudpilot-firewall` with `visudo -cf`. Grant only the fixed command to a dedicated, password-locked `cloudpilot-firewall` account. Its SSH key must force the command, restrict the source to the control-plane IP and disable forwarding, PTY and user startup scripts. The observer account needs no Docker or privileged group membership.
 
 ```bash
 hostname -I | tr ' ' '\n' | grep -Fx "$EXECUTION_IP"
