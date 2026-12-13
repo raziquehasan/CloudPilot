@@ -132,6 +132,27 @@ export function isolatedExecutionLevel(
 }
 
 /**
+ * Whether deployment health monitoring may inspect
+ * runtimes for the active executor.
+ *
+ * Trusted-local mode keeps the existing contract. Isolated
+ * mode is eligible because probes target only the
+ * operator-configured execution host recorded as
+ * hostBindingAddress at runtime creation, container
+ * inspection goes through the verified isolated backend
+ * with ownership labels, and HTTP probes use the same
+ * bounded private path as the hosting gateway. Automatic
+ * recovery remains gated separately and is not enabled
+ * by this predicate.
+ */
+export function healthMonitoringExecutorAllowed(): boolean {
+  return (
+    workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY ||
+    isIsolatedRuntimeExecutor()
+  );
+}
+
+/**
  * Whether a host port is inside the allowed range for
  * the active executor. Local Docker accepts any valid
  * port; isolated mode enforces the configured range.

@@ -87,7 +87,12 @@ function installCommand(
 ): string | null {
   switch (packageManager) {
     case "npm":
-      return hasLockfile ? "npm ci" : "npm install";
+      // --include=dev guarantees build-time dependencies are
+      // installed even if the build environment injects
+      // NODE_ENV=production or an npm omit=dev configuration.
+      return hasLockfile
+        ? "npm ci --include=dev"
+        : "npm install --include=dev";
     case "pnpm":
       return hasLockfile
         ? "corepack enable && pnpm install --frozen-lockfile"
@@ -239,6 +244,10 @@ function spaPlan(
         `FROM ${NODE_IMAGE} AS build`,
         "WORKDIR /app",
         `COPY ${copySources(detection)} ./`,
+        // Build stages must see development dependencies
+        // (vite, typescript, compilers) regardless of any
+        // production npm configuration in the environment.
+        "ENV NODE_ENV=development",
         `RUN ${install}`,
         "COPY . .",
         `RUN ${managerRun}`,
@@ -270,6 +279,7 @@ function nodePlan(
   }
 
   const startScript = detection.scripts?.start;
+  const buildScript = detection.scripts?.build;
   const isNext = detection.framework === "nextjs";
 
   let cmd: string[];
@@ -278,6 +288,14 @@ function nodePlan(
   } else {
     return null;
   }
+
+  const managerName = manager ?? "npm";
+  const buildRun =
+    managerName === "npm"
+      ? "npm run build"
+      : managerName === "pnpm"
+        ? "pnpm run build"
+        : "yarn build";
 
   const dockerfilePath = `${GENERATED_DOCKERFILE_DIR}/${GENERATED_DOCKERFILE_NAME}`;
 
@@ -288,9 +306,13 @@ function nodePlan(
       `FROM ${NODE_IMAGE} AS build`,
       "WORKDIR /app",
       `COPY ${copySources(detection)} ./`,
+      "ENV NODE_ENV=development",
       `RUN ${install}`,
       "COPY . .",
-      "RUN npm run build",
+      `RUN ${buildRun}`,
+      // Ship only production dependencies in the runtime
+      // stage for npm-managed projects.
+      ...(managerName === "npm" ? ["RUN npm prune --omit=dev"] : []),
       `FROM ${NODE_IMAGE}`,
       "ENV NODE_ENV=production",
       `ENV PORT=${port}`,
@@ -305,12 +327,18 @@ function nodePlan(
   } else {
     lines.push(
       `FROM ${NODE_IMAGE}`,
-      "ENV NODE_ENV=production",
-      `ENV PORT=${port}`,
       "WORKDIR /app",
       `COPY ${copySources(detection)} ./`,
+      // Install every dependency (including devDependencies)
+      // before switching to the production runtime mode.
+      "ENV NODE_ENV=development",
       `RUN ${install}`,
       "COPY --chown=node:node . .",
+      // Compile TypeScript and other build steps while the
+      // toolchain is still installed.
+      ...(buildScript ? [`RUN ${buildRun}`] : []),
+      "ENV NODE_ENV=production",
+      `ENV PORT=${port}`,
       "USER node",
       `EXPOSE ${port}`,
       `CMD ${JSON.stringify(cmd)}`,

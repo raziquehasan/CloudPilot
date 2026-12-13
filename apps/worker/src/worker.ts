@@ -41,7 +41,7 @@ import {
 } from "./processors/runtime.processor.js";
 import { reconcileRuntimeState } from "./runtime/runtime-reconciliation.js";
 import { runtimeReconciliationStore } from "./runtime/runtime-reconciliation-store.js";
-import { isolatedExecutionLevel, runtimeBindHost } from "./runtime/execution-target.js";
+import { healthMonitoringExecutorAllowed, isolatedExecutionLevel, runtimeBindHost } from "./runtime/execution-target.js";
 
 import {
   BuildKitExecutor,
@@ -1317,7 +1317,7 @@ async function publishHeartbeat(
     workerEnv.HEALTH_MONITORING_ENABLED &&
     workerEnv.HEALTH_PERSISTENCE_ENABLED &&
     workerEnv.RUNTIME_ENABLED &&
-    workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY &&
+    healthMonitoringExecutorAllowed() &&
     healthMonitor !== null;
 
   // Isolated execution capabilities are graded by the

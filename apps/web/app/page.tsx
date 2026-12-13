@@ -185,7 +185,7 @@ export default function Home() {
                 <SignupLink />
                 <a href="#preview" className={styles.secondaryButton}>See the dashboard <ArrowDownRight size={17} aria-hidden="true" /></a>
               </div>
-              <p className={styles.accessNote}><LockKeyhole size={14} aria-hidden="true" /> Account access is currently restricted.</p>
+
             </div>
 
             <DeploymentPreview />

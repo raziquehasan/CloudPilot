@@ -8,12 +8,21 @@ import type { HealthInspector } from "./probe-runtime.js";
 import { healthPersistenceReady, runRuntimeHealthCheck } from "./runtime-health.js";
 import { discoverAutoRecoveryCandidates, evaluateCandidateRows } from "./auto-recovery-candidates.js";
 import { publishRecoveryJob, reconcileUnpublishedAutoRecoveries, type RecoveryJobQueue } from "./auto-recovery-publisher.js";
-import { healthProbeBindHosts } from "../runtime/execution-target.js";
+import { healthMonitoringExecutorAllowed, healthProbeBindHosts } from "../runtime/execution-target.js";
 
 export async function discoverDueHealthChecks(limit: number, deploymentId?: string): Promise<HealthScope[]> {
   if (!Number.isInteger(limit) || limit < 1 || limit > 128) throw new RangeError("Invalid health batch size");
+  // Trusted-local pilots keep the static repository
+  // allowlist. Verified isolated executors probe every
+  // platform-managed runtime bound to the configured
+  // execution host instead; the bind-host filter below
+  // already restricts discovery to that host.
+  const trustedLocal = workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY;
   const repositories = workerEnv.BUILD_TRUSTED_REPOSITORIES.map((name) => name.trim().toLowerCase());
-  if (!workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY || repositories.length === 0) return [];
+  if (!healthMonitoringExecutorAllowed() || (trustedLocal && repositories.length === 0)) return [];
+  const repositoryFilter = trustedLocal
+    ? Prisma.sql`AND lower(repo."fullName") IN (${Prisma.join(repositories)})`
+    : Prisma.empty;
   const deploymentFilter = deploymentId ? Prisma.sql`AND h."deploymentId" = ${deploymentId}::uuid` : Prisma.empty;
   const bindHosts = Prisma.join(healthProbeBindHosts());
   return prisma.$queryRaw<HealthScope[]>`
@@ -31,7 +40,7 @@ export async function discoverDueHealthChecks(limit: number, deploymentId?: stri
       AND h.status NOT IN ('FAILED', 'RECOVERING') AND d.status = 'RUNNING' AND r.status = 'RUNNING'
       AND r."readyAt" IS NOT NULL AND r."containerId" ~ '^[0-9a-f]{64}$' AND r."imageId" ~ '^sha256:[0-9a-f]{64}$'
       AND r."hostBindingAddress" IN (${bindHosts}) AND r."hostPort" BETWEEN 1 AND 65535
-      AND lower(repo."fullName") IN (${Prisma.join(repositories)})
+      ${repositoryFilter}
       ${deploymentFilter}
       AND NOT EXISTS (
         SELECT 1 FROM "deployment_health_states" newer
@@ -69,7 +78,7 @@ export function startDeploymentHealthMonitor(inspect: HealthInspector, signal: A
   let nextReconciliationAt = 0;
   return startHealthMonitor({
     enabled: workerEnv.HEALTH_MONITORING_ENABLED && workerEnv.HEALTH_PERSISTENCE_ENABLED &&
-      workerEnv.RUNTIME_ENABLED && workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY,
+      workerEnv.RUNTIME_ENABLED && healthMonitoringExecutorAllowed(),
     concurrency: workerEnv.HEALTH_MONITORING_CONCURRENCY,
     batchSize: workerEnv.HEALTH_MONITORING_BATCH_SIZE,
     signal,
