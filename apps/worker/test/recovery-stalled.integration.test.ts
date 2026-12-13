@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createServer } from "node:http";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { Queue, Worker } from "bullmq";
 import {
@@ -92,7 +93,7 @@ test("BullMQ stalled-job redelivery reconciles once with no unsafe duplicate res
 
       // Start a worker that will exceed the lock and be killed → stalled.
       child = spawn(process.execPath, ["--import", "tsx", "test/helpers/stalled-worker-child.ts"], {
-        cwd: process.cwd(),
+        cwd: fileURLToPath(new URL("..", import.meta.url)),
         env: { ...process.env, CLOUDPILOT_STALLED_INPUT: JSON.stringify({ queueName, connection, containerId, imageId, port: f.port, restartedEpoch }) },
         stdio: "ignore",
       });
