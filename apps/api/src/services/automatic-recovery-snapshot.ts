@@ -1,13 +1,17 @@
 import {
   currentRecoveryRuntime, inspectAutomaticRecoveryCircuit, isRecoveryRuntimeEligible,
-  recoveryNow, recoveryPolicy, recoverySchemaReady, type prisma, type RecoveryScope,
+  recoveryLoopbackBindHosts, recoveryNow, recoveryPolicy, recoverySchemaReady,
+  type prisma, type RecoveryScope,
 } from "@cloudpilot/database";
-import { deriveAutomaticRecoveryAvailability } from "./automatic-recovery-availability.js";
+import {
+  deriveAutomaticRecoveryAvailability, type AutomaticRecoveryRepository,
+} from "./automatic-recovery-availability.js";
 import type { DeriveMonitoringInput } from "./monitoring-report.js";
 
 export async function readAutomaticRecoverySnapshot(
   db: Pick<typeof prisma, "$transaction">, scope: RecoveryScope, configured: boolean, workers: DeriveMonitoringInput,
-  repository: string | null, healthSchemaAvailable: boolean,
+  repository: AutomaticRecoveryRepository | null, healthSchemaAvailable: boolean,
+  bindHosts: readonly string[] = recoveryLoopbackBindHosts,
 ) {
   const workerAvailability = deriveAutomaticRecoveryAvailability(workers, repository);
   const base = { configured, workerAvailability, eligible: false };
@@ -50,7 +54,7 @@ export async function readAutomaticRecoverySnapshot(
         !configured || workerAvailability === "DISABLED" ? "AUTO_DISABLED" :
           workerAvailability !== "AVAILABLE" ? `WORKER_${workerAvailability}` :
           circuit.reason ? circuit.reason :
-          !isRecoveryRuntimeEligible(runtime) ? "RUNTIME_INELIGIBLE" :
+          !isRecoveryRuntimeEligible(runtime, bindHosts) ? "RUNTIME_INELIGIBLE" :
           active ? "ACTIVE_RECOVERY" :
           runtime.executionLeaseExpiresAt && runtime.executionLeaseExpiresAt > now ? "CONFLICTING_OPERATION" :
           state.status !== "UNHEALTHY" || !state.nextCheckAt ? "HEALTH_NOT_UNHEALTHY" :

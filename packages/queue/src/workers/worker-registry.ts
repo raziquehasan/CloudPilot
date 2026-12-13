@@ -129,6 +129,11 @@ const workerCapabilitiesSchema = z
       configured: z.boolean(),
       available: z.boolean(),
       trustedRepositories: z.array(z.string()),
+      // Whether this worker can recover verified isolated
+      // runtimes whose repository is GitHub-authorized
+      // (ACTIVE installation) in addition to the static
+      // allowlist. Optional for older workers.
+      isolatedRecovery: z.boolean().optional(),
       heartbeatIntervalMs: z.number().int().positive().optional(),
     }).optional(),
   })

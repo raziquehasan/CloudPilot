@@ -17,8 +17,9 @@ function worker(configured: boolean, available = configured): WorkerHeartbeat {
     },
   };
 }
-const availability = (workers: WorkerHeartbeat[], reachable = true) =>
-  deriveAutomaticRecoveryAvailability({ workers, now, staleAfterMs: 20_000, reachable }, repo);
+const availability = (workers: WorkerHeartbeat[], reachable = true,
+  repository: { fullName: string | null; githubAuthorized: boolean } | null = { fullName: repo, githubAuthorized: false }) =>
+  deriveAutomaticRecoveryAvailability({ workers, now, staleAfterMs: 20_000, reachable }, repository);
 
 test("automatic recovery availability uses fresh worker configuration and repository scope", () => {
   assert.equal(availability([worker(false)]), "DISABLED");
@@ -45,4 +46,16 @@ test("automatic recovery availability distinguishes stale, missing and conflicti
   assert.equal(availability([]), "UNAVAILABLE");
   assert.equal(availability([worker(true), worker(false)]), "CONFLICTING");
   assert.equal(availability([worker(true), worker(true, false)]), "CONFLICTING");
+});
+
+test("automatic recovery availability honors isolated GitHub-authorized repositories", () => {
+  const isolated = worker(true);
+  isolated.capabilities.automaticRecovery!.trustedRepositories = [];
+  isolated.capabilities.automaticRecovery!.isolatedRecovery = true;
+  assert.equal(availability([isolated], true, { fullName: "owner/other", githubAuthorized: true }), "AVAILABLE");
+  assert.equal(availability([isolated], true, { fullName: "owner/other", githubAuthorized: false }), "UNAVAILABLE");
+  assert.equal(availability([isolated], true, { fullName: null, githubAuthorized: true }), "UNAVAILABLE");
+  const localOnly = worker(true);
+  localOnly.capabilities.automaticRecovery!.trustedRepositories = [];
+  assert.equal(availability([localOnly], true, { fullName: "owner/other", githubAuthorized: true }), "UNAVAILABLE");
 });

@@ -153,6 +153,24 @@ export function healthMonitoringExecutorAllowed(): boolean {
 }
 
 /**
+ * Whether runtime recovery (manual or automatic restart)
+ * may target runtimes for the active executor. Mirrors the
+ * health-monitoring gate: trusted-local keeps its existing
+ * contract, and verified isolated executors may recover
+ * runtimes bound to the configured execution host through
+ * the ownership-checked isolated backend contract. The
+ * actual restart still requires MANUAL_RECOVERY_ENABLED or
+ * AUTO_RECOVERY_ENABLED plus per-runtime repository
+ * authorization at the call site.
+ */
+export function recoveryExecutorAllowed(): boolean {
+  return (
+    workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY ||
+    isIsolatedRuntimeExecutor()
+  );
+}
+
+/**
  * Whether a host port is inside the allowed range for
  * the active executor. Local Docker accepts any valid
  * port; isolated mode enforces the configured range.

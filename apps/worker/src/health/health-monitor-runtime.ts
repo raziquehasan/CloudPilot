@@ -116,7 +116,7 @@ export function startDeploymentHealthMonitor(inspect: HealthInspector, signal: A
           const scope = { workspaceId: candidate.workspaceId, projectId: candidate.projectId, deploymentId: candidate.deploymentId };
           const result = await reserveAutomaticRecovery(prisma, scope, candidate.runtimeInstanceId, {
             generation: candidate.generation, version: candidate.version,
-          });
+          }, { bindHosts: healthProbeBindHosts() });
           if (result.kind !== "reserved" && result.kind !== "replay") continue;
           reserved += 1;
           const buildId = result.attempt.healthState?.runtime?.buildId;

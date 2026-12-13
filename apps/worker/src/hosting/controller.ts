@@ -8,6 +8,7 @@ import { DeploymentLogWriter } from "../logging/log-writer.js";
 import { emitSystemLog } from "../logging/system-logs.js";
 import { workerEnv } from "../config/env.js";
 import { workerLogger } from "../config/logger.js";
+import { workerMetrics } from "../metrics.js";
 import { connectVerifiedPeer, inspectPeer, samePeer, type HostingExecutor, type HostingPeer } from "./peer.js";
 import { probeHttps, probePrivate } from "./probe.js";
 import {
@@ -27,10 +28,59 @@ const verificationIntervalMs = 60_000;
 function sanitizedRouteError(error: unknown) {
   const name = error instanceof Error ? error.name : "UnknownError";
   const code = (error as { code?: unknown })?.code;
+  const meta = (error as { meta?: unknown })?.meta;
+  const metaCode = meta && typeof meta === "object" ? (meta as { code?: unknown }).code : null;
   return {
     errorName: /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/u.test(name) ? name : "Error",
     errorCode: typeof code === "string" && /^[A-Za-z0-9_.-]{1,64}$/u.test(code) ? code : null,
+    // PostgreSQL SQLSTATE surfaced through Prisma meta is a safe
+    // machine code (e.g. 55P03 lock_not_available, 57014
+    // query_canceled) and identifies the exact failure class
+    // without exposing messages.
+    sqlState: typeof metaCode === "string" && /^[0-9A-Z]{5}$/u.test(metaCode) ? metaCode : null,
   };
+}
+
+/**
+ * Stable, low-cardinality failure categories for hosting
+ * publication diagnostics. These are logged and metered;
+ * the persisted route.failureCode contract seen by the API
+ * is unchanged.
+ */
+export type HostingFailureCategory =
+  | "HOSTING_WORKER_UNAVAILABLE"
+  | "HOSTING_QUEUE_UNAVAILABLE"
+  | "HOSTING_ADMISSION_UNAVAILABLE"
+  | "HOSTNAME_ALLOCATION_FAILED"
+  | "RUNTIME_READINESS_FAILED"
+  | "ROUTE_VALIDATION_FAILED"
+  | "ROUTE_ACTIVATION_FAILED"
+  | "DNS_VERIFICATION_FAILED"
+  | "HTTPS_VERIFICATION_FAILED"
+  | "ROUTE_REVISION_CONFLICT"
+  | "PUBLICATION_PERSISTENCE_FAILED"
+  | "PUBLICATION_FINALIZATION_FAILED"
+  | "HOSTING_JOB_LEASE_EXPIRED"
+  | "HOSTING_RECONCILIATION_FAILED"
+  | "UNCLASSIFIED";
+
+/**
+ * Map an arbitrary provisioning failure to a sanitized
+ * category. Only machine codes are inspected; error
+ * messages are never read.
+ */
+export function classifyHostingFailure(error: unknown): HostingFailureCategory {
+  if (error instanceof MaintenanceAdmissionUnavailable) return "HOSTING_ADMISSION_UNAVAILABLE";
+  const { errorCode, sqlState } = sanitizedRouteError(error);
+  // Interactive-transaction timeout/expired and raw-query
+  // cancellations all surface while finalizing publication.
+  if (errorCode === "P2028" || errorCode === "P2034" || sqlState === "57014" || sqlState === "25P03") {
+    return "PUBLICATION_FINALIZATION_FAILED";
+  }
+  if (sqlState === "55P03" || sqlState === "40P01" || errorCode === "P2010") {
+    return "PUBLICATION_PERSISTENCE_FAILED";
+  }
+  return "UNCLASSIFIED";
 }
 
 function fence(route: HostingRoute) {
@@ -107,8 +157,18 @@ function peerData(peer: HostingPeer) {
   };
 }
 
+export type HostingSettlementSkip =
+  | "PROJECT_LOCK_UNAVAILABLE"
+  | "RUNTIME_CHANGED"
+  | "SETTLEMENT_CONFLICT"
+  | "PROMOTION_SUPERSEDED";
+
+export type HostingSettlement =
+  | { settled: true; promoted: boolean }
+  | { settled: false; reason: HostingSettlementSkip };
+
 export async function settleVerifiedHosting(config: HostingConfig, route: HostingRoute, peer: HostingPeer,
-  stableBefore: HostingRoute | null, promote: boolean, stableFailed: boolean, considerPromotion: boolean) {
+  stableBefore: HostingRoute | null, promote: boolean, stableFailed: boolean, considerPromotion: boolean): Promise<HostingSettlement> {
   // Settlement serializes on the project row and the runtime
   // row. The default 5s interactive-transaction timeout is
   // shorter than the project-lock queue under concurrent
@@ -116,11 +176,25 @@ export async function settleVerifiedHosting(config: HostingConfig, route: Hostin
   // ROUTE_UNAVAILABLE failures after successful HTTPS
   // verification. Bound the wait explicitly instead.
   return prisma.$transaction(async tx => {
-    if (!await lockHostingProject(tx, route.workspaceId, route.projectId)) return false;
+    if (!await lockHostingProject(tx, route.workspaceId, route.projectId)) {
+      return { settled: false as const, reason: "PROJECT_LOCK_UNAVAILABLE" as const };
+    }
     await tx.$queryRaw`SELECT id FROM deployment_runtime_instances WHERE id = ${route.runtimeInstanceId}::uuid FOR SHARE`;
     const runtime = await currentRuntime(config, route.runtime, tx);
-    if (!runtime || !hostingTargetMatchesRuntime(route, runtime)) return false;
+    if (!runtime || !hostingTargetMatchesRuntime(route, runtime)) {
+      return { settled: false as const, reason: "RUNTIME_CHANGED" as const };
+    }
     if (route.status !== "ACTIVE" || promote) await requireMaintenanceAdmission(tx);
+    // requireMaintenanceAdmission installs lock_timeout=1s and
+    // statement_timeout=4s via SET LOCAL for the admission probe.
+    // SET LOCAL persists for the rest of the transaction, so
+    // without this restore every settlement write would inherit
+    // the admission probe's tight bounds and could fail with
+    // 55P03/57014 under ordinary row-lock contention. Restore
+    // bounded limits sized for the settlement writes; the
+    // interactive-transaction timeout remains the outer bound.
+    await tx.$executeRaw`SET LOCAL lock_timeout = '5s'`;
+    await tx.$executeRaw`SET LOCAL statement_timeout = '15s'`;
     const verifiedAt = new Date();
     const retryPromotion = stableFailed && route.attempts < maxAttempts;
     const changed = await tx.applicationRoute.updateMany({
@@ -136,11 +210,14 @@ export async function settleVerifiedHosting(config: HostingConfig, route: Hostin
         nextAttemptAt: new Date(verifiedAt.getTime() + (retryPromotion ? 5_000 * 2 ** route.attempts : verificationIntervalMs)),
       },
     });
-    if (!changed.count || !promote) return false;
+    if (!changed.count) return { settled: false as const, reason: "SETTLEMENT_CONFLICT" as const };
+    if (!promote) return { settled: true as const, promoted: false };
     const hostname = expectedHostname(config, route.runtime, "STABLE");
     const currentStable = await tx.applicationRoute.findUnique({ where: { hostname }, include: routeInclude });
     if (currentStable?.id !== stableBefore?.id || currentStable?.promotionEpoch !== stableBefore?.promotionEpoch ||
-        (!route.promote && !newer(route, currentStable))) return false;
+        (!route.promote && !newer(route, currentStable))) {
+      return { settled: false as const, reason: "PROMOTION_SUPERSEDED" as const };
+    }
 
     const revision = currentStable ? currentStable.revision + 1 : 0;
     const target = { ...peerData(peer), hostname, revision };
@@ -165,11 +242,33 @@ export async function settleVerifiedHosting(config: HostingConfig, route: Hostin
       metadata: { deploymentId: route.deploymentId, previousDeploymentId: currentStable?.deploymentId ?? null,
         runtimeInstanceId: route.runtimeInstanceId, manual: route.promote },
     } });
-    return true;
+    return { settled: true as const, promoted: true };
   }, { maxWait: 10_000, timeout: 20_000 });
 }
 
+type RouteStage =
+  | "claim"
+  | "runtime-resolution"
+  | "peer-inspection"
+  | "readiness"
+  | "route-staging"
+  | "https-verification"
+  | "promotion-probe"
+  | "settlement";
+
+const stageLogMessage: Readonly<Record<RouteStage, string | null>> = {
+  claim: null,
+  "runtime-resolution": "Public hostname allocated. Application readiness check started",
+  "peer-inspection": "Application readiness check started",
+  readiness: "Application readiness verified. Route provisioning started",
+  "route-staging": "Route configuration validated. HTTPS verification started",
+  "https-verification": "Public HTTPS verification succeeded. Finalizing publication",
+  "promotion-probe": "Public HTTPS verification succeeded. Finalizing publication",
+  settlement: "Publication finalized",
+};
+
 async function processRoute(config: HostingConfig, executor: HostingExecutor, candidate: HostingRoute, admissionOpen: boolean, signal: AbortSignal) {
+  const startedAt = performance.now();
   let route = await claimRoute(candidate);
   if (!route) return;
   const writer = logWriter(route);
@@ -177,15 +276,31 @@ async function processRoute(config: HostingConfig, executor: HostingExecutor, ca
     if (writer) emitSystemLog(writer, message, level);
   };
   const scope = AbortSignal.any([signal, AbortSignal.timeout(35_000)]);
+  let stage: RouteStage = "claim";
+  const diagnostics = () => ({
+    routeId: route!.id, deploymentId: route!.deploymentId, hostname: route!.hostname,
+    runtimeInstanceId: route!.runtimeInstanceId, runtimeAttempt: route!.runtime.runtimeAttempt,
+    routeRevision: route!.revision, stage, attempts: route!.attempts,
+    durationMs: Math.round(performance.now() - startedAt),
+  });
+  const recordPublication = (outcome: string, category: string | null) => {
+    workerMetrics?.hostingPublication(outcome, category, (performance.now() - startedAt) / 1000);
+  };
   try {
-    if (route.attempts > maxAttempts) { await failed(route, "ROUTE_UNAVAILABLE", true); return; }
+    if (route.attempts > maxAttempts) {
+      await failed(route, "ROUTE_UNAVAILABLE", true);
+      recordPublication("exhausted", "PUBLICATION_FINALIZATION_FAILED");
+      return;
+    }
+    stage = "runtime-resolution";
     const runtime = await currentRuntime(config, route.runtime);
     if (!runtime || !hostingTargetMatchesRuntime(route, runtime) ||
         route.hostname !== expectedHostname(config, runtime, route.kind)) {
       await failed(route, "RUNTIME_INACTIVE", true);
       return;
     }
-    if (route.kind === "PREVIEW" && route.status !== "ACTIVE") log("Public hostname allocated. Application readiness check started");
+    if (route.kind === "PREVIEW" && route.status !== "ACTIVE") log(stageLogMessage[stage]!);
+    stage = "peer-inspection";
     const peer = await inspectPeer(executor, runtime, scope);
     if (!peer) {
       const invalidated = await invalidateActive(route);
@@ -206,17 +321,20 @@ async function processRoute(config: HostingConfig, executor: HostingExecutor, ca
     if (!stillVerified && !admissionOpen) { await failed(route, "MAINTENANCE"); return; }
     const socket = await connectVerifiedPeer(peer, async () =>
       !!await currentRuntime(config, runtime) && samePeer(peer, await inspectPeer(executor, runtime, scope)), scope);
+    stage = "readiness";
     if (!await probePrivate(config, route.hostname, socket, scope)) { await failed(route, "HTTP_READINESS"); return; }
-    log("Application readiness verified. Route provisioning started");
+    log(stageLogMessage.readiness!);
     const status = stillVerified ? "ACTIVE" : "VERIFYING";
-    const stage = await prisma.applicationRoute.updateMany({ where: fence(route), data: {
+    stage = "route-staging";
+    const staged = await prisma.applicationRoute.updateMany({ where: fence(route), data: {
       ...peerData(peer), status, ...(stillVerified ? {} : { verifiedAt: null }),
     } });
-    if (!stage.count) return;
+    if (!staged.count) return;
     route = { ...route, status };
-    log("Route configuration validated. HTTPS verification started");
+    log(stageLogMessage["route-staging"]!);
+    stage = "https-verification";
     if (!await probeHttps(config, route.hostname, route.probeToken!, scope)) { await failed(route, "HTTPS_VERIFICATION"); return; }
-    log("Public application URL verified");
+    log(stageLogMessage["https-verification"]!);
     const stableHostname = expectedHostname(config, runtime, "STABLE");
     const stable = route.kind === "PREVIEW" ?
       await prisma.applicationRoute.findUnique({ where: { hostname: stableHostname }, include: routeInclude }) : null;
@@ -225,24 +343,40 @@ async function processRoute(config: HostingConfig, executor: HostingExecutor, ca
       (route.failureCode !== "STABLE_HTTPS_FAILED" && stable?.deploymentId === route.deploymentId)) && newer(route, stable) &&
       (!stable || stable.deploymentId !== route.deploymentId || stable.status !== "ACTIVE" ||
         stable.verificationKey !== hostingVerificationKey(runtime, { ...stable, ...peerData(peer) }))));
+    stage = "promotion-probe";
     const promotedProbe = canPromote && await probeHttps(config, stableHostname, route.probeToken!, scope);
+    stage = "settlement";
     if (!samePeer(peer, await inspectPeer(executor, runtime, scope))) {
       await failed(route, "RUNTIME_IDENTITY");
       return;
     }
-    if (await settleVerifiedHosting(config, route, peer, stable, promotedProbe, canPromote && !promotedProbe, considerPromotion)) {
-      log("Stable application route promoted");
+    const settlement = await settleVerifiedHosting(config, route, peer, stable, promotedProbe, canPromote && !promotedProbe, considerPromotion);
+    if (settlement.settled) {
+      recordPublication(settlement.promoted ? "promoted" : "settled", null);
+      if (settlement.promoted) {
+        log("Stable application route promoted");
+      } else if (route.kind === "PREVIEW" && route.status !== "ACTIVE") {
+        log("Publication finalized. Public application URL is live", "INFO");
+      }
+    } else {
+      workerLogger.info(
+        { ...diagnostics(), settlementReason: settlement.reason },
+        "Hosting settlement deferred",
+      );
+      recordPublication("deferred", null);
     }
   } catch (error) {
     if (signal.aborted) return;
     const maintenance = error instanceof MaintenanceAdmissionUnavailable;
-    const diagnostics = sanitizedRouteError(error);
+    const safe = sanitizedRouteError(error);
+    const category = classifyHostingFailure(error);
     workerLogger.warn(
-      { routeId: route.id, deploymentId: route.deploymentId, hostname: route.hostname, stage: "provisioning", ...diagnostics },
+      { ...diagnostics(), ...safe, category, maintenance },
       "Application route provisioning failed",
     );
+    recordPublication("failed", category);
     await failed(route, maintenance ? "MAINTENANCE" : "ROUTE_UNAVAILABLE");
-    log(`Route provisioning failed (${diagnostics.errorName})`, "WARN");
+    log(`Route provisioning failed (${category})`, "WARN");
   } finally {
     await writer?.stop();
   }

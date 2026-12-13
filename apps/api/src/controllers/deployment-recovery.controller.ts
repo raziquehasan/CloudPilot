@@ -2,7 +2,7 @@ import { Router } from "express";
 import type { Request, Response } from "express";
 import {
   currentRecoveryRuntime, isRecoveryRuntimeEligible, prisma, publicRecoverySelect,
-  recoveryNow, recoveryPolicy, recoverySchemaReady, reserveManualRecovery,
+  recoveryLoopbackBindHosts, recoveryNow, recoveryPolicy, recoverySchemaReady, reserveManualRecovery,
 } from "@cloudpilot/database";
 import { env } from "../config/env.js";
 import { requireAuth, requireCsrf } from "../middlewares/auth.middleware.js";
@@ -11,6 +11,14 @@ import { canManage, resolveProject, sendError } from "./project-build-configurat
 import { readMonitoringHeartbeats } from "../services/monitoring-observability.js";
 import { deriveMonitoringReport } from "../services/monitoring-report.js";
 import { readAutomaticRecoverySnapshot } from "../services/automatic-recovery-snapshot.js";
+
+// Managed runtime bind hosts eligible for recovery: loopback
+// for trusted-local deployments plus the operator-configured
+// isolated execution host when present. The worker applies
+// the same boundary again before executing any restart.
+const recoveryBindHosts: readonly string[] = env.ISOLATED_RUNTIME_HOST
+  ? [...recoveryLoopbackBindHosts, env.ISOLATED_RUNTIME_HOST]
+  : recoveryLoopbackBindHosts;
 
 function recoveryResponse<T extends { failureReason: string | null }>(attempt: T) {
   return { ...attempt, failureMessage: attempt.failureReason === "RECOVERY_PORT_CHANGED"
@@ -47,7 +55,7 @@ async function requestRecovery(req: Request, res: Response) {
       sendError(res, 503, "RECOVERY_DISABLED", "Manual recovery is not enabled.");
       return;
     }
-    const result = await reserveManualRecovery(prisma, scope, req.userId, key.data);
+    const result = await reserveManualRecovery(prisma, scope, req.userId, key.data, { bindHosts: recoveryBindHosts });
     if (result.kind !== "reserved" && result.kind !== "replay") {
       const messages = {
         not_found: "Deployment not found in this project.",
@@ -155,9 +163,15 @@ async function readDeploymentHealth(req: Request, res: Response) {
     const reason = await recoveryAvailability();
     const workers = await readMonitoringHeartbeats();
     const monitoring = deriveMonitoringReport(workers);
+    const recoveryRepository = runtime?.deployment.project.repository ?? null;
     const automaticRecovery = await readAutomaticRecoverySnapshot(
       prisma, scope, env.AUTO_RECOVERY_ENABLED, workers,
-      runtime?.deployment.project.repository?.fullName ?? null, schemaAvailable,
+      recoveryRepository ? {
+        fullName: recoveryRepository.fullName,
+        githubAuthorized: recoveryRepository.provider?.toLowerCase() === "github" &&
+          recoveryRepository.installation?.status === "ACTIVE",
+      } : null,
+      schemaAvailable, recoveryBindHosts,
     );
     res.json({
       success: true,
@@ -168,7 +182,7 @@ async function readDeploymentHealth(req: Request, res: Response) {
       if (!canManage(project.role)) return "FORBIDDEN";
       if (!env.MANUAL_RECOVERY_ENABLED) return "DISABLED";
       if (!schemaAvailable || !await recoverySchemaReady(prisma)) return "SCHEMA_UNAVAILABLE";
-      if (!isRecoveryRuntimeEligible(runtime)) return "RUNTIME_NOT_RUNNING";
+      if (!isRecoveryRuntimeEligible(runtime, recoveryBindHosts)) return "RUNTIME_NOT_RUNNING";
 
       const now = await recoveryNow(prisma);
       if (runtime.executionLeaseExpiresAt && runtime.executionLeaseExpiresAt > now) return "ACTIVE";

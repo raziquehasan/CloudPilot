@@ -1,6 +1,15 @@
 import type { DeriveMonitoringInput } from "./monitoring-report.js";
 
-export function deriveAutomaticRecoveryAvailability(input: DeriveMonitoringInput, repository: string | null) {
+export interface AutomaticRecoveryRepository {
+  fullName: string | null;
+  /** Repository is GitHub-connected through an ACTIVE installation. */
+  githubAuthorized: boolean;
+}
+
+export function deriveAutomaticRecoveryAvailability(
+  input: DeriveMonitoringInput,
+  repository: AutomaticRecoveryRepository | null,
+) {
   if (!input.reachable || input.workers.length === 0) return "UNAVAILABLE";
   const fresh = input.workers.filter((worker) => {
     const interval = worker.capabilities.automaticRecovery?.heartbeatIntervalMs;
@@ -15,7 +24,9 @@ export function deriveAutomaticRecoveryAvailability(input: DeriveMonitoringInput
   const capabilities = ready.map((worker) => worker.capabilities.automaticRecovery);
   const reported = capabilities.filter((capability) => capability !== undefined);
   const supportsRepository = (capability: (typeof reported)[number]) =>
-    repository !== null && capability.trustedRepositories.includes(repository.trim().toLowerCase());
+    repository?.fullName != null &&
+    (capability.trustedRepositories.includes(repository.fullName.trim().toLowerCase()) ||
+      (capability.isolatedRecovery === true && repository.githubAuthorized));
   const configurations = new Set(reported.map((capability) => capability.configured));
   const scopes = new Set(reported.filter((capability) => capability.configured).map(supportsRepository));
   const readiness = new Set(reported.filter((capability) => capability.configured).map((capability) => capability.available));

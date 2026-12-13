@@ -41,7 +41,7 @@ import {
 } from "./processors/runtime.processor.js";
 import { reconcileRuntimeState } from "./runtime/runtime-reconciliation.js";
 import { runtimeReconciliationStore } from "./runtime/runtime-reconciliation-store.js";
-import { healthMonitoringExecutorAllowed, isolatedExecutionLevel, runtimeBindHost } from "./runtime/execution-target.js";
+import { healthMonitoringExecutorAllowed, isolatedExecutionLevel, isIsolatedRuntimeExecutor, runtimeBindHost } from "./runtime/execution-target.js";
 
 import {
   BuildKitExecutor,
@@ -1435,8 +1435,10 @@ async function publishHeartbeat(
             automaticRecovery: {
               configured: workerEnv.AUTO_RECOVERY_ENABLED,
               available: workerEnv.AUTO_RECOVERY_ENABLED && healthMonitoring &&
-                isRuntimeAvailable() && runtimeQueueManager !== null && workerEnv.BUILD_TRUSTED_REPOSITORIES.length > 0,
+                isRuntimeAvailable() && runtimeQueueManager !== null &&
+                (workerEnv.BUILD_TRUSTED_REPOSITORIES.length > 0 || isIsolatedRuntimeExecutor()),
               trustedRepositories: workerEnv.BUILD_TRUSTED_REPOSITORIES.map((repository) => repository.trim().toLowerCase()),
+              isolatedRecovery: isIsolatedRuntimeExecutor(),
               heartbeatIntervalMs: workerEnv.WORKER_HEARTBEAT_INTERVAL_MS,
             },
           }),
@@ -2357,7 +2359,8 @@ async function start(): Promise<void> {
         const available = isWorkerAvailable("deployment");
         const monitoring = healthMonitor !== null && !shutdownController.signal.aborted;
         const automatic = available && monitoring && workerEnv.AUTO_RECOVERY_ENABLED &&
-          isRuntimeAvailable() && runtimeQueueManager !== null && workerEnv.BUILD_TRUSTED_REPOSITORIES.length > 0;
+          isRuntimeAvailable() && runtimeQueueManager !== null &&
+          (workerEnv.BUILD_TRUSTED_REPOSITORIES.length > 0 || isIsolatedRuntimeExecutor());
         return { available, monitoring, automatic };
       });
       closeMetrics = workerMetrics.start();
