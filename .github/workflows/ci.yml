@@ -507,6 +507,7 @@ jobs:
           --health-cmd "pg_isready -U postgres -d fixture"
           --health-interval 5s --health-timeout 3s --health-retries 10
     env:
+      DATABASE_URL: postgresql://fixture:fixture@127.0.0.1:1/cloudpilot_ci
       PGHOST: 127.0.0.1
       PGUSER: postgres
       PGPASSWORD: fixture-admin
