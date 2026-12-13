@@ -400,22 +400,33 @@ control-plane EC2 (`ip-172-31-8-205`) and isolated backend
 owner-operated production evidence for every item; nothing is marked
 complete until executed against the approved production release.
 
-## §22 Test infrastructure cleanup
+## §22 Test infrastructure cleanup — EXECUTED
 
-Disposable resources created/used in Phase 4 (all test-owned):
+Phase 4 testing concluded; disposable resources were removed by exact name
+(no `docker system prune`, no unrelated resources touched). Before/after
+snapshots: `/tmp/cp4/docker-{ps,images,net,vol}-{before,after}.txt`.
 
-- Containers: `cloudpilot-resilience-579-postgres`,
-  `cloudpilot-resilience-579-redis`, `cp4-metrics-fixture`,
-  `cp4mon-prometheus-1` (+`cp4mon` network/volume),
-  `cp-phase4-myportfolio-run`.
-- Databases on the disposable PG: `cloudpilot_browser_test`,
-  `cloudpilot_health_test_*`, `cloudpilot_phase6_local`, etc.
-- Images: `cp-phase4-myportfolio:test`.
+Removed (all positively identified as Phase 4 test-owned):
 
-Cleanup is deferred until Phase 4 testing fully concludes (per §22 keep
-resources until tests finish). No `docker system prune` or unrelated-resource
-removal will be performed; cleanup evidence (container/image/network/volume
-list before and after targeted removal) will be appended here and in the PR.
+- Containers: `cp4mon-prometheus-1`, `cp4-metrics-fixture`,
+  `cp-phase4-myportfolio-run`, `cloudpilot-resilience-579-redis`,
+  `cloudpilot-resilience-579-postgres`.
+- Network: `cp4mon_monitoring`.
+- Volume: `cp4mon_prometheus_data`.
+- Image: `cp-phase4-myportfolio:test`.
+- Local test processes: infra-metrics fixture (`server.mjs`, ports
+  9470–9472), API (`tsx src/server.ts`), web (`next start -p 13000`).
+
+Post-cleanup verification: `docker ps -a`, `network ls`, `volume ls` and
+`images` greps for `cp4|phase4|resilience` return zero residuals. All
+databases lived inside the removed disposable PostgreSQL container.
+
+Pre-existing older test resources (e.g. exited `cp-test*`,
+`cloudpilot-monitoring-*`, `cloudpilot-postgres`/`cloudpilot-redis` dev
+stack from earlier phases, up to 9 days old) were NOT Phase 4 resources
+and were left untouched per the targeted-cleanup requirement. Phase 3
+names from the original list (`cp-phase3-pg`, `cp-phase3-redis`) were
+already absent before Phase 4 cleanup began.
 
 ## §23 Traceability
 
@@ -427,4 +438,24 @@ owner-canary items rather than claimed complete.
 
 - Branch: `fix/platform-stabilization-phase4-final`
 - PR: https://github.com/raziquehasan/CloudPilot/pull/68
-- CI: monitored on the PR; results recorded in the PR and final handoff.
+- Head commit: `2c887f8631cc0ecf7da44a10c9a416a2f505327f`
+- CI run `49131185991` (pull_request): **all jobs green** —
+  Production console and Nginx, Submission containment PG 15/Redis 7.0,
+  Submission containment PG 16/Redis 7.4, Backend, Evidence collectors,
+  Isolated backend, Deployment regression, Frontend, and the new
+  Health and recovery integration job (serial + parallel scheduling
+  passes, shared recovery/health suite, resilience fault suite incl.
+  BullMQ stalled-redelivery) all passed.
+
+CI defects found and fixed during Phase 4:
+
+1. `db:generate` in the health-recovery job needed `DATABASE_URL` →
+   dummy value added to job env (`c95ed0f`).
+2. `recovery-crash`/`recovery-stalled` child helpers resolved
+   `test/helpers/*` relative to repo root → `cwd` pinned to
+   `apps/worker` (`453adfd`).
+3. `recovery-stalled` redelivery flake: BullMQ's shared `stalled-check`
+   throttle key inherited the child worker's default 30s
+   `stalledInterval`; child now uses 1s and the parent waits for
+   `processedOn` before killing so a real stall is exercised
+   (`2c887f8`). Verified locally 2/2 runs (~7s each) and in CI.
