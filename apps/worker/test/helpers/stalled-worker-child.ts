@@ -28,6 +28,6 @@ const worker = new Worker(input.queueName, async (job) => {
   // Exceed the (test-specific) lock duration without acking.
   await new Promise((resolve) => setTimeout(resolve, 6_000));
   await processRecoveryJob(job.id, job.data as never, executor, new AbortController().signal);
-}, { connection: input.connection, lockDuration: 3_000 });
+}, { connection: input.connection, lockDuration: 3_000, stalledInterval: 1_000, maxStalledCount: 1 });
 
 process.on("SIGTERM", () => { void worker.close(); process.exit(0); });

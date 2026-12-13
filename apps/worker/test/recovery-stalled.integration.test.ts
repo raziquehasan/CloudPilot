@@ -97,13 +97,22 @@ test("BullMQ stalled-job redelivery reconciles once with no unsafe duplicate res
         env: { ...process.env, CLOUDPILOT_STALLED_INPUT: JSON.stringify({ queueName, connection, containerId, imageId, port: f.port, restartedEpoch }) },
         stdio: "ignore",
       });
-      await sleep(1_500);
+      // Wait until the child has actually picked up the job (lock held),
+      // otherwise killing it early exercises a plain pickup, not a stall.
+      const queuedId = `recovery-${job.correlationId}`;
+      for (let i = 0; i < 100; i++) {
+        const picked = await queue.getJob(queuedId).then((j) => j?.processedOn != null).catch(() => false);
+        if (picked) break;
+        await sleep(100);
+      }
       child.kill();
 
-      // Replacement worker processes the redelivered job.
+      // Replacement worker processes the redelivered job. stalledInterval
+      // must be explicit: Worker does not inherit the Queue's setting, and
+      // the 30s default exceeds the settle window below.
       worker = new Worker(queueName, async (bullJob) => {
         await processRecoveryJob(bullJob.id, bullJob.data as RuntimeJob, parentExecutor(f.port), new AbortController().signal);
-      }, { connection, lockDuration: 3_000 });
+      }, { connection, lockDuration: 3_000, stalledInterval: 1_000, maxStalledCount: 1 });
 
       let settled = false;
       for (let i = 0; i < 40; i++) {
