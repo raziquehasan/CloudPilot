@@ -210,6 +210,15 @@ function optionalString(
   );
 }
 
+function isPrivateIPv4(value: string): boolean {
+  const parts = value.split(".");
+  if (parts.length !== 4) return false;
+  const octets = parts.map((part) => (/^[0-9]{1,3}$/u.test(part) ? Number(part) : -1));
+  if (octets.some((octet) => octet < 0 || octet > 255)) return false;
+  const [a, b] = octets;
+  return a === 10 || (a === 172 && b! >= 16 && b! <= 31) || (a === 192 && b === 168);
+}
+
 function optionalSecret(
   minimumLength = 1,
   maximumLength = 4_096,
@@ -427,6 +436,15 @@ const envSchema = z.object({
   RUNTIME_TRUSTED_LOCAL_ONLY: booleanEnv(true),
 
   BUILD_TRUSTED_REPOSITORIES: csvEnv([]),
+
+  // Operator-configured isolated execution host, mirrored
+  // from the worker so recovery eligibility accepts the
+  // same managed bind hosts. Must be an RFC1918 IPv4
+  // literal; absent preserves loopback-only eligibility.
+  ISOLATED_RUNTIME_HOST: optionalString().refine(
+    (value) => value === undefined || isPrivateIPv4(value),
+    "Must be an RFC1918 IPv4 address (10/8, 172.16/12 or 192.168/16).",
+  ),
 
   // ------------------------------------------------
   // CORS

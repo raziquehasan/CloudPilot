@@ -131,11 +131,13 @@ test("hosting registry fences workspace, generation, maintenance and competing s
   assert.equal(await resolveRoute(config, priorRoute.hostname), null);
   const stableHost = expectedHostname(config, priorRoute.runtime, "STABLE");
   assert.equal((await resolveRoute(config, stableHost, priorRoute.probeToken!))?.id, priorRoute.id);
-  assert.equal(await settleVerifiedHosting(config, priorRoute, peer, null, true, false, true), true);
+  const priorSettlement = await settleVerifiedHosting(config, priorRoute, peer, null, true, false, true);
+  assert.deepEqual(priorSettlement, { settled: true, promoted: true });
   const stable = await resolveRoute(config, stableHost);
   assert.equal(stable?.deploymentId, previous.deploymentId);
   const candidate = await stage(next.id);
-  assert.equal(await settleVerifiedHosting(config, candidate, peer, stable, false, true, true), false);
+  const candidateSettlement = await settleVerifiedHosting(config, candidate, peer, stable, false, true, true);
+  assert.deepEqual(candidateSettlement, { settled: true, promoted: false });
   assert.equal((await resolveRoute(config, stableHost))?.deploymentId, previous.deploymentId);
   assert.equal((await resolveRoute(config, candidate.hostname))?.deploymentId, next.deploymentId);
   const preview = `${base}/deployments/${next.deploymentId}/hosting`;
@@ -165,8 +167,10 @@ test("hosting registry fences workspace, generation, maintenance and competing s
     settleVerifiedHosting(config, promotedCandidate, peer, stable, true, false, true),
     settleVerifiedHosting(config, promotedCandidate, peer, stable, true, false, true),
   ]);
-  assert.deepEqual(results.sort(), [false, true]);
-  assert.equal(await settleVerifiedHosting(config, priorRoute, peer, stable, true, false, true), false);
+  assert.deepEqual(results.map(result => result.settled).sort(), [false, true]);
+  assert.equal(results.filter(result => result.settled).length, 1);
+  const superseded = await settleVerifiedHosting(config, priorRoute, peer, stable, true, false, true);
+  assert.equal(superseded.settled, false);
   assert.equal((await resolveRoute(config, stableHost))?.deploymentId, next.deploymentId);
 
   await assert.rejects(prisma.applicationRoute.create({ data: {
@@ -192,7 +196,8 @@ test("hosting registry fences workspace, generation, maintenance and competing s
   });
   assert.equal(restarted.status, "PENDING");
   assert.equal(restarted.verificationKey, null);
-  assert.equal(await settleVerifiedHosting(config, promotedCandidate, peer, stable, true, false, true), false);
+  const staleSettlement = await settleVerifiedHosting(config, promotedCandidate, peer, stable, true, false, true);
+  assert.equal(staleSettlement.settled, false);
 
   const replacement = await prisma.deploymentRuntimeInstance.create({ data: {
     workspaceId: next.workspaceId, projectId: next.projectId, deploymentId: next.deploymentId,

@@ -1,6 +1,7 @@
 import { Counter, Gauge, Histogram, latencyBuckets, observe, type Registry } from "@cloudpilot/metrics";
 import { QUEUE_NAMES, type QueueJob, type QueueName, type QueueManager } from "@cloudpilot/queue";
 import type { HealthFailureReason } from "@cloudpilot/database";
+import type { HostingFailureCategory } from "./hosting/controller.js";
 
 const queues = new Set<string>(Object.values(QUEUE_NAMES));
 const actions = new Set(["start", "stop", "restart", "recover"]);
@@ -17,6 +18,18 @@ const failureReasons = new Set<string>([
 
 const reason = (value: HealthFailureReason | null) => value === null ? "none" : failureReasons.has(value) ? value : "other";
 const safeQueue = (queue: string) => queues.has(queue) ? queue : "other";
+
+const hostingOutcomes = new Set(["settled", "promoted", "deferred", "failed", "exhausted"]);
+const hostingCategories = new Set<HostingFailureCategory | "none">([
+  "none", "HOSTING_WORKER_UNAVAILABLE", "HOSTING_QUEUE_UNAVAILABLE", "HOSTING_ADMISSION_UNAVAILABLE",
+  "HOSTNAME_ALLOCATION_FAILED", "RUNTIME_READINESS_FAILED", "ROUTE_VALIDATION_FAILED",
+  "ROUTE_ACTIVATION_FAILED", "DNS_VERIFICATION_FAILED", "HTTPS_VERIFICATION_FAILED",
+  "ROUTE_REVISION_CONFLICT", "PUBLICATION_PERSISTENCE_FAILED", "PUBLICATION_FINALIZATION_FAILED",
+  "HOSTING_JOB_LEASE_EXPIRED", "HOSTING_RECONCILIATION_FAILED", "UNCLASSIFIED",
+]);
+const hostingOutcome = (value: string) => hostingOutcomes.has(value) ? value : "other";
+const hostingCategory = (value: string | null) =>
+  value !== null && hostingCategories.has(value as HostingFailureCategory | "none") ? value : "UNCLASSIFIED";
 
 const instruments = new WeakMap<Registry, ReturnType<typeof registerWorkerMetrics>>();
 
@@ -45,6 +58,8 @@ function registerWorkerMetrics(registry: Registry) {
   const batchTimes = new Histogram({ ...buckets, name: "cloudpilot_health_monitor_batch_duration_seconds", help: "Scheduler batch duration, including backoff on infrastructure failure", labelNames: ["outcome"] });
   const recoveries = new Counter({ ...options, name: "cloudpilot_recovery_attempts_total", help: "Recoveries observed after durable processor settlement", labelNames: recoveryLabels });
   const recoveryTimes = new Histogram({ ...buckets, name: "cloudpilot_recovery_duration_seconds", help: "Claim-to-settlement execution duration", labelNames: recoveryLabels });
+  const publications = new Counter({ ...options, name: "cloudpilot_hosting_publications_total", help: "Hosting route publication outcomes", labelNames: ["outcome", "category"] });
+  const publicationTimes = new Histogram({ ...buckets, name: "cloudpilot_hosting_publication_duration_seconds", help: "Hosting route provisioning duration", labelNames: ["outcome"] });
   let readinessRegistered = false;
   type Processor = Parameters<QueueManager["createWorker"]>[1];
 
@@ -89,6 +104,11 @@ function registerWorkerMetrics(registry: Registry) {
       const labels = { trigger, action: "RESTART", outcome: status, reason: reason(failure) };
       observe(() => recoveries.inc(labels));
       observe(() => recoveryTimes.observe(labels, seconds));
+    },
+    hostingPublication(outcome: string, category: string | null, seconds: number) {
+      const safeOutcome = hostingOutcome(outcome);
+      observe(() => publications.inc({ outcome: safeOutcome, category: hostingCategory(category) }));
+      observe(() => publicationTimes.observe({ outcome: safeOutcome }, seconds));
     },
     readiness(read: () => { available: boolean; monitoring: boolean; automatic: boolean }) {
       if (readinessRegistered) return;

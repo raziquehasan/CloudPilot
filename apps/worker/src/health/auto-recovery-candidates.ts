@@ -14,7 +14,7 @@ import { inspectAutomaticRecoveryCircuit, Prisma, prisma, recoveryPolicy } from 
 import { workerEnv } from "../config/env.js";
 import { healthDefaults } from "./health-state.js";
 import { evaluateAutoRecovery, type AutoRecoveryDecision } from "./auto-recovery-policy.js";
-import { healthProbeBindHosts } from "../runtime/execution-target.js";
+import { healthProbeBindHosts, recoveryExecutorAllowed } from "../runtime/execution-target.js";
 
 type CircuitSnapshot = Awaited<ReturnType<typeof inspectAutomaticRecoveryCircuit>>;
 
@@ -151,8 +151,25 @@ export async function discoverAutoRecoveryCandidates(limit: number, deploymentId
   if (!Number.isInteger(limit) || limit < 1 || limit > 128) {
     throw new RangeError("Invalid candidate batch size");
   }
+  const trustedLocal = workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY;
   const repositories = workerEnv.BUILD_TRUSTED_REPOSITORIES.map((name) => name.trim().toLowerCase());
-  if (!workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY || repositories.length === 0) return [];
+  if (!recoveryExecutorAllowed() || (trustedLocal && repositories.length === 0)) return [];
+  // Trusted-local pilots keep the static repository allowlist.
+  // Verified isolated executors additionally accept repositories
+  // GitHub-connected through an ACTIVE installation, matching the
+  // authorization bar enforced again at reservation and execution.
+  const allowlist = repositories.length
+    ? Prisma.sql`lower(repo."fullName") IN (${Prisma.join(repositories)})`
+    : Prisma.sql`false`;
+  const repositoryFilter = trustedLocal
+    ? Prisma.sql`AND ${allowlist}`
+    : Prisma.sql`AND (${allowlist} OR (
+        lower(repo."provider") = 'github' AND repo."fullName" IS NOT NULL AND EXISTS (
+          SELECT 1 FROM "github_installations" inst
+          WHERE inst."workspaceId" = repo."installationWorkspaceId" AND inst.id = repo."installationId"
+            AND inst.status = 'ACTIVE'
+        )
+      ))`;
 
   const deploymentFilter = deploymentId ? Prisma.sql`AND h."deploymentId" = ${deploymentId}::uuid` : Prisma.empty;
   const bindHosts = Prisma.join(healthProbeBindHosts());
@@ -187,7 +204,7 @@ export async function discoverAutoRecoveryCandidates(limit: number, deploymentId
       AND d."status" = 'RUNNING' AND r."status" = 'RUNNING'
       AND r."readyAt" IS NOT NULL AND r."containerId" ~ '^[0-9a-f]{64}$' AND r."imageId" ~ '^sha256:[0-9a-f]{64}$'
       AND r."hostBindingAddress" IN (${bindHosts}) AND r."hostPort" BETWEEN 1 AND 65535
-      AND lower(repo."fullName") IN (${Prisma.join(repositories)})
+      ${repositoryFilter}
       AND NOT EXISTS (
         SELECT 1 FROM "deployment_recovery_attempts" a
         WHERE (a."workspaceId", a."projectId", a."deploymentId") = (h."workspaceId", h."projectId", h."deploymentId")

@@ -11,6 +11,7 @@ import { TransientJobError, type RuntimeJob } from "@cloudpilot/queue";
 import { workerEnv } from "../config/env.js";
 import { workerLogger } from "../config/logger.js";
 import type { RuntimeExecutor } from "../runtime/runtime-executor.js";
+import { healthProbeBindHosts, isIsolatedRuntimeExecutor, recoveryExecutorAllowed } from "../runtime/execution-target.js";
 import { healthDefaults, transitionHealth } from "./health-state.js";
 import type { HealthRuntime } from "./probe-runtime.js";
 import { verifyRecoveryRestart, type RecoveryOperationResult } from "./recovery-operations.js";
@@ -76,10 +77,22 @@ async function maybeFault(stage: "after-intent" | "after-restart") {
 }
 
 function runtimeTarget(runtime: Awaited<ReturnType<typeof currentRecoveryRuntime>>, buildId?: string): HealthRuntime | null {
-  if (!workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY || !isRecoveryRuntimeEligible(runtime) ||
+  if (!recoveryExecutorAllowed() || !isRecoveryRuntimeEligible(runtime, healthProbeBindHosts()) ||
       (buildId && runtime.buildId !== buildId)) return null;
-  const repo = runtime.deployment.project.repository?.fullName?.toLowerCase();
-  if (!workerEnv.BUILD_TRUSTED_REPOSITORIES.some((item) => item.trim().toLowerCase() === repo)) return null;
+  const repo = runtime.deployment.project.repository;
+  const repoName = repo?.fullName?.toLowerCase();
+  const trusted = !!repoName &&
+    workerEnv.BUILD_TRUSTED_REPOSITORIES.some((item) => item.trim().toLowerCase() === repoName);
+  // Isolated runtimes may additionally be recovered when the
+  // repository is GitHub-connected through an ACTIVE
+  // installation — the same dynamic authorization bar used
+  // for platform health monitoring and hosting eligibility.
+  // The restart itself still passes through the isolated
+  // backend's ownership-verified restartOwnedContainer.
+  const isolatedAuthorized = isIsolatedRuntimeExecutor() &&
+    runtime.hostBindingAddress === workerEnv.ISOLATED_RUNTIME_HOST &&
+    repo?.provider?.toLowerCase() === "github" && repo.installation?.status === "ACTIVE";
+  if (!trusted && !isolatedAuthorized) return null;
   return {
     runtimeAttempt: runtime.runtimeAttempt, containerId: runtime.containerId, imageId: runtime.imageId,
     containerPort: runtime.containerPort ?? workerEnv.RUNTIME_CONTAINER_PORT,

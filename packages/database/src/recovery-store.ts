@@ -53,20 +53,33 @@ export function currentRecoveryRuntime(db: Transaction, scope: RecoveryScope) {
   const { workspaceId, projectId, deploymentId } = scope;
   return db.deploymentRuntimeInstance.findFirst({
     where: { workspaceId, projectId, deploymentId }, orderBy: { runtimeAttempt: "desc" },
-    include: { deployment: { select: { status: true, project: { select: { repository: { select: { fullName: true } } } } } } },
+    include: { deployment: { select: { status: true, project: { select: { repository: { select: {
+      fullName: true, provider: true, installation: { select: { status: true } },
+    } } } } } } },
   });
 }
 
 type Runtime = NonNullable<Awaited<ReturnType<typeof currentRecoveryRuntime>>>;
 
-export function isRecoveryRuntimeEligible(runtime: Runtime | null): runtime is Runtime & {
+/**
+ * Bind hosts a managed runtime may legitimately occupy.
+ * Trusted-local deployments bind loopback; verified
+ * isolated deployments bind the operator-configured
+ * execution host. Callers pass the hosts their executor
+ * mode allows; the default preserves the original
+ * loopback-only contract.
+ */
+export const recoveryLoopbackBindHosts = ["127.0.0.1", "::1"] as const;
+
+export function isRecoveryRuntimeEligible(runtime: Runtime | null,
+  bindHosts: readonly string[] = recoveryLoopbackBindHosts): runtime is Runtime & {
   containerId: string; imageId: string; hostPort: number; hostBindingAddress: string; readyAt: Date;
 } {
   return !!runtime && runtime.status === "RUNNING" && runtime.deployment.status === "RUNNING" &&
     runtime.readyAt !== null && runtime.containerId !== null && /^[a-f0-9]{64}$/.test(runtime.containerId) &&
     runtime.imageId !== null && /^sha256:[a-f0-9]{64}$/.test(runtime.imageId) &&
     runtime.hostPort !== null && runtime.hostPort >= 1 && runtime.hostPort <= 65535 &&
-    (runtime.hostBindingAddress === "127.0.0.1" || runtime.hostBindingAddress === "::1") &&
+    typeof runtime.hostBindingAddress === "string" && bindHosts.includes(runtime.hostBindingAddress) &&
     !!runtime.deployment.project.repository?.fullName;
 }
 
@@ -193,8 +206,9 @@ export async function recoverySchemaReady(db: Pick<PrismaClient, "$queryRaw">): 
 
 export async function reserveManualRecovery(
   db: PrismaClient, scope: RecoveryScope, actorId: string, idempotencyKey: string,
+  options: { bindHosts?: readonly string[] } = {},
 ): Promise<ReserveResult> {
-  return reserveRecovery(db, scope, { trigger: "MANUAL", actorId, idempotencyKey });
+  return reserveRecovery(db, scope, { trigger: "MANUAL", actorId, idempotencyKey, bindHosts: options.bindHosts });
 }
 
 /**
@@ -215,9 +229,11 @@ export async function reserveManualRecovery(
 export async function reserveAutomaticRecovery(
   db: PrismaClient, scope: RecoveryScope, runtimeInstanceId: string,
   expectedHealth?: { generation: number; version: number },
+  options: { bindHosts?: readonly string[] } = {},
 ): Promise<ReserveResult> {
   return reserveRecovery(db, scope, {
     trigger: "AUTOMATIC", actorId: null, idempotencyKey: "", expectedRuntimeId: runtimeInstanceId,
+    bindHosts: options.bindHosts,
     ...(expectedHealth ? { expectedHealth } : {}),
   });
 }
@@ -228,6 +244,7 @@ type ReserveOptions = {
   idempotencyKey: string;
   expectedRuntimeId?: string;
   expectedHealth?: { generation: number; version: number };
+  bindHosts?: readonly string[] | undefined;
 };
 
 async function reserveRecovery(
@@ -264,7 +281,7 @@ async function reserveRecovery(
         where: { ...runtimeScope, state: { in: ["ISSUING", "REVIEW"] } }, select: { id: true },
       })) return { kind: "busy" };
       const runtime = await currentRecoveryRuntime(tx, scope);
-      if (!isRecoveryRuntimeEligible(runtime) || runtime.id !== candidate.id) return { kind: "ineligible" };
+      if (!isRecoveryRuntimeEligible(runtime, options.bindHosts) || runtime.id !== candidate.id) return { kind: "ineligible" };
 
       const now = await recoveryNow(tx);
       if (runtime.executionLeaseExpiresAt && runtime.executionLeaseExpiresAt > now) return { kind: "busy" };
