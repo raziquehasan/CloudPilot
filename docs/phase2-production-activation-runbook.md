@@ -195,8 +195,13 @@ without load evidence.
 
 ### 4.4 Release-candidate identity
 
-Release candidate = `main` after the Phase 3 PR merges; record the merge SHA
-and the green CI run URL in the release evidence before owner activation.
+Release candidate = `main` at merge commit
+`749dae9e9f5f9f47ce331241461b1aa722dc9437` (Phase 4 PR #68, squash-merged
+2026-12-13 with owner approval). Post-merge CI run
+[49132924517](https://github.com/raziquehasan/CloudPilot/actions/runs/49132924517)
+on `main` is green across all jobs. The signed release envelope for this
+commit is produced during activation per §5.1 (offline signing); record the
+envelope digest in the release evidence before owner activation.
 Activation itself remains owner-executed per §1 stages A–H; automatic
 recovery stays disabled until Stage G explicit approval.
 
@@ -209,18 +214,20 @@ materialization, activation, rollback transactions) follow
 verification gates around it. If any check fails, stop, keep admission
 closed, and inspect state before retrying.
 
-Pin once (fill from the merged `main` commit and reviewed CI run):
+Pin once — approved release commit is
+`749dae9e9f5f9f47ce331241461b1aa722dc9437`:
 
 ```bash
 # Windows local repository (PowerShell)
 git fetch origin main; git switch main; git pull --ff-only origin main
-git rev-parse HEAD    # expected: $PHASE4_COMMIT (40-hex)
+git rev-parse HEAD    # expected: 749dae9e9f5f9f47ce331241461b1aa722dc9437
 ```
 
 ### 5.1 Release discovery and pinning
 
 ```powershell
 # Windows workstation — confirm the release artifact identity before transfer
+# $PHASE4_COMMIT = 749dae9e9f5f9f47ce331241461b1aa722dc9437 (approved merge SHA)
 & '.\infrastructure\aws\ConsoleRelease.ps1' -Action Download `
   -Phase6Commit $PHASE4_COMMIT -ToolkitCommit $PHASE4_COMMIT `
   -RunId $REVIEWED_RUN_ID -EnvelopeSha256 $APPROVED_ENVELOPE_DIGEST `
