@@ -29,15 +29,23 @@ function sanitizedRouteError(error: unknown) {
   const name = error instanceof Error ? error.name : "UnknownError";
   const code = (error as { code?: unknown })?.code;
   const meta = (error as { meta?: unknown })?.meta;
-  const metaCode = meta && typeof meta === "object" ? (meta as { code?: unknown }).code : null;
+  // Prisma surfaces the PostgreSQL SQLSTATE either directly on
+  // meta.code (raw queries, P2010) or nested under the driver
+  // adapter cause for modeled queries (P2039 write conflicts,
+  // e.g. 55P03 lock_not_available, 57014 query_canceled). All
+  // of these are safe machine codes and identify the exact
+  // failure class without exposing messages.
+  const metaRecord = meta && typeof meta === "object" ? meta as Record<string, unknown> : null;
+  const driverCause = metaRecord?.driverAdapterError && typeof metaRecord.driverAdapterError === "object"
+    ? (metaRecord.driverAdapterError as { cause?: unknown }).cause
+    : null;
+  const causeRecord = driverCause && typeof driverCause === "object" ? driverCause as Record<string, unknown> : null;
+  const candidates = [metaRecord?.code, causeRecord?.code, causeRecord?.originalCode];
+  const sqlState = candidates.find(value => typeof value === "string" && /^[0-9A-Z]{5}$/u.test(value as string));
   return {
     errorName: /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/u.test(name) ? name : "Error",
     errorCode: typeof code === "string" && /^[A-Za-z0-9_.-]{1,64}$/u.test(code) ? code : null,
-    // PostgreSQL SQLSTATE surfaced through Prisma meta is a safe
-    // machine code (e.g. 55P03 lock_not_available, 57014
-    // query_canceled) and identifies the exact failure class
-    // without exposing messages.
-    sqlState: typeof metaCode === "string" && /^[0-9A-Z]{5}$/u.test(metaCode) ? metaCode : null,
+    sqlState: typeof sqlState === "string" ? sqlState : null,
   };
 }
 
@@ -77,7 +85,12 @@ export function classifyHostingFailure(error: unknown): HostingFailureCategory {
   if (errorCode === "P2028" || errorCode === "P2034" || sqlState === "57014" || sqlState === "25P03") {
     return "PUBLICATION_FINALIZATION_FAILED";
   }
-  if (sqlState === "55P03" || sqlState === "40P01" || errorCode === "P2010") {
+  // P2039 is Prisma's modeled-query wrapper for write
+  // conflicts/deadlocks; the underlying SQLSTATE (when present)
+  // is extracted above and classified by the sqlState branch.
+  // Without a SQLSTATE it still indicates a persistence-level
+  // conflict rather than a finalization timeout.
+  if (sqlState === "55P03" || sqlState === "40P01" || errorCode === "P2010" || errorCode === "P2039") {
     return "PUBLICATION_PERSISTENCE_FAILED";
   }
   return "UNCLASSIFIED";
