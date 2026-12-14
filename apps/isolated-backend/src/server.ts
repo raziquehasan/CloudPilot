@@ -942,7 +942,12 @@ export function createServer(
           const stillThere = await inspectImageRef(imageId);
           if (!stillThere) {
             registry.unregister(imageId);
-            await registry.flush();
+            try {
+              await registry.flush();
+            } catch (err) {
+              logger.error({ err }, "Managed image removal could not be persisted");
+              return "registry_unavailable" as const;
+            }
           }
 
           return "deleted" as const;
@@ -954,6 +959,10 @@ export function createServer(
         }
         if (outcome === "in_use") {
           res.status(409).json({ error: "image_in_use" });
+          return;
+        }
+        if (outcome === "registry_unavailable") {
+          res.status(503).json({ error: "image_registry_unavailable" });
           return;
         }
         res.status(204).end();

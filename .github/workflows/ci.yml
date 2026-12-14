@@ -180,6 +180,8 @@ jobs:
           node apps/isolated-backend/test/release-retention.live.mjs
       - name: Build image and verify packaging
         run: npm run test:packaging -w @cloudpilot/isolated-backend
+      - name: Test backend provenance and signed image approval
+        run: python3 -B infrastructure/aws/cloudpilot-backend-release.test.py -v
 
   frontend:
     name: Frontend

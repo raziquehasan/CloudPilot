@@ -44,14 +44,23 @@ function sha256File(path) {
 // 1. Build the image unless one was provided.
 if (!process.env.ISOLATED_BACKEND_IMAGE) {
   console.log(`Building ${tag} from repository root...`);
+  const revision = sh("git", ["rev-parse", "HEAD"], { cwd: repoRoot }).trim();
   docker([
     "build",
     "-f", "apps/isolated-backend/Dockerfile",
+    "--build-arg", `SOURCE_REVISION=${revision}`,
     "-t", tag,
     ".",
   ], { cwd: repoRoot, stdio: "inherit" });
 }
 const image = process.env.ISOLATED_BACKEND_IMAGE ?? tag;
+const labels = JSON.parse(docker(["image", "inspect", "--format", "{{json .Config.Labels}}", image]));
+const expectedRevision = process.env.EXPECTED_SOURCE_REVISION;
+if (labels["org.opencontainers.image.source"] !== "https://github.com/raziquehasan/CloudPilot" ||
+    !/^[a-f0-9]{40}$/.test(labels["org.opencontainers.image.revision"] ?? "") ||
+    (expectedRevision && labels["org.opencontainers.image.revision"] !== expectedRevision)) {
+  fail("missing CloudPilot source or revision metadata");
+}
 
 // Helper: run a shell command inside the image as the runtime user.
 function inImage(shellCmd) {

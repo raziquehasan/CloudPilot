@@ -10,16 +10,17 @@
  * immutable image ID.
  *
  * Persistence: a single JSON document under STATE_ROOT,
- * written atomically (temp file + rename) through a
- * serialized writer so concurrent registrations cannot
- * interleave or lose updates. The file survives backend
+ * written atomically by syncing a temporary file before
+ * rename and syncing the state directory before reporting
+ * success. The file survives backend
  * restarts; a corrupt file is quarantined and the registry
  * starts empty (fail closed — previously managed images
  * simply become unmanaged and must be rebuilt).
  */
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 
 import { logger } from "./log.js";
 
@@ -56,22 +57,33 @@ function isManagedImage(value: unknown): value is ManagedImage {
     IMAGE_ID_PATTERN.test(entry.imageId) &&
     Array.isArray(entry.tags) &&
     entry.tags.length <= MAX_TAGS_PER_IMAGE &&
-    entry.tags.every((tag) => typeof tag === "string") &&
+    entry.tags.every((tag) => typeof tag === "string" && tag.length > 0) &&
     typeof entry.createdAt === "string" &&
     (entry.manifestDigest === undefined ||
       (typeof entry.manifestDigest === "string" &&
-        /^sha256:[a-f0-9]{64}$/u.test(entry.manifestDigest)))
+        IMAGE_ID_PATTERN.test(entry.manifestDigest)))
   );
+}
+
+function syncDirectory(path: string): void {
+  // Windows does not expose a directory fsync through Node. The production backend runs on Linux.
+  if (process.platform === "win32") return;
+  const fd = openSync(path, "r");
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export class ImageRegistry {
   private readonly filePath: string;
-  private readonly images = new Map<string, ManagedImage>();
-  private writeQueue: Promise<void> = Promise.resolve();
+  private images = new Map<string, ManagedImage>();
   private dirty = false;
+  private syncThrough: string | undefined;
 
   constructor(stateRoot: string) {
-    this.filePath = join(stateRoot, "images.json");
+    this.filePath = resolve(stateRoot, "images.json");
     this.load();
   }
 
@@ -113,21 +125,24 @@ export class ImageRegistry {
       return;
     }
 
+    const validated = new Map<string, ManagedImage>();
     for (const [key, value] of entries) {
       if (!isManagedImage(value) || value.imageId !== key) {
         this.quarantine("invalid-entry");
         return;
       }
-      this.images.set(key, { ...value, tags: [...value.tags] });
+      validated.set(key, value);
     }
+    this.images = validated;
   }
 
   private quarantine(reason: string): void {
     const stamp = new Date().toISOString().replace(/[:.]/gu, "-");
     try {
       renameSync(this.filePath, `${this.filePath}.corrupt-${stamp}`);
-    } catch {
-      // Best effort; the in-memory registry is already empty.
+    } catch (err) {
+      logger.error({ reason, err }, "Managed image registry quarantine failed; ownership is empty");
+      return;
     }
     logger.error(
       { reason },
@@ -137,7 +152,8 @@ export class ImageRegistry {
 
   /** Whether the immutable image ID was built by this backend. */
   isManaged(imageId: string): boolean {
-    return this.images.has(imageId);
+    // A failed write leaves the whole snapshot pending. Ownership operations resume after a durable flush.
+    return !this.dirty && this.images.has(imageId);
   }
 
   /** Managed tags currently bound to an image ID. */
@@ -164,11 +180,15 @@ export class ImageRegistry {
     if (!IMAGE_ID_PATTERN.test(imageId) || tag.length === 0) {
       throw new Error("invalid image registration");
     }
-    if (
-      manifestDigest !== undefined &&
-      !/^sha256:[a-f0-9]{64}$/u.test(manifestDigest)
-    ) {
+    if (manifestDigest !== undefined && !IMAGE_ID_PATTERN.test(manifestDigest)) {
       throw new Error("invalid manifest digest");
+    }
+    const existing = this.images.get(imageId);
+    if (!existing && this.images.size >= MAX_REGISTRY_IMAGES) {
+      throw new Error("image registry capacity exceeded");
+    }
+    if (existing && !existing.tags.includes(tag) && existing.tags.length >= MAX_TAGS_PER_IMAGE) {
+      throw new Error("image registry tag capacity exceeded");
     }
 
     for (const [id, entry] of this.images) {
@@ -177,7 +197,6 @@ export class ImageRegistry {
       }
     }
 
-    const existing = this.images.get(imageId);
     if (existing) {
       if (!existing.tags.includes(tag)) {
         existing.tags.push(tag);
@@ -186,9 +205,6 @@ export class ImageRegistry {
         existing.manifestDigest = manifestDigest;
       }
     } else {
-      if (this.images.size >= MAX_REGISTRY_IMAGES) {
-        throw new Error("image registry capacity exceeded");
-      }
       this.images.set(imageId, {
         imageId,
         tags: [tag],
@@ -197,48 +213,53 @@ export class ImageRegistry {
       });
     }
 
-    this.scheduleWrite();
+    this.dirty = true;
   }
 
   /** Drop an image ID (used when Docker confirms it is gone). */
   unregister(imageId: string): void {
     if (this.images.delete(imageId)) {
-      this.scheduleWrite();
+      this.dirty = true;
     }
   }
 
-  private scheduleWrite(): void {
-    this.dirty = true;
-    this.writeQueue = this.writeQueue.then(() => this.persist()).catch(() => {
-      // Persist failures are retried on the next mutation;
-      // ownership decisions never depend on a successful
-      // write, only on the in-memory state.
-      logger.error({}, "Managed image registry persist failed");
-    });
-  }
-
-  private async persist(): Promise<void> {
+  /** Flush performs one synchronous write attempt. Callers can retry after an explicit failure. */
+  async flush(): Promise<void> {
     if (!this.dirty) {
       return;
     }
-    this.dirty = false;
-
     const payload: RegistryFile = {
       format: "cloudpilot-image-registry-v1",
       images: Object.fromEntries(this.images),
     };
 
-    mkdirSync(dirname(this.filePath), { recursive: true });
-    const temporary = `${this.filePath}.${process.pid}.tmp`;
-    writeFileSync(temporary, `${JSON.stringify(payload)}\n`, {
-      mode: 0o600,
-    });
-    renameSync(temporary, this.filePath);
-  }
-
-  /** Await all pending registry writes (tests/shutdown). */
-  async flush(): Promise<void> {
-    await this.writeQueue;
+    const directory = dirname(this.filePath);
+    const created = mkdirSync(directory, { recursive: true, mode: 0o700 });
+    if (created) this.syncThrough ??= dirname(created);
+    const temporary = `${this.filePath}.${randomUUID()}.tmp`;
+    const fd = openSync(temporary, "wx", 0o600);
+    try {
+      try {
+        writeFileSync(fd, `${JSON.stringify(payload)}\n`);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      renameSync(temporary, this.filePath);
+      syncDirectory(directory);
+      for (let path = directory; this.syncThrough && path !== this.syncThrough;) {
+        path = dirname(path);
+        syncDirectory(path);
+      }
+      this.syncThrough = undefined;
+      this.dirty = false;
+    } finally {
+      try {
+        rmSync(temporary, { force: true });
+      } catch (err) {
+        logger.error({ err }, "Managed image registry temporary file cleanup failed");
+      }
+    }
   }
 }
 

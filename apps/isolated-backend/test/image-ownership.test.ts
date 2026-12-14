@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -623,6 +623,29 @@ test("corrupt registry file quarantines and fails closed", async () => {
   });
 });
 
+test("a valid entry before corrupt registry data grants no ownership to API operations", async () => {
+  const { env, docker, stateRoot } = fixture();
+  docker.addImage(MANAGED_ID, ["fixture:valid"]);
+  mkdirSync(stateRoot, { recursive: true });
+  writeFileSync(join(stateRoot, "images.json"), JSON.stringify({
+    format: "cloudpilot-image-registry-v1", images: {
+      [MANAGED_ID]: { imageId: MANAGED_ID, tags: ["fixture:valid"], createdAt: "fixture" },
+      [FOREIGN_ID]: { imageId: FOREIGN_ID, tags: [0], createdAt: "fixture" },
+    },
+  }));
+  await withServer(env, docker, async (base) => {
+    const image = `${base}/v1/images/${encodeURIComponent(MANAGED_ID)}`;
+    assert.equal((await fetch(image, { headers: auth(RUNTIME_TOKEN) })).status, 404);
+    assert.equal((await fetch(image, { method: "DELETE", headers: auth(BUILD_TOKEN) })).status, 404);
+    assert.equal((await fetch(`${base}/v1/containers`, {
+      method: "POST", headers: { ...auth(RUNTIME_TOKEN), "content-type": "application/json" },
+      body: JSON.stringify(createContainerBody({ imageId: MANAGED_ID, imageTag: "fixture:valid" })),
+    })).status, 404);
+    assert.deepEqual(docker.deletedImages, []);
+    assert.deepEqual(docker.createdContainers, []);
+  });
+});
+
 // ==================================================
 // Image deletion
 // ==================================================
@@ -1020,6 +1043,28 @@ test("secure build: BuildKit -> verified import -> registry -> lifecycle", async
     );
     assert.equal(del.status, 204);
   }, deps);
+});
+
+test("a build reports registration failure and the image stays unavailable until a durable retry", async () => {
+  const { env, docker, stateRoot } = fixture();
+  env.VERIFIED_ARTIFACT_IMPORT_ENABLED = true;
+  docker.addImage(MANAGED_ID, [BUILD_METADATA.imageTag]);
+  const registryPath = join(stateRoot, "images.json");
+  await withServer(env, docker, async (base) => {
+    mkdirSync(registryPath, { recursive: true });
+    try {
+      const failed = (await (await postBuild(base, BUILD_METADATA)).text()).trim().split("\n").map(line => JSON.parse(line));
+      assert.ok(failed.some(record => record.type === "error" && record.code === "REGISTRATION_FAILED"));
+      assert.ok(failed.every(record => record.type !== "result"));
+      const lookup = await fetch(`${base}/v1/images/${encodeURIComponent(MANAGED_ID)}`, { headers: auth(RUNTIME_TOKEN) });
+      assert.equal(lookup.status, 404);
+    } finally {
+      rmdirSync(registryPath);
+    }
+    const retried = (await (await postBuild(base, BUILD_METADATA)).text()).trim().split("\n").map(line => JSON.parse(line));
+    assert.ok(retried.some(record => record.type === "result" && record.imageId === MANAGED_ID));
+    assert.equal(JSON.parse(readFileSync(registryPath, "utf8")).images[MANAGED_ID].imageId, MANAGED_ID);
+  }, secureBuildDeps());
 });
 
 test("secure build accepts actual worker image tag format", async () => {
