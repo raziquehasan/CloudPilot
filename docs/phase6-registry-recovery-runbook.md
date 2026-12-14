@@ -1,6 +1,14 @@
 # Phase 6 backend registry recovery and attested release
 
-The held candidate is `9a9908a5c7581fb47f4792e847828041aba9c6f2`. The recorded previous control-plane release is `0916d22c26927764426e30161d1494630fd2f5ad`. Confirm the actual state at the start of each block. The incident baseline is CLOSED at epoch 18 with the control-plane API and Worker stopped, Web and the SSH tunnel active, and the backend API stopped. Docker, BuildKit, the workload firewall and the existing application remain active on `ip-172-31-14-213`.
+The original registry incident held candidate `9a9908a5c7581fb47f4792e847828041aba9c6f2` and recorded previous control-plane release `0916d22c26927764426e30161d1494630fd2f5ad`. That incident's baseline was CLOSED at epoch 18 with the API and Worker stopped. Confirm the currently approved pins, audit epoch and service state before applying the availability procedure.
+
+## Docker 29 verifier recovery
+
+Release `6971d0ebb3feaee4847562572dd2a3e858fea412` has the verifier that tries to inspect the signed OCI configuration digest as a local Docker ID. A containerd-backed engine resolves the approved registry digest and the explicit `linux/amd64` manifest separately. Preserve the already installed signed application, the pulled image, the original receipt, transaction files and previous containers as incident and rollback evidence. Keep admission closed, every submission fence sealed, and the existing workload running.
+
+The normal Phase 6 pack, stage and materialize steps require the toolkit and application to have the same reviewed commit. The existing signed recovery toolkit has an exact file allowlist that excludes the backend verifier. The trust-rotation procedure is pinned to a separate interrupted release. A signature over the backend image receipt authorizes image data. It cannot authorize a replacement executable. Under the current supported workflow, collect a fresh signed console release and matching backend receipt from the protected-main commit containing this fix. The backend receipt and attestation both bind the image to that exact application commit. Retain the original release and image through the new cutover.
+
+Use the [signed artifact preparation commands](#prepare-and-sign-the-corrected-release) and the [sealed backend activation commands](#activate-the-corrected-backend-while-sealed) below. Use the full fresh commit in the [signed control-plane runbook](ec2-phase6-release-runbook.md#block-4--preflight-and-cutover). Before creating a fresh transaction, inspect the held transaction at `/var/lib/cloudpilot-release-phase6-6971d0ebb3feaee4847562572dd2a3e858fea412`. If interruption or migration was recorded, follow the [signed reconciliation procedure](phase-6-migration-recovery.md) under owner approval. Preserve the original ledger evidence and all registry and database backups.
 
 ## Restore previous read-only availability during maintenance
 
@@ -22,11 +30,12 @@ sudo systemctl show cloudpilot-api.service cloudpilot-worker.service \
 
 Require CLOSED at epoch 18 for this incident baseline, a sealed fence, both scoped overlay files root-owned with mode `0600`, the approved overlay order and dedicated service users. Verify that the API and Worker use the PostgreSQL principals `cloudpilot_api` and `cloudpilot_worker` and the Redis principals `cloudpilot-api` and `cloudpilot-worker`. Verify effective `AUTO_RECOVERY_ENABLED=false` before service start. Use a private diagnostic or the existing dependency observers to compare parsed usernames and targets without printing connection URLs or credential files.
 
-Use the credential retirement verification below before restarting the previous API. Check the held candidate's original transaction directory at `/var/lib/cloudpilot-release-phase6-9a9908a`. If service interruption or migration was recorded, use the [signed migration recovery and rollback procedure](phase-6-migration-recovery.md) with the original receipts, signed toolkit and pinned prior release. An uncertain ledger, signature or unit fingerprint keeps the API and Worker stopped. If no signed transaction interrupted services and the installed unit still points to the verified previous tree, restore the API only.
+Use the credential retirement verification below before restarting the previous API. Check the held candidate's original transaction directory at `/var/lib/cloudpilot-release-phase6-$HELD_COMMIT` using its full approved SHA. If service interruption or migration was recorded, use the [signed migration recovery and rollback procedure](phase-6-migration-recovery.md) with the original receipts, signed toolkit and pinned prior release. An uncertain ledger, signature or unit fingerprint keeps the API and Worker stopped. If no signed transaction interrupted services and the installed unit still points to the verified previous tree, restore the API only.
 
 ```bash
-prior=0916d22c26927764426e30161d1494630fd2f5ad
-state=/var/lib/cloudpilot-release-phase6-9a9908a
+[[ $APPROVED_PREVIOUS_COMMIT =~ ^[a-f0-9]{40}$ && $HELD_COMMIT =~ ^[a-f0-9]{40}$ ]]
+prior=$APPROVED_PREVIOUS_COMMIT
+state="/var/lib/cloudpilot-release-phase6-$HELD_COMMIT"
 sudo test ! -e "$state/interruption-started"
 sudo test ! -L "$state/interruption-started"
 sudo test ! -e "$state/migration-started"
@@ -56,7 +65,7 @@ sudo docker start "$PREVIOUS_BACKEND"
 sudo docker port "$PREVIOUS_BACKEND" 8090/tcp | grep -Fx '127.0.0.1:18090'
 ```
 
-If the saved container has different port configuration, use the [approved backend rollback create command](production-submission-containment.md#rollback) with the saved immutable image and arguments, subject to the same state-root, loopback and single-writer checks. Confirm both scoped health credentials succeed through the pinned SSH tunnel and mutation probes continue returning the sealed `503`. A previous revision without the release observer can restore read-only availability after direct Docker and HTTP checks of the retained workload. Fresh signed cutover evidence requires the corrected endpoint.
+If the saved container has different port configuration, use the [backend rollback procedure](production-submission-containment.md#rollback) with a separately verified prior release receipt and the approved arguments, subject to the same state-root, loopback and single-writer checks. Confirm both scoped health credentials succeed through the pinned SSH tunnel and mutation probes continue returning the sealed `503`. A previous revision without the release observer can restore read-only availability after direct Docker and HTTP checks of the retained workload. Fresh signed cutover evidence requires the corrected endpoint.
 
 ### Verify retired application credentials
 
@@ -84,6 +93,8 @@ After required review and CI, pin the full merged commit `COMMIT` from protected
 
 The backend workflow uses the reviewed Docker Official Images Node index in both stages. The `linux/amd64` manifest is `sha256:ffa7e4953a77541cb9a9fc153ef4a55087b4d2c6af82fe8395b95beff5465f91`. Its four registry layers must be the release image's base-layer prefix. Review Docker Hub's authenticated `library/node` content and the upstream [Docker Node source](https://github.com/nodejs/docker-node/tree/b2c4882ec26580c99b471818debd76e04aac40d7/22/alpine3.25) before signing. The upstream trust anchor is the independently approved digest from the official repository. The upstream index contains a platform-linked attestation manifest, which is distinct from CloudPilot's signature. The backend index contains BuildKit provenance and is the subject of a GitHub Actions Sigstore attestation. Verification pins the repository, protected-main source ref, exact commit, workflow path and GitHub-hosted runner. OCI labels supply cross-checkable metadata. The release trust chain depends on the protected workflow, GitHub/Sigstore verification roots, Docker Hub's official repository and the offline CloudPilot release-signing key. [GitHub attestation verification](https://cli.github.com/manual/gh_attestation_verify) · [Docker build attestations](https://docs.docker.com/build/metadata/attestations/)
 
+In receipt format 1, `image` pins the canonical registry reference and OCI index, `platform_manifest` pins the amd64 manifest, and the historical field `image_id` contains the OCI configuration digest. On containerd the verifier hashes the original local index, manifest, config and selected layer blobs. The classic store re-exports the configuration and uncompressed filesystem layers. For classic verification, keep read-only access to the attested registry so the verifier can re-hash the original index and manifest and bind them to those local bytes. Both paths return the approved registry reference. Pass it to Docker with `--platform linux/amd64` and `--pull never`, then verify the created container with `--container`. The runtime ID is checked according to the engine's storage mode. [Docker containerd image store](https://docs.docker.com/engine/storage/containerd/)
+
 On the approved review workstation with authenticated read-only registry access, verify the digest reference and generate the receipt. Bring the reviewed receipt to the offline signer with the separately reviewed application manifest. Sign them with the same approved release key. The receipt binds the application commit to the approved backend index, amd64 manifest and immutable Docker image ID.
 
 ```bash
@@ -108,17 +119,18 @@ receipt_args=("$COMMIT" "$PRIVATE_STAGE/backend-image.json" "$PRIVATE_STAGE/back
   "$TRUSTED_SIGNING_PUB" "$TRUSTED_SIGNING_KEY_DIGEST")
 receipt_tool="$VERIFIED_TOOL/cloudpilot-backend-release.py"
 reference=$(sudo python3 -I "$receipt_tool" verify "${receipt_args[@]}" --reference-only)
-sudo docker pull --platform linux/amd64 "$reference"
-backend_image=$(sudo python3 -I "$receipt_tool" verify "${receipt_args[@]}")
+sudo docker --host unix:///var/run/docker.sock pull --platform linux/amd64 "$reference"
+backend_reference=$(sudo python3 -I "$receipt_tool" verify "${receipt_args[@]}")
 [[ $(sudo stat -c '%u:%a' /etc/cloudpilot/submission-backend.args) == 0:600 ]]
 mapfile -t backend_args < <(sudo cat /etc/cloudpilot/submission-backend.args)
 (( ${#backend_args[@]} > 0 ))
 candidate="cloudpilot-backend-${COMMIT:0:12}"
-sudo docker create --name "$candidate" "${backend_args[@]}" --publish 127.0.0.1:18090:8090 "$backend_image"
+sudo docker --host unix:///var/run/docker.sock create --name "$candidate" "${backend_args[@]}" \
+  --publish 127.0.0.1:18090:8090 --platform linux/amd64 --pull never "$backend_reference"
+[[ $(sudo python3 -I "$receipt_tool" verify "${receipt_args[@]}" --container "$candidate") == "$backend_reference" ]]
 # If previous availability was restored, gracefully stop only PREVIOUS_BACKEND using its approved supervisor.
 [[ $(sudo docker inspect -f '{{.State.Running}}' "$PREVIOUS_BACKEND") == false ]]
 sudo docker start "$candidate"
-[[ $(sudo docker inspect -f '{{.Image}}' "$candidate") == "$backend_image" ]]
 sudo docker port "$candidate" 8090/tcp | grep -Fx '127.0.0.1:18090'
 ```
 

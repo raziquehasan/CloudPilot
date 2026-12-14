@@ -88,7 +88,7 @@ sudo python3 -I "$tool/cloudpilot-release-verify.py" verify "$app" "$inputs/mani
   "$inputs/manifest.sig" "$inputs/signing.pub" "$trusted_key_sha" --immutable --console-release-id "$release_id"
 ```
 
-Prepare the attested backend image and signed receipt for the same protected-main commit as the application. Use the [registry recovery and attested backend runbook](phase6-registry-recovery-runbook.md) to verify the image and populate `backend_image` with its approved immutable Docker image ID. Record the previous immutable image ID, container launch settings, network and volume bindings, and capability responses privately. The old and new images use the same mounted work and state roots, verified BuildKit toolchain, Docker socket and scoped bearer-token configuration. Rollback uses the previously approved image with its original revision and evidence.
+Prepare the attested backend image and signed receipt for the same protected-main commit as the application. Use the [registry recovery and attested backend runbook](phase6-registry-recovery-runbook.md) to set `receipt_tool` and `receipt_args` on the isolated host. The verifier returns the immutable registry reference `backend_reference`. Record the previous container ID, engine runtime image ID, launch settings, network and volume bindings, and capability responses privately. The old and new images use the same mounted work and state roots, verified BuildKit toolchain, Docker socket and scoped bearer-token configuration. Rollback uses the previously approved image with its original revision and evidence.
 
 Prepare the installed Nginx service on the isolated host using the existing host policy. The proxy must bind only the existing private dispatch address and port. Review the old container's effective configuration and its supervisor. Stage `/etc/cloudpilot/submission-backend.args` (root, 0600) with one complete Docker argument per line, using `--flag=value` or separate lines for flags and values. Include all existing runtime security options, network, socket group, env-file, work/state and verified BuildKit mounts, and the existing restart policy. The switch command supplies the name, published port and image. Use the existing private backend env file and preserve every security setting. Where a supervisor owns the container, use its approved equivalent to the commands below and prevent it from restarting the direct-binding container. Confirm the existing private dispatch port from the running Worker configuration.
 
@@ -244,11 +244,15 @@ sudo install -d -o root -g root -m 0755 /var/lib/cloudpilot-submission
 sudo test ! -e /var/lib/cloudpilot-submission/dispatch.open
 previous_backend_image=$(sudo docker inspect --format '{{.Image}}' "$old_container")
 printf '%s\n' "$previous_backend_image" | sudo tee "$stage/previous-backend-image" >/dev/null
+sudo docker inspect --format '{{.Id}}' "$old_container" | sudo tee "$stage/previous-backend-container" >/dev/null
 [[ $(sudo stat -c '%u:%a' /etc/cloudpilot/submission-backend.args) == 0:600 ]]
 mapfile -t backend_args < <(sudo cat /etc/cloudpilot/submission-backend.args)
 (( ${#backend_args[@]} > 0 ))
 candidate="cloudpilot-backend-${commit:0:12}"
-sudo docker create --name "$candidate" "${backend_args[@]}" --publish 127.0.0.1:18090:8090 "$backend_image"
+backend_reference=$(sudo python3 -I "$receipt_tool" verify "${receipt_args[@]}")
+sudo docker --host unix:///var/run/docker.sock create --name "$candidate" "${backend_args[@]}" \
+  --publish 127.0.0.1:18090:8090 --platform linux/amd64 --pull never "$backend_reference"
+[[ $(sudo python3 -I "$receipt_tool" verify "${receipt_args[@]}" --container "$candidate") == "$backend_reference" ]]
 sudo docker stop "$old_container"
 sudo docker start "$candidate"
 sudo docker port "$candidate" 8090/tcp | grep -qx '127.0.0.1:18090'
@@ -433,15 +437,32 @@ collect rollback
 sudo "$tool/cloudpilot-release.sh" --phase6 "$commit" rollback
 ```
 
-For backend rollback, on the isolated host create a new container from the saved immutable prior image using the same reviewed argument array and loopback port. Stop the candidate before starting the rollback container so both images never share the registry simultaneously. Keep Nginx sealed throughout.
+For backend rollback, on the isolated host prefer the original approved container if its recorded image, loopback binding and launch settings still match. Stop the candidate before starting the prior backend so the two services have exclusive access to the registry. Keep Nginx sealed throughout.
 
 ```bash
 [[ $(hostname -s) == ip-172-31-14-213 ]]
 previous_backend_image=$(sudo cat "$stage/previous-backend-image")
-rollback_backend="cloudpilot-backend-rollback-${commit:0:12}"
-sudo docker create --name "$rollback_backend" "${backend_args[@]}" \
-  --publish 127.0.0.1:18090:8090 "$previous_backend_image"
+previous_backend_container=$(sudo cat "$stage/previous-backend-container")
+[[ $(sudo docker inspect --format '{{.Id}} {{.Image}} {{.State.Running}}' "$previous_backend_container") == \
+  "$previous_backend_container $previous_backend_image false" ]]
+[[ $(sudo docker inspect --format '{{json (index .HostConfig.PortBindings "8090/tcp")}}' "$previous_backend_container") == \
+  '[{"HostIp":"127.0.0.1","HostPort":"18090"}]' ]]
 sudo docker stop "$candidate"
+sudo docker start "$previous_backend_container"
+sudo docker port "$previous_backend_container" 8090/tcp | grep -qx '127.0.0.1:18090'
+```
+
+If the original container cannot be used, recreate the prior backend only from its separately approved signed receipt, with `rollback_receipt_args` set to the prior release's commit, receipt, signature, trusted public key and key digest. Preserve the original container and settings. Use the previously approved arguments for the rollback container and confirm no other backend writer is running before starting it.
+
+```bash
+[[ $(hostname -s) == ip-172-31-14-213 ]]
+sudo test ! -e /var/lib/cloudpilot-submission/dispatch.open
+rollback_reference=$(sudo python3 -I "$receipt_tool" verify "${rollback_receipt_args[@]}")
+rollback_backend="cloudpilot-backend-rollback-${commit:0:12}"
+sudo docker --host unix:///var/run/docker.sock create --name "$rollback_backend" "${rollback_backend_args[@]}" \
+  --publish 127.0.0.1:18090:8090 --platform linux/amd64 --pull never "$rollback_reference"
+[[ $(sudo python3 -I "$receipt_tool" verify "${rollback_receipt_args[@]}" --container "$rollback_backend") == "$rollback_reference" ]]
+[[ $(sudo docker inspect --format '{{.State.Running}}' "$candidate") == false ]]
 sudo docker start "$rollback_backend"
 sudo docker port "$rollback_backend" 8090/tcp | grep -qx '127.0.0.1:18090'
 ```
