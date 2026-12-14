@@ -1,0 +1,55 @@
+name: Isolated backend release candidate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release-image:
+    if: github.repository == 'raziquehasan/CloudPilot' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ghcr.io/raziquehasan/cloudpilot-isolated-backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Authenticate to the release image repository
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Build from the exact protected-main revision
+        id: build
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          docker buildx create --driver docker-container --use
+          docker buildx build --platform linux/amd64 --pull --provenance=mode=max \
+            --build-arg "SOURCE_REVISION=$GITHUB_SHA" --push \
+            --metadata-file "$RUNNER_TEMP/backend-metadata.json" \
+            --tag "$IMAGE:$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --file apps/isolated-backend/Dockerfile .
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/backend-metadata.json")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          docker pull --platform linux/amd64 "$IMAGE@$digest"
+          ISOLATED_BACKEND_IMAGE="$IMAGE@$digest" EXPECTED_SOURCE_REVISION="$GITHUB_SHA" \
+            node apps/isolated-backend/test/docker-packaging.mjs
+      - name: Attest the immutable image index
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+      - name: Record the release image identity
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: printf 'Source commit %s\n\nAttested image %s@%s\n' "$GITHUB_SHA" "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"

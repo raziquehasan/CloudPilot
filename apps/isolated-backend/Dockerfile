@@ -1,7 +1,7 @@
 # CloudPilot isolated execution backend image.
 # Build context: repository root.
 #   docker build -f apps/isolated-backend/Dockerfile -t cloudpilot-isolated-backend .
-FROM node:22-alpine AS build
+FROM docker.io/library/node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 COPY apps/isolated-backend/package.json apps/isolated-backend/
@@ -9,7 +9,10 @@ RUN npm ci --workspace @cloudpilot/isolated-backend --include-workspace-root=fal
 COPY apps/isolated-backend apps/isolated-backend
 RUN npm run build -w @cloudpilot/isolated-backend
 
-FROM node:22-alpine
+FROM docker.io/library/node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498
+ARG SOURCE_REVISION
+LABEL org.opencontainers.image.source="https://github.com/raziquehasan/CloudPilot" \
+      org.opencontainers.image.revision="${SOURCE_REVISION}"
 # python3 is required by the verified artifact pipeline
 # (verify-image-archive.py / verified-artifact-stream.py).
 RUN apk add --no-cache python3

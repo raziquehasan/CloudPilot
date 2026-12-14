@@ -15,12 +15,26 @@ const server = app.listen(env.PORT, () => {
   );
 });
 
+let shuttingDown = false;
 function shutdown(signal: string): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
   logger.info({ signal }, "Isolated backend shutting down");
-  server.close(() => {
-    void app.flushState().finally(() => process.exit(0));
+  const deadline = setTimeout(() => {
+    logger.error("Isolated backend shutdown timed out");
+    process.exit(1);
+  }, 10_000).unref();
+  server.close(async (err) => {
+    try {
+      if (err) throw err;
+      await app.flushState();
+    } catch (err) {
+      logger.error({ err }, "Isolated backend failed to flush durable state");
+      process.exit(1);
+    }
+    clearTimeout(deadline);
+    process.exit(0);
   });
-  setTimeout(() => process.exit(1), 10_000).unref();
 }
 
 process.on("SIGTERM", () => shutdown("SIGTERM"));

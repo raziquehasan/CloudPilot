@@ -88,18 +88,7 @@ sudo python3 -I "$tool/cloudpilot-release-verify.py" verify "$app" "$inputs/mani
   "$inputs/manifest.sig" "$inputs/signing.pub" "$trusted_key_sha" --immutable --console-release-id "$release_id"
 ```
 
-On the **isolated host** build the backend before closure. Record the previous immutable image ID, container launch settings, network and volume bindings, and both capability responses privately. The old and new images must use the same mounted work and state roots, verified BuildKit toolchain, Docker socket and scoped bearer-token configuration.
-
-```bash
-[[ $(hostname -s) == ip-172-31-14-213 ]]
-sudo docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$commit" \
-  -f "$app/apps/isolated-backend/Dockerfile" -t "cloudpilot-isolated-backend:$commit" "$app"
-backend_image=$(sudo docker image inspect --format '{{.Id}}' "cloudpilot-isolated-backend:$commit")
-[[ $(sudo docker image inspect --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$backend_image") == "linux/amd64 $commit" ]]
-sudo docker run --rm --entrypoint python3 "$backend_image" --version
-```
-
-**Image retention across releases.** The isolated backend image inputs are exactly `package.json`, `package-lock.json`, `apps/isolated-backend/**`, and the `node:22-alpine` base. When a new application commit changes none of those paths — verified with `git diff --name-only <image-source-commit> <new-commit> -- package.json package-lock.json apps/isolated-backend` returning empty — the already-built immutable image may be retained instead of rebuilt. Retention means continuing to reference the existing image ID and its original `org.opencontainers.image.revision` label (the commit it was actually built from); never retag or relabel it as the new commit, and never claim it was built from sources it does not contain. Record the retained image ID and its true source revision in the release evidence. If any input path differs, rebuild and re-verify as above.
+Prepare the attested backend image and signed receipt for the same protected-main commit as the application. Use the [registry recovery and attested backend runbook](phase6-registry-recovery-runbook.md) to verify the image and populate `backend_image` with its approved immutable Docker image ID. Record the previous immutable image ID, container launch settings, network and volume bindings, and capability responses privately. The old and new images use the same mounted work and state roots, verified BuildKit toolchain, Docker socket and scoped bearer-token configuration. Rollback uses the previously approved image with its original revision and evidence.
 
 Prepare the installed Nginx service on the isolated host using the existing host policy. The proxy must bind only the existing private dispatch address and port. Review the old container's effective configuration and its supervisor. Stage `/etc/cloudpilot/submission-backend.args` (root, 0600) with one complete Docker argument per line, using `--flag=value` or separate lines for flags and values. Include all existing runtime security options, network, socket group, env-file, work/state and verified BuildKit mounts, and the existing restart policy. The switch command supplies the name, published port and image. Use the existing private backend env file and preserve every security setting. Where a supervisor owns the container, use its approved equivalent to the commands below and prevent it from restarting the direct-binding container. Confirm the existing private dispatch port from the running Worker configuration.
 
