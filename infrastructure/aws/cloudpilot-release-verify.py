@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import runpy
 import stat
 import subprocess
 import tempfile
@@ -603,15 +604,21 @@ def target(value, schemes):
     return parsed.scheme, parsed.hostname, parsed.port or (6379 if "redis" in schemes else 5432), database
 
 
-def check_effective(api, worker, database_api, database_worker, allowed):
-    for values, disabled, restrictions in (
-        (api, ("AWS_INVENTORY_ENABLED", "MANUAL_RECOVERY_ENABLED", "AUTO_RECOVERY_ENABLED"),
+def check_effective(api, worker, database_api, database_worker, allowed, activations=None):
+    approved = activations or {}
+    for role, values, disabled, restrictions in (
+        ("api", api, ("AWS_INVENTORY_ENABLED", "MANUAL_RECOVERY_ENABLED", "AUTO_RECOVERY_ENABLED"),
          ("RUNTIME_TRUSTED_LOCAL_ONLY",)),
-        (worker, ("HEALTH_MONITORING_ENABLED", "MANUAL_RECOVERY_ENABLED", "AUTO_RECOVERY_ENABLED"),
+        ("worker", worker, ("HEALTH_MONITORING_ENABLED", "MANUAL_RECOVERY_ENABLED", "AUTO_RECOVERY_ENABLED"),
          ("BUILD_TRUSTED_LOCAL_ONLY", "RUNTIME_TRUSTED_LOCAL_ONLY")),
     ):
-        check(not any(boolean(values, name, False) for name in disabled)
-              and all(boolean(values, name, True) for name in restrictions), "unsafe-feature-policy")
+        role_approved = approved.get(role, {})
+        for name in disabled:
+            if role_approved.get(name) == "true":
+                check(values.get(name) == "true", "unsafe-feature-policy")
+            else:
+                check(not boolean(values, name, False), "unsafe-feature-policy")
+        check(all(boolean(values, name, True) for name in restrictions), "unsafe-feature-policy")
         repositories = {part.strip().lower() for part in values.get("BUILD_TRUSTED_REPOSITORIES", "").split(",")
                         if part.strip()}
         check(repositories == allowed, "repository-policy-mismatch")
@@ -635,7 +642,9 @@ def private_plan(path):
 
 def configuration_plan(path):
     plan = private_plan(path)
-    check(set(plan) == {"api", "worker", "database_api", "database_worker", "approved_repositories"},
+    check(set(plan) in ({"api", "worker", "database_api", "database_worker", "approved_repositories"},
+                        {"api", "worker", "database_api", "database_worker", "approved_repositories",
+                         "feature_activations"}),
           "unsupported-configuration-plan")
     layers = []
     for role in ("api", "worker", "database_api", "database_worker"):
@@ -648,7 +657,14 @@ def configuration_plan(path):
     allowed = plan["approved_repositories"]
     check(isinstance(allowed, list) and all(isinstance(item, str) and re.fullmatch(
         r"[a-z0-9_.-]+/[a-z0-9_.-]+", item) for item in allowed), "invalid-repository-policy")
-    check_effective(*layers, set(allowed))
+    activations = None
+    if "feature_activations" in plan:
+        features = runpy.run_path(str(Path(__file__).with_name("cloudpilot-release-features.py")))
+        try:
+            activations = features["validate_assignments"](plan["feature_activations"])
+        except (OSError, ValueError):
+            check(False, "invalid-feature-activation")
+    check_effective(*layers, set(allowed), activations)
     # This verifies submitted scopes only. Launch graph and systemd precedence
     # still require independent proof, so this command cannot publish a verdict.
 

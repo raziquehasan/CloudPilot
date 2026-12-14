@@ -1261,6 +1261,11 @@ def console_effective_flags(mode, scope):
     config = runpy.run_path(str(Path(__file__).with_name("cloudpilot-release-console-config.py")))
     api, web = config["validate"](CONSOLE_INPUTS, NEW if PHASE6 else None)
     worker = config["worker_values"](CONSOLE_INPUTS) if PHASE6 else {}
+    try:
+        features = runpy.run_path(str(Path(__file__).with_name("cloudpilot-release-features.py")))
+        approved_features = features["activations"](CONSOLE_INPUTS, NEW)
+    except (OSError, ValueError, KeyError):
+        raise Refusal("unapproved-feature-activation") from None
     approved_database = secure_json(CONSOLE_INPUTS / "migration.json") if PHASE6 else None
     allowed = scope.get("approved_repositories")
     require(isinstance(allowed, list) and all(isinstance(item, str) and re.fullmatch(r"[a-z0-9_.-]+/[a-z0-9_.-]+", item)
@@ -1309,7 +1314,9 @@ def console_effective_flags(mode, scope):
             # the recorded full unit fingerprints before starting rollback units.
             snapshot.append((unit, root, state, invocation, pid))
             continue
-        require(all(values.get(flag) == "false" for flag in disabled), "unsafe-effective-feature-policy")
+        role_features = approved_features.get(role, {})
+        require(all(values.get(flag) == role_features.get(flag, "false") for flag in disabled),
+                "unsafe-effective-feature-policy")
         if role != "web":
             require(all(values.get(flag) == "true" for flag in trusted)
                     and "BUILD_TRUSTED_REPOSITORIES" in values, "untrusted-execution-enabled")

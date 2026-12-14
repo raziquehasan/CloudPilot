@@ -278,7 +278,8 @@ if loaded and candidate and os.environ["fault"] == "overlay-order" and len(props
     props["EnvironmentFiles"]["data"][-2], props["EnvironmentFiles"]["data"][-1] = \
         props["EnvironmentFiles"]["data"][-1], props["EnvironmentFiles"]["data"][-2]
 props["Environment"] = {"type": "as", "data": [f"{key}=false" for key in (
-    "AWS_INVENTORY_ENABLED", "AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED", "PERSONA_ASSISTANT_READ_ONLY"
+    "AWS_INVENTORY_ENABLED", "AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED",
+    "HEALTH_MONITORING_ENABLED", "PERSONA_ASSISTANT_READ_ONLY"
 )]}
 props["UnsetEnvironment"] = {"type": "as", "data": []}
 if os.environ["fault"] == "unsafe-flags":
@@ -383,6 +384,8 @@ class ReleaseTests(unittest.TestCase):
         (self.root / "properties").write_text(json.dumps(PROPERTY_NAMES))
         (self.root / "cloudpilot-release-console-config.py").write_text(
             Path(__file__).with_name("cloudpilot-release-console-config.py").read_text())
+        (self.root / "cloudpilot-release-features.py").write_text(
+            Path(__file__).with_name("cloudpilot-release-features.py").read_text())
         script = LIBRARY + FIXTURE + ENTRY + MAIN
         replacements = {
             "/var/lib/cloudpilot-release-0a4afa1": str(self.state),
