@@ -15,6 +15,7 @@ on:
     paths:
       - .github/workflows/release-rehearsal.yml
       - infrastructure/aws/cloudpilot-release*
+      - infrastructure/aws/cloudpilot-backend-release*
       - infrastructure/aws/workload-hosting/**
       - infrastructure/nginx/workload-site.conf.template
       - infrastructure/nginx/*persona*
