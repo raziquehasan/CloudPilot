@@ -235,7 +235,7 @@ export class ImageRegistry {
 
     const directory = dirname(this.filePath);
     const created = mkdirSync(directory, { recursive: true, mode: 0o700 });
-    if (created) this.syncThrough ??= dirname(created);
+    if (created && process.platform !== "win32") this.syncThrough ??= dirname(created);
     const temporary = `${this.filePath}.${randomUUID()}.tmp`;
     const fd = openSync(temporary, "wx", 0o600);
     try {
