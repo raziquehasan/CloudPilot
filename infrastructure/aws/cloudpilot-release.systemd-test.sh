@@ -19,7 +19,7 @@ cleanup() {
   rmdir -- "$dropin"
   systemctl daemon-reload
   rm -f -- "$scratch/library" "$scratch/fingerprint-key" \
-    "$scratch/cloudpilot-release-console-config.py"
+    "$scratch/cloudpilot-release-console-config.py" "$scratch/cloudpilot-release-features.py"
   rmdir -- "$scratch/old" "$scratch/new" "$scratch"
   exit "$status"
 }
@@ -30,6 +30,8 @@ sed '/^case \${1:-} in$/,$d' "$source_script" >"$scratch/library"
 # directory; provide the operational overlay policy next to it.
 cp -- "$(dirname -- "$source_script")/cloudpilot-release-console-config.py" \
   "$scratch/cloudpilot-release-console-config.py"
+cp -- "$(dirname -- "$source_script")/cloudpilot-release-features.py" \
+  "$scratch/cloudpilot-release-features.py"
 # shellcheck source=/dev/null
 source "$scratch/library"
 # Both pins come from the dynamically sourced runner library.
@@ -58,6 +60,7 @@ ctl daemon-reload
 ctl start "$unit"
 [[ $(property "$unit" ActiveState) == active ]]
 running=$(settings_fingerprints "$unit")
+[[ $(settings_fingerprints "$unit" yes) == "$running" ]] || fail
 step=integration-legacy-rendering
 # Reorder actual systemctl records deterministically. The old byte digest was
 # sensitive to the enumeration order even when all property values matched.

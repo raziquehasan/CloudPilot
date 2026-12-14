@@ -32,7 +32,8 @@ git -c core.autocrlf=false -c core.eol=lf archive -o "$staging/source.tar" "$too
   infrastructure/aws/cloudpilot-release-verify.py \
   infrastructure/aws/cloudpilot-release-console-config.py \
   infrastructure/aws/cloudpilot-release-evidence.py \
-  infrastructure/aws/cloudpilot-release-phase6.py
+  infrastructure/aws/cloudpilot-release-phase6.py \
+  infrastructure/aws/cloudpilot-release-features.py
 tar --strip-components=2 -xf "$staging/source.tar" -C "$staging/toolkit"
 python3 -I "$staging/toolkit/cloudpilot-release-verify.py" recovery-manifest \
   "$staging/toolkit" "$application" "$toolkit_commit" >"$staging/toolkit/recovery-toolkit.json"
@@ -75,7 +76,7 @@ sudo test ! -L "$tool"
 sudo install -d -o root -g root -m 0755 "$tool"
 for name in cloudpilot-release.sh cloudpilot-release-migrate.py cloudpilot-release-hosting-schema.json \
     cloudpilot-release-verify.py cloudpilot-release-console-config.py cloudpilot-release-evidence.py \
-    cloudpilot-release-phase6.py recovery-toolkit.json recovery-toolkit.sig; do
+    cloudpilot-release-phase6.py cloudpilot-release-features.py recovery-toolkit.json recovery-toolkit.sig; do
   sudo install -o root -g root -m 0644 "$TRANSFERRED_TOOLKIT/$name" "$tool/$name"
 done
 sudo chmod 0755 "$tool/cloudpilot-release.sh"

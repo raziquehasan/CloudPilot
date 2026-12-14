@@ -287,6 +287,18 @@ class VerificationTests(unittest.TestCase):
         verify.check_effective(values, values, values, values, set())
         with self.assertRaisesRegex(verify.Refusal, "unsafe-feature-policy"):
             verify.check_effective({**values, "AWS_INVENTORY_ENABLED": "1"}, values, values, values, set())
+        activated = {"api": {"MANUAL_RECOVERY_ENABLED": "true"},
+                     "worker": {"MANUAL_RECOVERY_ENABLED": "true",
+                                "HEALTH_MONITORING_ENABLED": "true"}}
+        api = {**values, "MANUAL_RECOVERY_ENABLED": "true"}
+        worker = {**values, "MANUAL_RECOVERY_ENABLED": "true", "HEALTH_MONITORING_ENABLED": "true"}
+        verify.check_effective(api, worker, values, values, set(), activated)
+        with self.assertRaisesRegex(verify.Refusal, "unsafe-feature-policy"):
+            verify.check_effective({**api, "MANUAL_RECOVERY_ENABLED": "false"}, worker,
+                                   values, values, set(), activated)
+        with self.assertRaisesRegex(verify.Refusal, "unsafe-feature-policy"):
+            verify.check_effective(api, {**worker, "AUTO_RECOVERY_ENABLED": "true"},
+                                   values, values, set(), activated)
 
     def test_inventory_preserves_bytes_metadata_and_links(self):
         with tempfile.TemporaryDirectory() as temp:

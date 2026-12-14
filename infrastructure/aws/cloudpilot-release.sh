@@ -355,8 +355,8 @@ if len(key) != 32:
 override = sys.argv[2]
 release_roots = set(sys.argv[3:5])
 unit, verify_flags, transition, inputs, phase6, previous_overlay = sys.argv[5:11]
-ops_manifest, ops_policy_path = sys.argv[11:13]
-expected = set(sys.argv[13:])
+ops_manifest, ops_policy_path, release_commit = sys.argv[11:14]
+expected = set(sys.argv[14:])
 ops_policy = runpy.run_path(ops_policy_path)
 role = unit.removeprefix("cloudpilot-").removesuffix(".service")
 try:
@@ -446,7 +446,7 @@ if console_file:
 disabled = {
     "cloudpilot-api.service": {"AWS_INVENTORY_ENABLED", "AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED"},
     "cloudpilot-web.service": {"PERSONA_ASSISTANT_READ_ONLY"},
-    "cloudpilot-worker.service": {"AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED"},
+    "cloudpilot-worker.service": {"AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED", "HEALTH_MONITORING_ENABLED"},
 }.get(unit, set()) if verify_flags == "yes" else set()
 effective = {}
 if disabled:
@@ -486,12 +486,20 @@ for path, optional in environment_files["data"]:
         settings["EnvironmentFileContents"].append([path, digest])
 if disabled:
     unset = {entry.partition("=")[0] for entry in properties["UnsetEnvironment"]["data"]}
-    if any(effective.get(name) != "false" or name in unset for name in disabled):
-        raise ValueError("unsafe effective feature flags")
+    try:
+        features = runpy.run_path(os.path.join(os.path.dirname(ops_policy_path),
+                                               "cloudpilot-release-features.py"))
+        approved = features["activations"](inputs, release_commit).get(
+            unit.removeprefix("cloudpilot-").removesuffix(".service"), {})
+    except (OSError, ValueError, KeyError) as error:
+        raise ValueError("unapproved feature activation policy") from error
+    for name in disabled:
+        if effective.get(name) != approved.get(name, "false") or name in unset:
+            raise ValueError("unsafe effective feature flags")
 for name, value in sorted(settings.items()):
     payload = json.dumps([name, value], ensure_ascii=True, separators=(",", ":"))
     print(name, hmac.new(key, payload.encode(), hashlib.sha256).hexdigest())
-' "$state/fingerprint-key" "$(override "$unit")" "$old" "$new" "$unit" "$verify_flags" "$transition" "$inputs" "$phase6" "$previous_overlay" "$ops_manifest" "$toolkit/cloudpilot-release-console-config.py" "${properties[@]}" "${commands[@]}"
+' "$state/fingerprint-key" "$(override "$unit")" "$old" "$new" "$unit" "$verify_flags" "$transition" "$inputs" "$phase6" "$previous_overlay" "$ops_manifest" "$toolkit/cloudpilot-release-console-config.py" "$new_sha" "${properties[@]}" "${commands[@]}"
 }
 
 verify_settings() {
@@ -526,7 +534,12 @@ input_fingerprints() {
   local name
   local -a names=(manifest.json manifest.sig signing.pub signing.sha256 frontend-origin migration.json)
   [[ -d $inputs && ! -L $inputs && $(stat -c '%u:%a' "$inputs") == 0:700 ]] || return 1
-  if [[ $console == yes ]]; then names+=(console-release-id api.env web.env); fi
+  if [[ $console == yes ]]; then
+    names+=(console-release-id api.env web.env)
+    if [[ -e $inputs/feature-activations.json || -L $inputs/feature-activations.json ]]; then
+      names+=(feature-activations.json)
+    fi
+  fi
   if [[ $phase6 == yes ]]; then
     names+=(baseline.json worker.env)
     if [[ -e $inputs/alerts.env || -L $inputs/alerts.env ]]; then
@@ -614,15 +627,26 @@ env_paths = env_paths.splitlines()
 keys = {
     "cloudpilot-api.service": {b"AWS_INVENTORY_ENABLED", b"MANUAL_RECOVERY_ENABLED", b"AUTO_RECOVERY_ENABLED"},
     "cloudpilot-web.service": {b"PERSONA_ASSISTANT_READ_ONLY"},
-    "cloudpilot-worker.service": {b"MANUAL_RECOVERY_ENABLED", b"AUTO_RECOVERY_ENABLED"},
+    "cloudpilot-worker.service": {b"MANUAL_RECOVERY_ENABLED", b"AUTO_RECOVERY_ENABLED", b"HEALTH_MONITORING_ENABLED"},
 }[unit]
+expected_flags = {key: b"false" for key in keys}
+role = unit.removeprefix("cloudpilot-").removesuffix(".service")
+if console == "yes":
+    config = runpy.run_path(f"{toolkit}/cloudpilot-release-console-config.py")
+    try:
+        features = runpy.run_path(f"{toolkit}/cloudpilot-release-features.py")
+        approved = features["activations"](inputs, phase6_commit or config["PIN"]).get(role, {})
+    except (OSError, ValueError, KeyError):
+        raise SystemExit(1)
+    for name, value in approved.items():
+        if name.encode() in keys:
+            expected_flags[name.encode()] = value.encode()
 entries = [entry.partition(b"=") for entry in Path(f"/proc/{pid}/environ").read_bytes().split(b"\x00")]
 for key in keys:
-    if [value for name, _, value in entries if name == key] != [b"false"]:
+    if [value for name, _, value in entries if name == key] != [expected_flags[key]]:
         raise SystemExit(1)
 if console == "yes":
-    role = unit.removeprefix("cloudpilot-").removesuffix(".service")
-    policy = runpy.run_path(f"{toolkit}/cloudpilot-release-console-config.py")
+    policy = config
     directory = Path(inputs)
     api, web = policy["validate"](directory, phase6_commit or None)
     worker = policy["worker_values"](directory) if phase6_commit else {}

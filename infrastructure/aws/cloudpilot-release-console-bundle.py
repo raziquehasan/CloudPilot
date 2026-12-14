@@ -32,6 +32,7 @@ TOOLKIT = (
     "infrastructure/aws/workload-security/cloudpilot-metadata-early.service",
     "infrastructure/aws/cloudpilot-release-console-bundle.py",
     "infrastructure/aws/ConsoleRelease.ps1",
+    "infrastructure/aws/cloudpilot-release-features.py",
 )
 PHASE6_TOOLKIT = (
     "infrastructure/aws/cloudpilot-alerts-activation.sh",

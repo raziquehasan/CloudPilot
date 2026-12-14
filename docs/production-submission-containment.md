@@ -427,6 +427,30 @@ For backend and live-log acceptance, reapprove `raziquehasan/cloudpilot-demo-app
 
 During the signed cutover keep feature policies as required by the release gates. Evaluate monitoring, health polling and manual recovery in separate approved activation steps with an isolated test deployment. Confirm data freshness and correct unavailable states for the platform and per-deployment views. Require a recorded health event, one authorized bounded manual recovery, and a separate reviewed automatic recovery test before endorsing automatic recovery for production.
 
+### Approved operational feature activations
+
+The signed release baseline requires every gated feature flag to remain at its disabled value. A release may approve a bounded set of operational features through a root-owned `feature-activations.json` file staged in the release inputs directory (`/etc/cloudpilot/release-<tag>/`, mode 0600). The runner fingerprints the file with the other release inputs, binds it to the exact release commit, and the signed toolkit validates it on every gate:
+
+```json
+{
+  "schema": 1,
+  "release": "<40-hex release commit>",
+  "authorization": {
+    "id": "<authorization UUID>",
+    "reference": "<auditable approval reference>",
+    "recorded_at": "<ISO-8601 timestamp>"
+  },
+  "activations": [
+    {"role": "api", "flag": "MANUAL_RECOVERY_ENABLED", "value": "true"},
+    {"role": "worker", "flag": "HEALTH_MONITORING_ENABLED", "value": "true"}
+  ]
+}
+```
+
+Only flags in the per-role approvable set may be activated, and only at `"true"`: `AWS_INVENTORY_ENABLED` and `MANUAL_RECOVERY_ENABLED` for `api`; `MANUAL_RECOVERY_ENABLED` and `HEALTH_MONITORING_ENABLED` for `worker`. `AUTO_RECOVERY_ENABLED` and `PERSONA_ASSISTANT_READ_ONLY` can never be approved — automatic recovery requires an independent authorization, and the public Persona assistant must remain available on every release. An absent file preserves the baseline requirement that all gated flags stay disabled. Any malformed, duplicated, out-of-scope, mistyped, or release-mismatched policy fails closed.
+
+An approved activation changes only the effective flag value. It does not authorize maintenance-time recovery mutations: manual recovery still requires service authorization, workload eligibility, cooldown and bounded retries, and the durable admission, fence and dispatch gates are unchanged. Rollback re-verifies the same policy against the restored units, so an activation approved for the candidate remains valid only while its fingerprinted inputs are unchanged; removing the file returns the release to the all-disabled baseline.
+
 ## Rollback
 
 Close ingress on the control plane with `sudo rm -f /var/lib/cloudpilot-submission/ingress.open`. If already reopened, use a new recorded UUID and `transition false "$opened_epoch" "$rollback_request"` to obtain the new closed epoch. Keep backend dispatch open only while accepted work settles. Reconfirm queue, lease and recovery drain. Seal Redis and the database using the commands above with the current closed epoch. Close isolated dispatch with `sudo rm -f /var/lib/cloudpilot-submission/dispatch.open` on the isolated host. Refresh rollback evidence and run:

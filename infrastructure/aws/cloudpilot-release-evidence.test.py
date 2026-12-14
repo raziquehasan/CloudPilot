@@ -456,11 +456,88 @@ class EvidenceTests(unittest.TestCase):
                            side_effect=lambda unit, name: units[unit][name]),
               patch.object(collector, "unit_environment_files", return_value=env_files),
               patch.object(Path, "read_bytes", environ_bytes)):
-            runpy_module.run_path.return_value = policy
+            runpy_module.run_path.side_effect = lambda path: (
+                {"activations": lambda *_: {}} if "cloudpilot-release-features.py" in str(path) else policy)
             collector.console_effective_flags("resume", scope)
             environ["4321"]["WORKLOAD_AUTO_PUBLISH_SINCE"] = "release-value"
             with self.assertRaisesRegex(collector.Refusal,
                                         "^console-process-configuration-mismatch$"):
+                collector.console_effective_flags("resume", scope)
+
+    def test_console_effective_flags_honors_approved_feature_activations(self):
+        new_root = "/home/ubuntu/cloudpilot-releases/new"
+        policy = {
+            "validate": lambda *_: ({}, {}),
+            "worker_values": lambda _directory: {},
+            "approved_unit_overlays": lambda *_: [],
+            "unit_overlay_assignments": lambda *_: {},
+        }
+        approved = {"api": {"MANUAL_RECOVERY_ENABLED": "true"},
+                    "worker": {"MANUAL_RECOVERY_ENABLED": "true",
+                               "HEALTH_MONITORING_ENABLED": "true"}}
+        units = {
+            "cloudpilot-api.service": {
+                "ActiveState": "active", "WorkingDirectory": new_root, "MainPID": "4321",
+                "InvocationID": "a" * 32, "NeedDaemonReload": "no"},
+            "cloudpilot-worker.service": {
+                "ActiveState": "active", "WorkingDirectory": new_root, "MainPID": "4322",
+                "InvocationID": "b" * 32, "NeedDaemonReload": "no"},
+            "cloudpilot-web.service": {
+                "ActiveState": "inactive", "WorkingDirectory": new_root, "MainPID": "0",
+                "InvocationID": "c" * 32, "NeedDaemonReload": "no"},
+        }
+        base = {
+            "AWS_INVENTORY_ENABLED": "false", "AUTO_RECOVERY_ENABLED": "false",
+            "MANUAL_RECOVERY_ENABLED": "true", "HEALTH_MONITORING_ENABLED": "false",
+            "RUNTIME_TRUSTED_LOCAL_ONLY": "true", "BUILD_TRUSTED_LOCAL_ONLY": "true",
+            "BUILD_TRUSTED_REPOSITORIES": "owner/pilot", "QUEUE_PREFIX": "fixture",
+            "REDIS_URL": "redis://reader:secret@127.0.0.1:6379/0",
+            "DATABASE_URL": "postgresql://api_role:pw@127.0.0.1:5432/fixture",
+        }
+        environ = {
+            "4321": dict(base),
+            "4322": {**base, "HEALTH_MONITORING_ENABLED": "true",
+                     "DATABASE_URL": "postgresql://worker_role:pw@127.0.0.1:5432/fixture"},
+        }
+        scope = {"approved_repositories": ["owner/pilot"], "redis_port": 6379,
+                 "redis_db": 0, "redis_prefix": "fixture"}
+        pg = {"port": "5432", "dbname": "fixture"}
+        database = {"api_db_role": "api_role", "worker_db_role": "worker_role"}
+        original = Path.read_bytes
+
+        def environ_bytes(self):
+            text = str(self).replace("\\", "/")
+            if "/proc/" in text and text.endswith("/environ"):
+                pid = text.split("/")[2]
+                return b"".join(f"{key}={value}\x00".encode()
+                                for key, value in environ[pid].items())
+            return original(self)
+
+        def run_path(path):
+            if "cloudpilot-release-features.py" in str(path):
+                return {"activations": lambda *_: approved}
+            return policy
+
+        with (patch.object(collector, "PHASE6", True),
+              patch.object(collector, "NEW_ROOT", new_root),
+              patch.object(collector, "OLD_ROOT", "/home/ubuntu/CloudPilot"),
+              patch.object(collector, "runpy") as runpy_module,
+              patch.object(collector, "secure_json", return_value=database),
+              patch.object(collector, "postgres_target", return_value=pg),
+              patch.object(collector, "unit_property",
+                           side_effect=lambda unit, name: units[unit][name]),
+              patch.object(collector, "unit_environment_files", return_value=[]),
+              patch.object(Path, "read_bytes", environ_bytes)):
+            runpy_module.run_path.side_effect = run_path
+            collector.console_effective_flags("resume", scope)
+            environ["4322"]["AUTO_RECOVERY_ENABLED"] = "true"
+            with self.assertRaisesRegex(collector.Refusal,
+                                        "^unsafe-effective-feature-policy$"):
+                collector.console_effective_flags("resume", scope)
+            environ["4322"]["AUTO_RECOVERY_ENABLED"] = "false"
+            environ["4321"]["MANUAL_RECOVERY_ENABLED"] = "false"
+            with self.assertRaisesRegex(collector.Refusal,
+                                        "^unsafe-effective-feature-policy$"):
                 collector.console_effective_flags("resume", scope)
 
     @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "Linux root required")
