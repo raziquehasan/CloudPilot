@@ -40,7 +40,8 @@ per-build inline-script CSP appended, and writes `publication.json` (SHA-256 per
 `scope: landing-only`).
 
 CI verifies the landing references its exact versioned CDN assets and that `publication.json` matches the
-checksummed files.
+checksummed files. Preparation and verification both reject a built homepage containing the retired account
+restriction notice, including the inline Next.js payload.
 
 ## 2. Publish to S3 (CI)
 
@@ -65,8 +66,9 @@ artifacts bucket. Verify the marker matches the reviewed workflow run and the ar
 Extract the landing files into a new root-owned versioned directory
 `/srv/cloudpilot/landing/<release>`. Point the HTTPS vhost at that directory by atomically replacing the
 `/srv/cloudpilot/landing/current` symlink and include the matching generated `landing-headers.conf`. Keep the
-closed access include (`/login`, `/signup` → 503 `/access.html`) and the existing TLS certificate paths and
-port-80 ACME configuration.
+already approved access include and the existing TLS certificate paths and port-80 ACME configuration.
+Apply the closed access include tests below for a landing-only host. For a combined Phase 6 release,
+preserve the approved console and Persona routing and verify their existing authentication behavior.
 
 Run `nginx -t`, then with an isolated staging listener check:
 - `/` returns `index.html`,
@@ -79,6 +81,22 @@ Run `nginx -t`, then with an isolated staging listener check:
 
 In a separately authorized change window, install the validated Nginx configuration, gracefully reload Nginx
 and repeat the checks. Landing activation requires no application service restart or database migration.
+
+Publishing assets to CloudFront and activating the Next.js console leave the origin's landing directory
+selection in place. For a release that changes the homepage, record the previous symlink target and matching
+headers, then activate the new landing HTML and its matching CSP together. From the operator workstation,
+use the verified release toolkit and the materialized landing artifact with its `static` directory,
+`landing.tar.gz`, and `publication.json`:
+
+```bash
+python3 -I "$VERIFIED_TOOL/public-release.py" verify-live "$RELEASE_ID" "$LANDING_ARTIFACT"
+```
+
+The read-only check compares the live HTML and CSP with the approved archive on ordinary and cache-busted
+requests. A successful status or a current console build ID alone cannot establish that the landing was
+activated. If verification reports different content, inspect the active landing target and the HTML's
+versioned asset prefix. Refresh in a fresh browser session, confirm the Sign up and Log in links and dashboard
+preview, and verify that an unauthenticated dashboard request still follows the configured access policy.
 
 To roll back, restore the previous `/srv/cloudpilot/landing/current` symlink and matching CSP/root, run
 `nginx -t`, reload Nginx, and repeat the checks.

@@ -185,7 +185,6 @@ export default function Home() {
                 <SignupLink />
                 <a href="#preview" className={styles.secondaryButton}>See the dashboard <ArrowDownRight size={17} aria-hidden="true" /></a>
               </div>
-
             </div>
 
             <DeploymentPreview />

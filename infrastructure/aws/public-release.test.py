@@ -47,6 +47,59 @@ def _make_landing_tar(directory, release_id):
 class PublicationTests(unittest.TestCase):
     release_id = "a" * 40 + "-2-1"
 
+    def test_landing_release_rejects_the_retired_restriction_notice(self):
+        script = f'<script src="{release.CDN}/assets/{self.release_id}/_next/static/app.js"></script>'
+        script += "<script>const cloudpilot = 1;</script>"
+        release.landing_policy(script + '<a href="/signup">Sign up</a>', {"app.js": None}, self.release_id)
+        for markup in (
+            "<p>Account access is currently restricted.</p>",
+            "<p><svg aria-hidden='true'></svg>Account access <strong>is</strong>&nbsp;currently restricted.</p>",
+            '<script>self.__next_f.push(["Account access is currently restricted."])</script>',
+        ):
+            with self.subTest(markup=markup), self.assertRaisesRegex(ValueError, "retired account restriction notice"):
+                release.landing_policy(script + markup, {"app.js": None}, self.release_id)
+
+    def test_verify_live_checks_the_approved_origin_html_and_csp_on_both_requests(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            (directory / "static").mkdir()
+            (directory / "static/app.js").write_text("console.log(1);")
+            _make_landing_tar(directory, self.release_id)
+            (directory / "publication.json").write_text(json.dumps(release.publication(directory, self.release_id)))
+            with tarfile.open(directory / "landing.tar.gz") as archive:
+                index = archive.extractfile("index.html").read()
+                csp = archive.extractfile("landing-headers.conf").read().decode().split('"')[1]
+
+            for stale in (None, "html", "csp", "redirect"):
+                calls = []
+
+                def fetch(request, *, timeout):
+                    self.assertEqual(timeout, 15)
+                    calls.append(request)
+                    response = Mock()
+                    response.status = 200
+                    response.geturl.return_value = (f"{release.ORIGIN}/login"
+                                                    if stale == "redirect" and len(calls) == 2 else request.full_url)
+                    response.headers = {"Content-Security-Policy": "default-src 'none'"
+                                        if stale == "csp" and len(calls) == 2 else csp}
+                    response.read.return_value = b"previous release" if stale == "html" and len(calls) == 2 else index
+                    response.__enter__ = lambda _: response
+                    response.__exit__ = lambda *_: None
+                    return response
+
+                with self.subTest(stale=stale), patch.object(release, "urlopen", side_effect=fetch):
+                    if stale is None:
+                        release.verify(directory, self.release_id, live=True)
+                    else:
+                        reason = {"html": "Live homepage HTML differs", "csp": "Live homepage CSP does not match",
+                                  "redirect": "did not return the requested landing directly"}[stale]
+                        with self.assertRaisesRegex(ValueError, reason):
+                            release.verify(directory, self.release_id, live=True)
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual(calls[0].full_url, release.ORIGIN + "/")
+                    self.assertTrue(calls[1].full_url.startswith(release.ORIGIN + "/?landing-verification="))
+                    self.assertEqual(calls[1].get_header("Cache-control"), "no-cache")
+
     def test_inline_script_hash_uses_the_literal_script_bytes(self):
         document = release.LandingDocument()
         document.feed('<script>1 < 2 && "&amp;"</script><script src="/script.js"></script>')

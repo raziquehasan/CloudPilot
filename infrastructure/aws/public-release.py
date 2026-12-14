@@ -14,6 +14,7 @@ import tarfile
 import tempfile
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 ORIGIN = "https://getcloudpilot.in"
 CDN = "https://d2a6s42jlrl91n.cloudfront.net"
@@ -21,6 +22,7 @@ STATIC_BUCKET = "cloudpilot-prod-static-assets"
 PRIVATE_BUCKET = "cloudpilot-prod-build-artifacts"
 REGION = "ap-southeast-2"
 LANDING_FILES = {"index.html", "favicon.svg", "favicon.ico", "access.html", "landing-headers.conf"}
+RETIRED_NOTICE = "account access is currently restricted."
 MIME_TYPES = {
     ".js": "text/javascript", ".css": "text/css", ".woff": "font/woff",
     ".woff2": "font/woff2", ".ico": "image/x-icon", ".svg": "image/svg+xml",
@@ -45,6 +47,7 @@ class LandingDocument(HTMLParser):
         self.resources = set()
         self.hashes = set()
         self.inline_script = None
+        self.text = []
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -59,6 +62,8 @@ class LandingDocument(HTMLParser):
     def handle_data(self, data):
         if self.inline_script is not None:
             self.inline_script.append(data)
+        else:
+            self.text.append(data)
 
     def handle_endtag(self, tag):
         if tag == "script" and self.inline_script is not None:
@@ -99,6 +104,9 @@ def landing_policy(index, assets, release):
     prefix = f"{CDN}/assets/{release}/_next/static/"
     landing = LandingDocument()
     landing.feed(index)
+    require(all(RETIRED_NOTICE not in " ".join(text.casefold().split())
+                for text in (index, " ".join(landing.text))),
+            "Landing contains the retired account restriction notice")
     referenced = {url for url in landing.resources if url.startswith(prefix)}
     require(referenced and all(url.removeprefix(prefix) in assets for url in referenced),
             "Landing references missing versioned assets")
@@ -112,7 +120,22 @@ def landing_policy(index, assets, release):
     return f'add_header Content-Security-Policy "{policy}" always;'
 
 
-def verify(directory, release):
+def verify_live_homepage(index, policy):
+    homepage = f"{ORIGIN}/"
+    requests = (Request(homepage),
+                Request(f"{homepage}?landing-verification={uuid4().hex}", headers={"Cache-Control": "no-cache"}))
+    for request in requests:
+        with urlopen(request, timeout=15) as response:
+            require(response.status == 200 and response.geturl() == request.full_url,
+                    "Public homepage did not return the requested landing directly")
+            require(response.read(len(index) + 1) == index,
+                    "Live homepage HTML differs from the verified landing archive")
+            actual_policy = response.headers.get("Content-Security-Policy")
+            require(f'add_header Content-Security-Policy "{actual_policy}" always;' == policy,
+                    "Live homepage CSP does not match the verified landing archive")
+
+
+def verify(directory, release, *, live=False):
     marker = directory / "publication.json"
     content = json.loads(marker.read_text(encoding="utf-8"))
     require(content == publication(directory, release), "Publication content failed checksum verification")
@@ -122,11 +145,13 @@ def verify(directory, release):
         members = archive.getmembers()
         require(len(members) == len(LANDING_FILES) and {member.name for member in members} == LANDING_FILES
                 and all(member.isfile() for member in members), "Unexpected landing archive member")
-        index = archive.extractfile("index.html").read().decode("utf-8")
-        policy = landing_policy(index, dict(walk_static(directory / "static")), release)
+        index = archive.extractfile("index.html").read()
+        policy = landing_policy(index.decode("utf-8"), dict(walk_static(directory / "static")), release)
         headers = archive.extractfile("landing-headers.conf").read().decode("utf-8").splitlines()
         require([line for line in headers if "Content-Security-Policy" in line] == [policy],
                 "Landing CSP does not match the archived HTML")
+    if live:
+        verify_live_homepage(index, policy)
     return content
 
 
@@ -261,7 +286,7 @@ def publish(directory, release):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("prepare", "verify", "publish", "publish-operator"))
+    parser.add_argument("operation", choices=("prepare", "verify", "verify-live", "publish", "publish-operator"))
     parser.add_argument("release")
     parser.add_argument("directory", type=Path)
     parser.add_argument("--profile")
@@ -271,9 +296,12 @@ def main():
     directory = args.directory.resolve()
     if args.operation == "prepare":
         prepare(directory, args.release)
-    elif args.operation == "verify":
-        content = verify(directory, args.release)
-        print(f"Verified landing archive, CSP and {len(content['files']) - 1} versioned assets under {content['asset_prefix']}")
+    elif args.operation in ("verify", "verify-live"):
+        content = verify(directory, args.release, live=args.operation == "verify-live")
+        if args.operation == "verify-live":
+            print(f"Public homepage HTML and CSP match the verified landing for {args.release}")
+        else:
+            print(f"Verified landing archive, CSP and {len(content['files']) - 1} versioned assets under {content['asset_prefix']}")
     elif args.operation == "publish-operator":
         publish_operator(directory, args.release, args.profile, args.account)
     else:
