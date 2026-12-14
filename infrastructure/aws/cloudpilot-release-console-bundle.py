@@ -20,7 +20,6 @@ TOOLKIT = (
     "infrastructure/aws/cloudpilot-release-evidence.py",
     "infrastructure/aws/cloudpilot-release-migrate.py",
     "infrastructure/aws/cloudpilot-release-console-config.py",
-    "infrastructure/aws/cloudpilot-release-features.py",
     "infrastructure/aws/public-release.py",
     "infrastructure/nginx/cloudpilot-site.conf",
     "infrastructure/nginx/access-closed.conf",
@@ -33,6 +32,7 @@ TOOLKIT = (
     "infrastructure/aws/workload-security/cloudpilot-metadata-early.service",
     "infrastructure/aws/cloudpilot-release-console-bundle.py",
     "infrastructure/aws/ConsoleRelease.ps1",
+    "infrastructure/aws/cloudpilot-release-features.py",
 )
 PHASE6_TOOLKIT = (
     "infrastructure/aws/cloudpilot-alerts-activation.sh",
