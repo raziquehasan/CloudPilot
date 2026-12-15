@@ -354,6 +354,16 @@ BEGIN
     EXECUTE 'GRANT UPDATE (id) ON public.projects TO {roles}';
   END IF;
 END $$;
+-- API recovery/readiness probes read the migration ledger;
+-- both runtime roles require SELECT on it. The relation is
+-- created by the migration runner, so the grant is applied
+-- only when it already exists.
+DO $$
+BEGIN
+  IF to_regclass('public._prisma_migrations') IS NOT NULL THEN
+    EXECUTE 'GRANT SELECT ON public._prisma_migrations TO {roles}';
+  END IF;
+END $$;
 \\else
 DO $$ BEGIN RAISE EXCEPTION 'Unapproved database identity'; END $$;
 \\endif
