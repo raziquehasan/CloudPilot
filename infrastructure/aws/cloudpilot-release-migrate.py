@@ -417,7 +417,7 @@ SELECT CASE WHEN to_regclass('public.application_routes') IS NULL THEN 0 ELSE (
  -- production database missing the grant still fails closed.
  AND CASE WHEN to_regclass('public.projects') IS NULL THEN true
           ELSE has_column_privilege(role, 'public.projects', 'id', 'UPDATE')
-     END)) END;
+     END) END;
 """
     rows = postgres(target, LEDGER + SETTLED + (hosting_schema(target) if phase6 else "") + grants)
     suffix = 6 if phase6 else 4
