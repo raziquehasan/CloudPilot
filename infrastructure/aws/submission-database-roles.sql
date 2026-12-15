@@ -37,6 +37,17 @@ GRANT SELECT ON public.deployment_source_preparations, public.deployment_builds,
   public.alert_rules, public.alert_incidents, public.alert_events,
   public.alert_evaluation_states
 TO cloudpilot_api;
+-- Recovery and readiness probes verify applied migrations through
+-- _prisma_migrations; read-only access is required for those checks.
+-- The relation is created by the migration runner, so the grant is
+-- applied only when it already exists (rehearsal databases may
+-- legitimately predate it).
+DO $$
+BEGIN
+  IF to_regclass('public._prisma_migrations') IS NOT NULL THEN
+    EXECUTE 'GRANT SELECT ON public._prisma_migrations TO cloudpilot_api';
+  END IF;
+END $$;
 -- API reconciliation and cancellation settle existing work in these tables.
 GRANT UPDATE ON public.deployment_source_preparations, public.deployment_builds,
   public.deployment_runtime_instances, public.deployment_health_states, public.alert_incidents

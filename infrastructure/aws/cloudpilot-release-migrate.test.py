@@ -531,6 +531,9 @@ CREATE TABLE public._prisma_migrations (
   migration_name varchar(255) NOT NULL, logs text, rolled_back_at timestamptz,
   started_at timestamptz NOT NULL DEFAULT now(), applied_steps_count integer NOT NULL DEFAULT 0);
 UPDATE public.maintenance_admission SET epoch = 16 WHERE singleton;
+-- Mirror production: the migration ledger predates the roles
+-- bootstrap there, so both runtime roles can read it.
+GRANT SELECT ON public._prisma_migrations TO cloudpilot_api, cloudpilot_worker;
 """, database)
 
         # Mirror production: one rolled-back attempt succeeded by a finished row.

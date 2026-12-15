@@ -408,6 +408,9 @@ SELECT CASE WHEN to_regclass('public.application_routes') IS NULL THEN 0 ELSE (
  AND has_table_privilege(role, 'public.application_routes', 'SELECT')
  AND has_table_privilege(role, 'public.application_routes', 'INSERT')
  AND has_table_privilege(role, 'public.application_routes', 'UPDATE')
+ -- API recovery/readiness probes read the migration ledger;
+ -- both runtime roles require SELECT on it.
+ AND has_table_privilege(role, 'public._prisma_migrations', 'SELECT')
  -- Hosting settlement locks project rows via SELECT ... FOR UPDATE,
  -- which requires an UPDATE privilege; the worker role carries a
  -- column-level grant on the primary key (see
