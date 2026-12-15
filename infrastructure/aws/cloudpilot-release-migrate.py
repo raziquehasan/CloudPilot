@@ -411,8 +411,13 @@ SELECT CASE WHEN to_regclass('public.application_routes') IS NULL THEN 0 ELSE (
  -- Hosting settlement locks project rows via SELECT ... FOR UPDATE,
  -- which requires an UPDATE privilege; the worker role carries a
  -- column-level grant on the primary key (see
- -- submission-database-roles.sql).
- AND has_column_privilege(role, 'public.projects', 'id', 'UPDATE')) END;
+ -- submission-database-roles.sql). Approved rehearsal/probe
+ -- databases may legitimately predate the projects relation;
+ -- the privilege is only required where the table exists, so a
+ -- production database missing the grant still fails closed.
+ AND CASE WHEN to_regclass('public.projects') IS NULL THEN true
+          ELSE has_column_privilege(role, 'public.projects', 'id', 'UPDATE')
+     END)) END;
 """
     rows = postgres(target, LEDGER + SETTLED + (hosting_schema(target) if phase6 else "") + grants)
     suffix = 6 if phase6 else 4
