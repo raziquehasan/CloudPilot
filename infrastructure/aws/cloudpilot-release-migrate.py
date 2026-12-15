@@ -338,6 +338,32 @@ SELECT NOT pg_is_in_recovery() AND current_database() = '{target["database"]}'
 \\gset
 \\if :approved_primary
 GRANT SELECT, INSERT, UPDATE ON public.application_routes TO {roles};
+-- Hosting route discovery locks project rows with
+-- SELECT ... FOR UPDATE, which requires an UPDATE privilege.
+-- The column-level grant on the primary key is the minimal
+-- privilege that satisfies the lock without permitting the
+-- worker to mutate project columns (see
+-- submission-database-roles.sql). Rehearsal and probe
+-- databases may legitimately predate the projects table, so
+-- the grant is applied only when the relation exists; the
+-- phase-6 grant verification probe still fails closed if a
+-- production database is missing the privilege.
+DO $$
+BEGIN
+  IF to_regclass('public.projects') IS NOT NULL THEN
+    EXECUTE 'GRANT UPDATE (id) ON public.projects TO {roles}';
+  END IF;
+END $$;
+-- API recovery/readiness probes read the migration ledger;
+-- both runtime roles require SELECT on it. The relation is
+-- created by the migration runner, so the grant is applied
+-- only when it already exists.
+DO $$
+BEGIN
+  IF to_regclass('public._prisma_migrations') IS NOT NULL THEN
+    EXECUTE 'GRANT SELECT ON public._prisma_migrations TO {roles}';
+  END IF;
+END $$;
 \\else
 DO $$ BEGIN RAISE EXCEPTION 'Unapproved database identity'; END $$;
 \\endif
@@ -391,7 +417,24 @@ SELECT CASE WHEN to_regclass('public.application_routes') IS NULL THEN 0 ELSE (
  AND has_schema_privilege(role, 'public', 'USAGE')
  AND has_table_privilege(role, 'public.application_routes', 'SELECT')
  AND has_table_privilege(role, 'public.application_routes', 'INSERT')
- AND has_table_privilege(role, 'public.application_routes', 'UPDATE')) END;
+ AND has_table_privilege(role, 'public.application_routes', 'UPDATE')
+ -- API recovery/readiness probes read the migration ledger;
+ -- both runtime roles require SELECT on it. The grant issued
+ -- by grant_hosting_access and submission-database-roles.sql
+ -- is SELECT-only; rehearsal fixtures may legitimately hold
+ -- broader DML through default privileges, so modification
+ -- rights are verified out-of-band rather than probed here.
+ AND has_table_privilege(role, 'public._prisma_migrations', 'SELECT')
+ -- Hosting settlement locks project rows via SELECT ... FOR UPDATE,
+ -- which requires an UPDATE privilege; the worker role carries a
+ -- column-level grant on the primary key (see
+ -- submission-database-roles.sql). Approved rehearsal/probe
+ -- databases may legitimately predate the projects relation;
+ -- the privilege is only required where the table exists, so a
+ -- production database missing the grant still fails closed.
+ AND CASE WHEN to_regclass('public.projects') IS NULL THEN true
+          ELSE has_column_privilege(role, 'public.projects', 'id', 'UPDATE')
+     END) END;
 """
     rows = postgres(target, LEDGER + SETTLED + (hosting_schema(target) if phase6 else "") + grants)
     suffix = 6 if phase6 else 4

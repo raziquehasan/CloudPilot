@@ -25,7 +25,7 @@ const verificationIntervalMs = 60_000;
  * Messages and stacks may contain infrastructure details
  * and are never forwarded to user-visible logs.
  */
-function sanitizedRouteError(error: unknown) {
+export function sanitizedRouteError(error: unknown) {
   const name = error instanceof Error ? error.name : "UnknownError";
   const code = (error as { code?: unknown })?.code;
   const meta = (error as { meta?: unknown })?.meta;

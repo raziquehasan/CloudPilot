@@ -1,7 +1,36 @@
 import { request } from "node:http";
-import { buildOwnershipLabels } from "@cloudpilot/queue";
 import { Redis } from "ioredis";
 import pg from "pg";
+
+// Wire contract mirrored from @cloudpilot/queue runtimeOwnershipLabels /
+// buildOwnershipLabels. Duplicated so this collector stays dependency-light
+// enough to bundle for the isolated execution host; the label strings are
+// persisted on managed containers and must not drift.
+export const ownershipLabelKeys = Object.freeze({
+  managed: "cloudpilot.managed",
+  workspace: "cloudpilot.workspaceId",
+  project: "cloudpilot.projectId",
+  deployment: "cloudpilot.deploymentId",
+  runtimeInstance: "cloudpilot.runtimeInstanceId",
+  attempt: "cloudpilot.attempt",
+  imageId: "cloudpilot.image-id",
+  backend: "cloudpilot.backend",
+});
+
+const UUID_PATTERN = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const containerNameFor = ({ projectId, deploymentId, attempt }) =>
+  `/cloudpilot-${projectId}-${deploymentId}-${attempt}`;
+
+export function ownershipLabelsFor({ workspaceId, projectId, deploymentId, runtimeInstanceId, attempt }) {
+  return {
+    [ownershipLabelKeys.managed]: "true",
+    [ownershipLabelKeys.workspace]: workspaceId,
+    [ownershipLabelKeys.project]: projectId,
+    [ownershipLabelKeys.deployment]: deploymentId,
+    [ownershipLabelKeys.runtimeInstance]: runtimeInstanceId,
+    [ownershipLabelKeys.attempt]: String(attempt),
+  };
+}
 
 export const containerMetricTypes = {
   present: "gauge", running: "gauge", start_timestamp_seconds: "gauge", uptime_seconds: "gauge",
@@ -50,17 +79,16 @@ export function validateInventory(rows) {
     ids.add(containerId);
     return {
       slot: String(slot), containerId, imageId, workspaceId, projectId, deploymentId, runtimeInstanceId, attempt,
-      name: `/cloudpilot-${projectId}-${deploymentId}-${attempt}`,
-      labels: buildOwnershipLabels({ workspaceId, projectId, deploymentId, runtimeInstanceId, attempt }),
+      name: containerNameFor({ projectId, deploymentId, attempt }),
+      labels: ownershipLabelsFor({ workspaceId, projectId, deploymentId, runtimeInstanceId, attempt }),
     };
   });
 }
 
 // Only fixed GETs to the existing local engine. No caller supplies a path or method.
-export function dockerRead(containerId, stats, signal) {
-  if (!/^[a-f0-9]{64}$/.test(containerId)) throw Error("Invalid Docker identity");
+export function dockerApi(path, signal, limit = 2 * 1024 * 1024) {
+  if (!path.startsWith("/v1.51/")) throw Error("Invalid Docker API path");
   const socketPath = process.platform === "win32" ? "//./pipe/dockerDesktopLinuxEngine" : "/var/run/docker.sock";
-  const path = `/v1.51/containers/${containerId}/${stats ? "stats?stream=false&one-shot=true" : "json"}`;
   return new Promise((resolve, reject) => {
     const req = request({ method: "GET", socketPath, path, signal, agent: false }, (res) => {
       res.on("error", reject);
@@ -70,7 +98,7 @@ export function dockerRead(containerId, stats, signal) {
       let size = 0;
       res.on("data", (chunk) => {
         size += chunk.length;
-        if (size > 2 * 1024 * 1024) { req.destroy(Error("Docker response too large")); return; }
+        if (size > limit) { req.destroy(Error("Docker response too large")); return; }
         chunks.push(chunk);
       });
       res.on("end", () => {
@@ -80,6 +108,23 @@ export function dockerRead(containerId, stats, signal) {
     req.on("error", reject);
     req.end();
   });
+}
+
+// Only fixed GETs to the existing local engine. No caller supplies a path or method.
+export function dockerRead(containerId, stats, signal) {
+  if (!/^[a-f0-9]{64}$/.test(containerId)) throw Error("Invalid Docker identity");
+  const path = `/v1.51/containers/${containerId}/${stats ? "stats?stream=false&one-shot=true" : "json"}`;
+  return dockerApi(path, signal);
+}
+
+// Lists containers carrying the managed label. Returns full container IDs.
+export function dockerListManaged(signal) {
+  const filters = encodeURIComponent(JSON.stringify({ label: ["cloudpilot.managed=true"] }));
+  return dockerApi(`/v1.51/containers/json?all=1&filters=${filters}`, signal, 4 * 1024 * 1024)
+    .then((rows) => {
+      if (!Array.isArray(rows)) throw Error("Invalid Docker inventory response");
+      return rows.map((row) => row?.Id).filter((id) => typeof id === "string" && /^[a-f0-9]{64}$/.test(id));
+    });
 }
 
 function sumNetwork(networks, field) {
@@ -95,9 +140,11 @@ export function matchesDockerIdentity(info, target) {
 }
 
 export function createDockerCollector(inventory, { read = dockerRead, deadlineMs = 4_000 } = {}) {
+  const resolve = typeof inventory === "function" ? inventory : async () => inventory;
   let previous = new Map();
   return async () => {
     const signal = AbortSignal.timeout(deadlineMs);
+    const targets = await resolve();
     const next = new Map();
     async function collect(target) {
       const { slot, containerId } = target;
@@ -138,8 +185,8 @@ export function createDockerCollector(inventory, { read = dockerRead, deadlineMs
     }
     const rows = [];
     try {
-      for (let i = 0; i < inventory.length; i += 2) {
-        const batch = await Promise.allSettled(inventory.slice(i, i + 2).map(collect));
+      for (let i = 0; i < targets.length; i += 2) {
+        const batch = await Promise.allSettled(targets.slice(i, i + 2).map(collect));
         for (const result of batch) {
           if (result.status === "rejected") throw result.reason;
           rows.push(result.value);

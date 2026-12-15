@@ -5,19 +5,19 @@ import { workerEnv } from "../config/env.js";
 import { workerLogger } from "../config/logger.js";
 import { startHealthMonitor } from "./health-monitor.js";
 import type { HealthInspector } from "./probe-runtime.js";
-import { healthPersistenceReady, runRuntimeHealthCheck } from "./runtime-health.js";
+import { healthPersistenceReady, runRuntimeHealthCheck, syncRuntimeHealthAfterStart } from "./runtime-health.js";
 import { discoverAutoRecoveryCandidates, evaluateCandidateRows } from "./auto-recovery-candidates.js";
 import { publishRecoveryJob, reconcileUnpublishedAutoRecoveries, type RecoveryJobQueue } from "./auto-recovery-publisher.js";
-import { healthMonitoringExecutorAllowed, healthProbeBindHosts } from "../runtime/execution-target.js";
+import { healthMonitoringExecutorAllowed, healthProbeBindHosts, isIsolatedRuntimeExecutor } from "../runtime/execution-target.js";
 
 export async function discoverDueHealthChecks(limit: number, deploymentId?: string): Promise<HealthScope[]> {
   if (!Number.isInteger(limit) || limit < 1 || limit > 128) throw new RangeError("Invalid health batch size");
-  // Trusted-local pilots keep the static repository
-  // allowlist. Verified isolated executors probe every
+  // The static repository allowlist applies only to the
+  // trusted-local pilot. Isolated executors probe every
   // platform-managed runtime bound to the configured
-  // execution host instead; the bind-host filter below
-  // already restricts discovery to that host.
-  const trustedLocal = workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY;
+  // execution host; the bind-host filter below already
+  // restricts discovery to that host.
+  const trustedLocal = workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY && !isIsolatedRuntimeExecutor();
   const repositories = workerEnv.BUILD_TRUSTED_REPOSITORIES.map((name) => name.trim().toLowerCase());
   if (!healthMonitoringExecutorAllowed() || (trustedLocal && repositories.length === 0)) return [];
   const repositoryFilter = trustedLocal
@@ -60,6 +60,64 @@ export async function discoverDueHealthChecks(limit: number, deploymentId?: stri
   `;
 }
 
+export interface MissingHealthStateRow {
+  workspaceId: string;
+  projectId: string;
+  deploymentId: string;
+  runtimeInstanceId: string;
+  readyAt: Date;
+}
+
+/**
+ * Runtimes that reached RUNNING while health persistence was
+ * unavailable (backend probe failure, restart window, schema
+ * not yet ready) never received a health state, and due-check
+ * discovery only reads existing states — without this pass
+ * they would remain unmonitored until the next deployment.
+ * Eligibility mirrors discoverDueHealthChecks; initialization
+ * itself re-verifies runtime identity and inspects the
+ * container before writing any state.
+ */
+export async function discoverRuntimesMissingHealthState(
+  limit: number, deploymentId?: string,
+): Promise<MissingHealthStateRow[]> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 128) throw new RangeError("Invalid health batch size");
+  const trustedLocal = workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY && !isIsolatedRuntimeExecutor();
+  const repositories = workerEnv.BUILD_TRUSTED_REPOSITORIES.map((name) => name.trim().toLowerCase());
+  if (!healthMonitoringExecutorAllowed() || (trustedLocal && repositories.length === 0)) return [];
+  const repositoryFilter = trustedLocal
+    ? Prisma.sql`AND lower(repo."fullName") IN (${Prisma.join(repositories)})`
+    : Prisma.empty;
+  const deploymentFilter = deploymentId ? Prisma.sql`AND r."deploymentId" = ${deploymentId}::uuid` : Prisma.empty;
+  const bindHosts = Prisma.join(healthProbeBindHosts());
+  return prisma.$queryRaw<MissingHealthStateRow[]>`
+    SELECT r."workspaceId", r."projectId", r."deploymentId", r.id AS "runtimeInstanceId", r."readyAt"
+    FROM "deployment_runtime_instances" r
+    JOIN "deployments" d ON (d."workspaceId", d."projectId", d.id) =
+      (r."workspaceId", r."projectId", r."deploymentId")
+    JOIN "repositories" repo ON (repo."workspaceId", repo."projectId") = (r."workspaceId", r."projectId")
+    WHERE r.status = 'RUNNING' AND d.status = 'RUNNING' AND r."readyAt" IS NOT NULL
+      AND r."containerId" ~ '^[0-9a-f]{64}$' AND r."imageId" ~ '^sha256:[0-9a-f]{64}$'
+      AND r."hostBindingAddress" IN (${bindHosts}) AND r."hostPort" BETWEEN 1 AND 65535
+      ${repositoryFilter}
+      ${deploymentFilter}
+      AND NOT EXISTS (
+        SELECT 1 FROM "deployment_health_states" h
+        WHERE (h."workspaceId", h."projectId", h."deploymentId", h."runtimeInstanceId") =
+          (r."workspaceId", r."projectId", r."deploymentId", r.id)
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM "deployment_runtime_instances" newer
+        WHERE (newer."workspaceId", newer."projectId", newer."deploymentId") =
+          (r."workspaceId", r."projectId", r."deploymentId")
+          AND newer."runtimeAttempt" > r."runtimeAttempt" AND newer.status = 'RUNNING'
+          AND newer."readyAt" IS NOT NULL
+      )
+    ORDER BY r."readyAt", r."workspaceId", r."projectId", r."deploymentId", r.id
+    LIMIT ${limit}::integer
+  `;
+}
+
 export async function pruneHealthHistory(limit = 500): Promise<number> {
   if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new RangeError("Invalid health retention batch size");
   return prisma.$executeRaw`
@@ -76,6 +134,11 @@ export function startDeploymentHealthMonitor(inspect: HealthInspector, signal: A
   const ownerId = randomUUID();
   let reconciliationCursor: string | null = null;
   let nextReconciliationAt = 0;
+  let nextMissingStateAt = 0;
+  // Runtimes that can never initialize (failed verification)
+  // are retried on a bounded cadence instead of every pass.
+  const missingStateAttempts = new Map<string, number>();
+  const missingStateRetryMs = 5 * 60_000;
   return startHealthMonitor({
     enabled: workerEnv.HEALTH_MONITORING_ENABLED && workerEnv.HEALTH_PERSISTENCE_ENABLED &&
       workerEnv.RUNTIME_ENABLED && healthMonitoringExecutorAllowed(),
@@ -86,15 +149,49 @@ export function startDeploymentHealthMonitor(inspect: HealthInspector, signal: A
     discover: (limit) => discoverDueHealthChecks(limit, deploymentId),
     ...(deploymentId ? {} : { retain: pruneHealthHistory }),
     async maintenance() {
-      if (performance.now() < nextReconciliationAt) return;
-      nextReconciliationAt = performance.now() + 5_000;
-      const result = await reconcileUnpublishedAutoRecoveries(recoveryQueue ?? null, workerEnv.HEALTH_MONITORING_BATCH_SIZE, {
-        ...(deploymentId ? { deploymentId } : {}),
-        ...(reconciliationCursor ? { afterId: reconciliationCursor } : {}),
-        signal,
-      });
-      reconciliationCursor = result.nextCursor;
-      if (result.checked || result.repaired) workerLogger.info({ ownerId, ...result }, "Automatic recovery reconciliation");
+      const now = performance.now();
+      if (now >= nextReconciliationAt) {
+        nextReconciliationAt = now + 5_000;
+        const result = await reconcileUnpublishedAutoRecoveries(recoveryQueue ?? null, workerEnv.HEALTH_MONITORING_BATCH_SIZE, {
+          ...(deploymentId ? { deploymentId } : {}),
+          ...(reconciliationCursor ? { afterId: reconciliationCursor } : {}),
+          signal,
+        });
+        reconciliationCursor = result.nextCursor;
+        if (result.checked || result.repaired) workerLogger.info({ ownerId, ...result }, "Automatic recovery reconciliation");
+      }
+      if (now >= nextMissingStateAt) {
+        nextMissingStateAt = now + 30_000;
+        try {
+          const missing = await discoverRuntimesMissingHealthState(workerEnv.HEALTH_MONITORING_BATCH_SIZE, deploymentId);
+          for (const row of missing) {
+            if (signal.aborted) break;
+            // performance.now() is relative to process start, so an
+            // absent entry must be treated as never-attempted — a
+            // ?? 0 default would suppress initialization for the first
+            // retry window after every worker restart.
+            const lastAttempt = missingStateAttempts.get(row.runtimeInstanceId);
+            if (lastAttempt !== undefined && now - lastAttempt < missingStateRetryMs) continue;
+            missingStateAttempts.set(row.runtimeInstanceId, now);
+            try {
+              await syncRuntimeHealthAfterStart({
+                workspaceId: row.workspaceId, projectId: row.projectId,
+                deploymentId: row.deploymentId, runtimeInstanceId: row.runtimeInstanceId,
+              }, row.readyAt, inspect, signal);
+            } catch {
+              // A single runtime's inspection failure must not stall the pass.
+            }
+          }
+          for (const [id, at] of missingStateAttempts) {
+            if (now - at > 60 * 60_000) missingStateAttempts.delete(id);
+          }
+          if (missing.length > 0) {
+            workerLogger.info({ ownerId, missingHealthStates: missing.length }, "Runtime health state reconciliation");
+          }
+        } catch {
+          workerLogger.warn({ ownerId }, "Runtime health state discovery failed");
+        }
+      }
     },
     async afterBatch() {
       // Automatic recovery is disabled by default; skip discovery and

@@ -356,6 +356,32 @@ viability**, not production isolation.
   are separate acceptance requirements. Until
   `VERIFIED_ARTIFACT_IMPORT_ENABLED=true` and the
   toolchain is verified, builds fail closed.
+- **gVisor rootfs overlay must be disabled for BuildKit.**
+  `runsc --overlay2` defaults to `root:self`, which keeps
+  all container rootfs writes in a sandbox-local tmpfs
+  overlay that is destroyed with the container and never
+  reaches the host snapshot directory. BuildKit's native
+  snapshotter requires `RUN`-step writes to propagate so
+  the next step and the exported image observe them;
+  with the default, `npm ci` appears to succeed but
+  `node_modules` is empty in the following step
+  (`vite: not found`). The daemon's
+  `[worker.oci].binary` must therefore point to a wrapper
+  that execs `runsc --overlay2=none "$@"` (deployed as
+  `/opt/cloudpilot-secure-builder/patched-runtime-20261207/runsc-buildkit-wrapper.sh`).
+- **Boot-order and CNI namespace health.** The backend
+  container bind-mounts the daemon socket file; Docker
+  auto-creates missing bind sources as directories, so
+  `cloudpilot-execution-backend-sealed.service` carries an
+  `ExecStartPre` that waits for a real socket before
+  `docker start`, and `cloudpilot-buildkit-patched.service`
+  carries an `ExecStartPre` that removes a stale socket
+  directory. `cloudpilot-buildkit-health.timer` (every
+  30 s) additionally verifies the socket and that every
+  pooled CNI namespace older than 60 s has an IPv4
+  address on `eth0`; a namespace left half-configured by
+  an interrupted CNI `ADD` is poisoned (the netpool reuses
+  it for all builds) and triggers a daemon restart.
 - **Tag binding (canonical):** `verify-image-archive.py`
   validates the reference grammar, computes the canonical
   docker.io normalization (single-component →

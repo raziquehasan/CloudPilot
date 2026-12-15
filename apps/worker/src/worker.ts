@@ -70,7 +70,7 @@ import { startAlertScheduler, type AlertSchedulerHandle } from "./alerting/runti
 import type { AlertLogger } from "./alerting/observability.js";
 import { readHostingConfig, prisma } from "@cloudpilot/database";
 import { startHostingGateway } from "./hosting/gateway.js";
-import { reconcileHosting } from "./hosting/controller.js";
+import { classifyHostingFailure, reconcileHosting, sanitizedRouteError } from "./hosting/controller.js";
 import { observeMaintenanceState } from "./maintenance/maintenance-state.js";
 import { probeQueueWriteAccess } from "./maintenance/redis-probe.js";
 import {
@@ -2154,8 +2154,13 @@ async function activateWorkers(): Promise<void> {
         while (!signal.aborted) {
           try {
             await reconcileHosting(hostingConfig, hostExecutor, signal);
-          } catch {
-            if (!signal.aborted) workerLogger.warn("Application hosting reconciliation did not complete");
+          } catch (error) {
+            if (!signal.aborted) {
+              workerLogger.warn(
+                { ...sanitizedRouteError(error), category: classifyHostingFailure(error) },
+                "Application hosting reconciliation did not complete",
+              );
+            }
           }
           await delay(5_000, undefined, { signal }).catch(() => {});
         }

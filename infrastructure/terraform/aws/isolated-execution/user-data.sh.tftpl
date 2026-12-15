@@ -32,6 +32,15 @@ net.ipv4.ip_forward = 1
 EOF
 sysctl --system
 
+# --- Isolated build infrastructure ---
+# The pinned BuildKit/gVisor/CNI stack is version-controlled
+# in infrastructure/isolated-backend/ and applied by the
+# signed release process via install.sh (idempotent). Fresh
+# hosts receive it on first release activation; user-data
+# intentionally does not embed it so there is exactly one
+# configuration source. See infrastructure/isolated-backend/README.md.
+apt-get install -y curl ca-certificates
+
 # The backend listens on ${backend_port}; TLS is
 # terminated by the control-plane ingress / load balancer.
 echo "CloudPilot isolated backend host provisioned."

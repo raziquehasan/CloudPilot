@@ -1,0 +1,33 @@
+# CloudPilot patched BuildKit daemon configuration.
+# Rendered verbatim to /etc/cloudpilot/buildkitd.toml by
+# install.sh. Do not embed secrets here.
+
+[grpc]
+  address = ["unix:///run/cloudpilot-buildkit-patched/buildkitd.sock"]
+
+[worker.oci]
+  # gVisor with rootfs overlay disabled — see
+  # runsc-buildkit-wrapper.sh for why --overlay2=none is
+  # required for BuildKit snapshot propagation.
+  binary = "/opt/cloudpilot-secure-builder/runsc-buildkit-wrapper.sh"
+  # Rootless worker keeps build containers off the host
+  # user namespace where the daemon permits it; the
+  # production backend runs the worker as root inside its
+  # own container with userns-remap handled by runsc.
+  workerRootless = false
+
+  # CNI network for build containers. The pool is pinned
+  # to a single namespace: parallel CNI ADD/DEL against a
+  # shared pool raced during daemon startup and left
+  # half-configured namespaces that poisoned every build.
+  cni = true
+  cniConfigPath = "/etc/cloudpilot/cni"
+  cniPoolSize = 1
+
+  # BuildKit parallelism compatible with a single CNI
+  # namespace: workers > pool size would queue on CNI ADD
+  # anyway and only widen the race window.
+  maxParallelism = 2
+
+[worker.containerd]
+  enabled = false

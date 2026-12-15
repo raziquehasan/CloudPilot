@@ -7,10 +7,14 @@ import {
   healthPersistenceReady, retireRuntimeHealth, runRuntimeHealthCheck, syncRuntimeHealthAfterStart,
 } from "../src/health/runtime-health.js";
 import type { HealthInspector } from "../src/health/probe-runtime.js";
-import { discoverDueHealthChecks, pruneHealthHistory } from "../src/health/health-monitor-runtime.js";
+import { discoverDueHealthChecks, discoverRuntimesMissingHealthState, pruneHealthHistory } from "../src/health/health-monitor-runtime.js";
 
 const enabled = process.env.HEALTH_PERSISTENCE_ENABLED === "true" &&
   /^\/cloudpilot_health_test(?:_[a-z0-9]+)?$/.test(new URL(process.env.DATABASE_URL ?? "http://localhost").pathname);
+
+test.after(async () => {
+  await disconnectDatabase();
+});
 
 test("scoped runtime health records one check, rejecting obsolete generations, expired leases and interruptions", {
   skip: !enabled,
@@ -150,6 +154,69 @@ test("scoped runtime health records one check, rejecting obsolete generations, e
     await prisma.workspace.delete({ where: { id: workspace.id } });
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    await disconnectDatabase();
+  }
+});
+
+// Trusted-local regression: repositories outside
+// BUILD_TRUSTED_REPOSITORIES must stay excluded from both
+// due-check and missing-state discovery, and must never
+// receive a health state. The isolated executor is covered
+// by health-monitor-isolated.integration.test.ts.
+test("trusted-local executor excludes repositories outside the allowlist", {
+  skip: !enabled,
+}, async () => {
+  const workspace = await prisma.workspace.create({ data: { name: "Health test", slug: `health-${randomUUID()}` } });
+  try {
+    const project = await prisma.project.create({ data: { workspaceId: workspace.id, name: "Health test", slug: "unlisted" } });
+    await prisma.repository.create({
+      data: {
+        workspaceId: workspace.id, projectId: project.id, provider: "github", externalId: randomUUID(),
+        name: "unlisted", fullName: "example/not-allowlisted",
+      },
+    });
+    const deployment = await prisma.deployment.create({
+      data: {
+        workspaceId: workspace.id, projectId: project.id, environment: "DEVELOPMENT",
+        triggerSource: "MANUAL", status: "RUNNING",
+      },
+    });
+    const build = await prisma.deploymentBuild.create({
+      data: {
+        workspaceId: workspace.id, projectId: project.id, deploymentId: deployment.id,
+        sourcePreparationId: randomUUID(), resolvedCommitSha: "e".repeat(40),
+      },
+    });
+    const readyAt = new Date();
+    const runtime = await prisma.deploymentRuntimeInstance.create({
+      data: {
+        workspaceId: workspace.id, projectId: project.id, deploymentId: deployment.id,
+        buildId: build.id, status: "RUNNING", readyAt,
+        containerId: "1".repeat(64), imageId: `sha256:${"2".repeat(64)}`,
+        hostPort: 31_337, hostBindingAddress: "127.0.0.1", containerPort: 3000,
+      },
+    });
+    const identity = {
+      workspaceId: workspace.id, projectId: project.id,
+      deploymentId: deployment.id, runtimeInstanceId: runtime.id,
+    };
+
+    const missing = await discoverRuntimesMissingHealthState(8, deployment.id);
+    assert.equal(missing.some((row) => row.runtimeInstanceId === runtime.id), false);
+    assert.deepEqual(await discoverDueHealthChecks(8, deployment.id), []);
+
+    // Initialization itself must refuse to write state for
+    // an unlisted repository in trusted-local mode.
+    const inspect: HealthInspector = async () => ({
+      ownershipVerified: true,
+      inspection: {
+        exists: true, running: true, containerId: "1".repeat(64),
+        imageId: `sha256:${"2".repeat(64)}`, state: "running", restartCount: 0,
+        exitCode: null, startedAt: readyAt.toISOString(), hostPort: 31_337,
+      },
+    });
+    await syncRuntimeHealthAfterStart(identity, readyAt, inspect);
+    assert.equal(await prisma.deploymentHealthState.count({ where: identity }), 0);
+  } finally {
+    await prisma.workspace.delete({ where: { id: workspace.id } });
   }
 });

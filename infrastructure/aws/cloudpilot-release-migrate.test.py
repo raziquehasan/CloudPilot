@@ -348,6 +348,12 @@ class LiveProbeTests(unittest.TestCase):
 
         sql(f"CREATE ROLE {role} LOGIN PASSWORD 'fixture-probe-only';")
         self.addCleanup(sql, f"DROP ROLE {role};")
+        # Mirror production: the migration executor is distinct from
+        # the runtime roles, which hold read-only ledger access only.
+        api_role = f"{role}_api"
+        worker_role = f"{role}_worker"
+        sql(f"CREATE ROLE {api_role} NOLOGIN; CREATE ROLE {worker_role} NOLOGIN;")
+        self.addCleanup(sql, f"DROP ROLE {api_role}; DROP ROLE {worker_role};")
         sql(f"CREATE DATABASE {database};")
         self.addCleanup(sql, f"DROP DATABASE {database};")
         sql(f"""
@@ -368,6 +374,7 @@ GRANT USAGE, CREATE ON SCHEMA public TO {role};
 GRANT INSERT, UPDATE ON public._prisma_migrations TO {role};
 GRANT REFERENCES ON public.deployment_runtime_instances TO {role};
 GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {role};
+GRANT USAGE ON SCHEMA public TO {api_role}, {worker_role};
 """, database)
         oid, system_id = sql(
             "SELECT oid, (SELECT system_identifier FROM pg_control_system()) FROM pg_database WHERE datname=current_database();",
@@ -384,7 +391,7 @@ GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {role};
             config = Path(directory) / "migration.json"
             config.write_text(json.dumps(dict(port=port, database=database, user=role, password="fixture-probe-only",
                                               database_oid=int(oid), system_identifier=int(system_id), os_user="nobody",
-                                              admission_epoch=7, api_db_role=role, worker_db_role=role)))
+                                              admission_epoch=7, api_db_role=api_role, worker_db_role=worker_role)))
             config.chmod(0o600)
             insert(expected[:-1])
             with self.assertRaisesRegex(migrate.Refusal, "does-not-own-github-installations"):
@@ -531,6 +538,9 @@ CREATE TABLE public._prisma_migrations (
   migration_name varchar(255) NOT NULL, logs text, rolled_back_at timestamptz,
   started_at timestamptz NOT NULL DEFAULT now(), applied_steps_count integer NOT NULL DEFAULT 0);
 UPDATE public.maintenance_admission SET epoch = 16 WHERE singleton;
+-- Mirror production: the migration ledger predates the roles
+-- bootstrap there, so both runtime roles can read it.
+GRANT SELECT ON public._prisma_migrations TO cloudpilot_api, cloudpilot_worker;
 """, database)
 
         # Mirror production: one rolled-back attempt succeeded by a finished row.
@@ -625,6 +635,52 @@ ALTER TABLE public.github_installations OWNER TO {executor};
                 result = sql(statement, database, "cloudpilot_api", "fixture-app", check=False)
                 self.assertNotEqual(result.returncode, 0, statement)
             migrate.run("closed", ROOT, config, True)
+
+    def test_grant_hosting_access_tolerates_rehearsal_state_without_projects(self):
+        """Rehearsal/probe databases may hold application_routes
+        before the projects relation exists. grant_hosting_access
+        must skip the projects column grant in that state instead
+        of erroring, while still granting application_routes."""
+        port = int(os.environ["FIXTURE_POSTGRES_PORT"])
+        suffix = uuid4().hex[:8]
+        database = f"cloudpilot_probe_{suffix}"
+        env = dict(migrate.ENV, PGHOST="127.0.0.1", PGPORT=str(port), PGUSER="postgres",
+                   PGPASSWORD="fixture-admin")
+
+        def sql(statement, db="fixture", check=True):
+            return subprocess.run(
+                ["/usr/bin/psql", "-XwqAt", "-F", "|", "-v", "ON_ERROR_STOP=1"],
+                env=dict(env, PGDATABASE=db),
+                input=statement, text=True, capture_output=True, timeout=60, check=check)
+
+        sql(f"CREATE DATABASE {database};")
+        self.addCleanup(sql, f"DROP DATABASE {database};", "fixture", check=False)
+        # Rehearsal state: hosting route table present, projects absent.
+        sql("""
+CREATE TABLE public.application_routes (id uuid PRIMARY KEY);
+CREATE ROLE cloudpilot_api_probe NOLOGIN;
+CREATE ROLE cloudpilot_worker_probe NOLOGIN;
+""", database)
+        self.addCleanup(sql, "DROP ROLE IF EXISTS cloudpilot_api_probe;", check=False)
+        self.addCleanup(sql, "DROP ROLE IF EXISTS cloudpilot_worker_probe;", check=False)
+        oid, system_id = sql(
+            "SELECT oid, (SELECT system_identifier FROM pg_control_system()) "
+            "FROM pg_database WHERE datname=current_database();", database
+        ).stdout.strip().split("|")
+        target = {"port": port, "database": database, "user": "postgres",
+                  "password": "fixture-admin", "database_oid": int(oid),
+                  "system_identifier": int(system_id), "os_user": "nobody",
+                  "admission_epoch": 0, "api_db_role": "cloudpilot_api_probe",
+                  "worker_db_role": "cloudpilot_worker_probe"}
+        migrate.grant_hosting_access(target)
+        privileges = sql(
+            "SELECT has_table_privilege('cloudpilot_worker_probe', "
+            "'public.application_routes', 'UPDATE');", database).stdout.strip()
+        self.assertEqual(privileges, "t")
+        # projects is still absent — the grant was skipped,
+        # not silently applied to a missing relation.
+        self.assertEqual(sql(
+            "SELECT to_regclass('public.projects');", database).stdout.strip(), "")
 
 
 if __name__ == "__main__":

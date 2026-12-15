@@ -1,0 +1,18 @@
+{
+  "cniVersion": "1.0.0",
+  "name": "cloudpilot-buildkit",
+  "plugins": [
+    {
+      "type": "bridge",
+      "bridge": "buildkit0",
+      "isGateway": true,
+      "ipMasq": true,
+      "hairpinMode": true,
+      "ipam": {
+        "type": "host-local",
+        "subnet": "172.31.250.0/24",
+        "routes": [{ "dst": "0.0.0.0/0" }]
+      }
+    }
+  ]
+}

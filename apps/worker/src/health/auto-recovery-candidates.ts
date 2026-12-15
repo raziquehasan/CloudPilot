@@ -14,7 +14,7 @@ import { inspectAutomaticRecoveryCircuit, Prisma, prisma, recoveryPolicy } from 
 import { workerEnv } from "../config/env.js";
 import { healthDefaults } from "./health-state.js";
 import { evaluateAutoRecovery, type AutoRecoveryDecision } from "./auto-recovery-policy.js";
-import { healthProbeBindHosts, recoveryExecutorAllowed } from "../runtime/execution-target.js";
+import { healthProbeBindHosts, isIsolatedRuntimeExecutor, recoveryExecutorAllowed } from "../runtime/execution-target.js";
 
 type CircuitSnapshot = Awaited<ReturnType<typeof inspectAutomaticRecoveryCircuit>>;
 
@@ -151,7 +151,7 @@ export async function discoverAutoRecoveryCandidates(limit: number, deploymentId
   if (!Number.isInteger(limit) || limit < 1 || limit > 128) {
     throw new RangeError("Invalid candidate batch size");
   }
-  const trustedLocal = workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY;
+  const trustedLocal = workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY && !isIsolatedRuntimeExecutor();
   const repositories = workerEnv.BUILD_TRUSTED_REPOSITORIES.map((name) => name.trim().toLowerCase());
   if (!recoveryExecutorAllowed() || (trustedLocal && repositories.length === 0)) return [];
   // Trusted-local pilots keep the static repository allowlist.

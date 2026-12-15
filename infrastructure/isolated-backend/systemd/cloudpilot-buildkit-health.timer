@@ -1,0 +1,10 @@
+[Unit]
+Description=CloudPilot BuildKit health watchdog timer
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

@@ -37,6 +37,18 @@ GRANT SELECT ON public.deployment_source_preparations, public.deployment_builds,
   public.alert_rules, public.alert_incidents, public.alert_events,
   public.alert_evaluation_states
 TO cloudpilot_api;
+-- Recovery and readiness probes verify applied migrations through
+-- _prisma_migrations; read-only access is required for those checks
+-- in both the API and the worker. The relation is created by the
+-- migration runner, so the grant is applied only when it already
+-- exists (rehearsal databases may legitimately predate it). SELECT
+-- only: neither runtime role may modify the migration ledger.
+DO $$
+BEGIN
+  IF to_regclass('public._prisma_migrations') IS NOT NULL THEN
+    EXECUTE 'GRANT SELECT ON public._prisma_migrations TO cloudpilot_api, cloudpilot_worker';
+  END IF;
+END $$;
 -- API reconciliation and cancellation settle existing work in these tables.
 GRANT UPDATE ON public.deployment_source_preparations, public.deployment_builds,
   public.deployment_runtime_instances, public.deployment_health_states, public.alert_incidents
@@ -48,6 +60,12 @@ GRANT SELECT ON public.projects, public.repositories, public.workspaces,
   public.github_installations, public.project_build_configurations, public.environment_variables,
   public.runtime_dispatch_outbox, public.alert_events
 TO cloudpilot_worker;
+-- Hosting route discovery and settlement serialize on the project
+-- row with SELECT ... FOR UPDATE, which requires an UPDATE
+-- privilege. Column-level UPDATE on the primary key is the
+-- minimal grant that satisfies the lock without permitting the
+-- worker to mutate project columns.
+GRANT UPDATE (id) ON public.projects TO cloudpilot_worker;
 GRANT SELECT, UPDATE ON public.deployments, public.runtime_lifecycle_intents,
   public.alert_rules
 TO cloudpilot_worker;
