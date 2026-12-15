@@ -626,6 +626,52 @@ ALTER TABLE public.github_installations OWNER TO {executor};
                 self.assertNotEqual(result.returncode, 0, statement)
             migrate.run("closed", ROOT, config, True)
 
+    def test_grant_hosting_access_tolerates_rehearsal_state_without_projects(self):
+        """Rehearsal/probe databases may hold application_routes
+        before the projects relation exists. grant_hosting_access
+        must skip the projects column grant in that state instead
+        of erroring, while still granting application_routes."""
+        port = int(os.environ["FIXTURE_POSTGRES_PORT"])
+        suffix = uuid4().hex[:8]
+        database = f"cloudpilot_probe_{suffix}"
+        env = dict(migrate.ENV, PGHOST="127.0.0.1", PGPORT=str(port), PGUSER="postgres",
+                   PGPASSWORD="fixture-admin")
+
+        def sql(statement, db="fixture", check=True):
+            return subprocess.run(
+                ["/usr/bin/psql", "-XwqAt", "-F", "|", "-v", "ON_ERROR_STOP=1"],
+                env=dict(env, PGDATABASE=db),
+                input=statement, text=True, capture_output=True, timeout=60, check=check)
+
+        sql(f"CREATE DATABASE {database};")
+        self.addCleanup(sql, f"DROP DATABASE {database};", "fixture", check=False)
+        # Rehearsal state: hosting route table present, projects absent.
+        sql("""
+CREATE TABLE public.application_routes (id uuid PRIMARY KEY);
+CREATE ROLE cloudpilot_api_probe NOLOGIN;
+CREATE ROLE cloudpilot_worker_probe NOLOGIN;
+""", database)
+        self.addCleanup(sql, "DROP ROLE IF EXISTS cloudpilot_api_probe;", check=False)
+        self.addCleanup(sql, "DROP ROLE IF EXISTS cloudpilot_worker_probe;", check=False)
+        oid, system_id = sql(
+            "SELECT oid, (SELECT system_identifier FROM pg_control_system()) "
+            "FROM pg_database WHERE datname=current_database();", database
+        ).stdout.strip().split("|")
+        target = {"port": port, "database": database, "user": "postgres",
+                  "password": "fixture-admin", "database_oid": int(oid),
+                  "system_identifier": int(system_id), "os_user": "nobody",
+                  "admission_epoch": 0, "api_db_role": "cloudpilot_api_probe",
+                  "worker_db_role": "cloudpilot_worker_probe"}
+        migrate.grant_hosting_access(target)
+        privileges = sql(
+            "SELECT has_table_privilege('cloudpilot_worker_probe', "
+            "'public.application_routes', 'UPDATE');", database).stdout.strip()
+        self.assertEqual(privileges, "t")
+        # projects is still absent — the grant was skipped,
+        # not silently applied to a missing relation.
+        self.assertEqual(sql(
+            "SELECT to_regclass('public.projects');", database).stdout.strip(), "")
+
 
 if __name__ == "__main__":
     unittest.main()

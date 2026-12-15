@@ -175,16 +175,95 @@ class TestVerifyLive(unittest.TestCase):
 
 
 class TestGate(unittest.TestCase):
-    def test_gate_requires_marker(self):
-        def fake_command(*args, **kwargs):
-            raise module.subprocess.CalledProcessError(1, args)
-        with mock.patch.object(module, "command", fake_command):
-            with self.assertRaises(module.subprocess.CalledProcessError):
-                module.gate(RELEASE, "123456789012")
+    def _manifest_file(self, tmp, files=None):
+        files = files or [{"path": "chunks/a.js", "sha256": "a" * 64}]
+        content = {"format": 1, "release": RELEASE, "files": files}
+        path = Path(tmp) / "console-assets.json"
+        path.write_text(json.dumps(content))
+        return path, files
 
-    def test_gate_passes_when_marker_exists(self):
-        with mock.patch.object(module, "command", lambda *a, **k: "{}"):
-            module.gate(RELEASE, "123456789012")
+    def _marker_for(self, files):
+        return {"format": 1, "release": RELEASE,
+                "manifest_sha256": module.marker_digest(files)}
+
+    def _fake_command_writing(self, marker):
+        def fake(*args, **kwargs):
+            # get-object <bucket> <key> <outfile>
+            Path(args[-1]).write_text(json.dumps(marker))
+            return "{}"
+        return fake
+
+    def _no_network(self):
+        class FakeResponse(io.BytesIO):
+            status = 200
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+        # Serve bytes whose sha256 matches each manifest item
+        bodies = {}
+        def fake_urlopen(request, timeout=None):
+            for item in self._current_files:
+                if request.full_url.endswith("/" + item["path"]):
+                    body = bodies.get(item["path"])
+                    if body is None:
+                        body = ("body-" + item["path"]).encode()
+                        bodies[item["path"]] = body
+                        item["sha256"] = hashlib.sha256(body).hexdigest()
+                    return FakeResponse(body)
+            raise AssertionError(f"unexpected url {request.full_url}")
+        return fake_urlopen
+
+    def test_gate_passes_with_marker_manifest_and_live_assets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, files = self._manifest_file(tmp)
+            self._current_files = files
+            marker = self._marker_for(files)
+            # Recompute digest after urlopen may rewrite hashes —
+            # here hashes are fixed up-front so marker matches.
+            for item in files:
+                item["sha256"] = hashlib.sha256(
+                    ("body-" + item["path"]).encode()).hexdigest()
+            path.write_text(json.dumps(
+                {"format": 1, "release": RELEASE, "files": files}))
+            marker = self._marker_for(files)
+            with mock.patch.object(module, "command",
+                                   self._fake_command_writing(marker)), \
+                 mock.patch.object(module, "urlopen", self._no_network()):
+                module.gate(RELEASE, "123456789012", path)
+
+    def test_gate_fails_without_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, files = self._manifest_file(tmp)
+            self._current_files = files
+            def fake(*args, **kwargs):
+                raise module.subprocess.CalledProcessError(1, args)
+            with mock.patch.object(module, "command", fake):
+                with self.assertRaises(SystemExit):
+                    module.gate(RELEASE, "123456789012", path)
+
+    def test_gate_fails_on_marker_manifest_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, files = self._manifest_file(tmp)
+            self._current_files = files
+            marker = self._marker_for([{"path": "other.js", "sha256": "0" * 64}])
+            with mock.patch.object(module, "command",
+                                   self._fake_command_writing(marker)):
+                with self.assertRaises(ValueError):
+                    module.gate(RELEASE, "123456789012", path)
+
+    def test_gate_fails_when_live_asset_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, files = self._manifest_file(tmp)
+            self._current_files = files
+            marker = self._marker_for(files)
+            def fake_urlopen(request, timeout=None):
+                raise OSError("connection refused")
+            with mock.patch.object(module, "command",
+                                   self._fake_command_writing(marker)), \
+                 mock.patch.object(module, "urlopen", fake_urlopen):
+                with self.assertRaises(ValueError):
+                    module.gate(RELEASE, "123456789012", path)
 
 
 if __name__ == "__main__":

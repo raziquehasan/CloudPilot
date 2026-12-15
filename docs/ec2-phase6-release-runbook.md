@@ -231,14 +231,16 @@ python3 -B infrastructure/aws/console-assets-release.py publish apps/web/.next "
 python3 -B infrastructure/aws/console-assets-release.py verify-live "$RELEASE" console-assets.json
 
 # Activation gate — run BEFORE switching traffic to the release.
-# Fails closed when the private publication marker is absent.
-python3 -B infrastructure/aws/console-assets-release.py gate "$RELEASE" --account "$S3_OWNER_ACCOUNT"
+# Fails closed unless the private marker exists, its bound
+# manifest digest matches console-assets.json, AND every asset
+# verifies live through CloudFront with matching SHA-256.
+python3 -B infrastructure/aws/console-assets-release.py gate "$RELEASE" console-assets.json --account "$S3_OWNER_ACCOUNT"
 ```
 
-The gate checks the private marker
-`candidates/<release>/console-assets-publication.json` in the
-build-artifacts bucket, which binds the release to the exact
-manifest digest. `verify-live` additionally fetches every
-manifest asset through CloudFront and fails on any missing or
-checksum-mismatched object. Both steps are mandatory; do not
-activate a release that has not passed them.
+The gate is the single enforcement point: it reads the private
+marker `candidates/<release>/console-assets-publication.json`
+from the build-artifacts bucket, compares its bound manifest
+digest against the manifest being activated, then fetches
+every manifest asset through CloudFront and fails on any
+missing or checksum-mismatched object. Activation MUST NOT
+proceed without a passing gate.

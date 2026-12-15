@@ -343,8 +343,17 @@ GRANT SELECT, INSERT, UPDATE ON public.application_routes TO {roles};
 -- The column-level grant on the primary key is the minimal
 -- privilege that satisfies the lock without permitting the
 -- worker to mutate project columns (see
--- submission-database-roles.sql).
-GRANT UPDATE (id) ON public.projects TO {roles};
+-- submission-database-roles.sql). Rehearsal and probe
+-- databases may legitimately predate the projects table, so
+-- the grant is applied only when the relation exists; the
+-- phase-6 grant verification probe still fails closed if a
+-- production database is missing the privilege.
+DO $$
+BEGIN
+  IF to_regclass('public.projects') IS NOT NULL THEN
+    EXECUTE 'GRANT UPDATE (id) ON public.projects TO {roles}';
+  END IF;
+END $$;
 \\else
 DO $$ BEGIN RAISE EXCEPTION 'Unapproved database identity'; END $$;
 \\endif

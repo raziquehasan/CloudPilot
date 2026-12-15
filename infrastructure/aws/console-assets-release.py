@@ -167,9 +167,7 @@ def upload(build_dir, content, account, credentials):
     marker = {"format": 1, "release": release,
               "asset_prefix": content["asset_prefix"],
               "files": len(content["files"]),
-              "manifest_sha256": hashlib.sha256(
-                  json.dumps(content["files"], sort_keys=True).encode()
-              ).hexdigest()}
+              "manifest_sha256": marker_digest(content["files"])}
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tmp:
         json.dump(marker, tmp)
         marker_path = tmp.name
@@ -306,24 +304,57 @@ def verify_live(release, manifest_path=None, build_dir=None, limit=None):
     print(f"CDN verified {len(files)} assets for {release}")
 
 
-def gate(release, account, credentials_env=None):
-    """Release-activation gate. Fails closed unless the private
-    publication marker exists for this release. Live CDN
-    verification is performed separately by verify-live; the
-    marker binds the manifest digest so a partial or forged
-    publication cannot pass."""
+def marker_digest(files):
+    """Canonical digest bound into the private publication
+    marker — must match upload() exactly."""
+    return hashlib.sha256(
+        json.dumps(files, sort_keys=True).encode()).hexdigest()
+
+
+def gate(release, account, manifest_path, credentials_env=None):
+    """Release-activation gate. Fails closed unless ALL of:
+
+    1. The private publication marker exists for this release.
+    2. The marker's bound manifest digest matches the manifest
+       being activated (no partial or foreign publication).
+    3. Every manifest asset verifies live through the CDN with
+       matching SHA-256 bytes.
+
+    This is the single enforcement point signed release
+    activation must call; documenting separate steps is not
+    sufficient.
+    """
+    require(manifest_path, "gate requires the console-assets manifest")
+    content = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    require(content.get("release") == release, "Manifest release mismatch")
+    require(content.get("files"), "Empty asset manifest")
     creds = credentials_env
     if creds is None:
         creds = {k: v for k, v in os.environ.items()
                  if not k.upper().startswith("AWS_")}
-    result = command(
-        "aws", "s3api", "head-object", "--region", REGION,
-        "--expected-bucket-owner", account,
-        "--bucket", PRIVATE_BUCKET,
-        "--key", f"candidates/{release}/{MARKER_NAME}",
-        "--output", "json", env=creds)
-    require(result, "Console asset publication marker missing")
-    print(f"Console asset publication marker present for {release}")
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
+        marker_local = Path(tmp.name)
+    try:
+        command(
+            "aws", "s3api", "get-object", "--region", REGION,
+            "--expected-bucket-owner", account,
+            "--bucket", PRIVATE_BUCKET,
+            "--key", f"candidates/{release}/{MARKER_NAME}",
+            str(marker_local), env=creds)
+        marker = json.loads(marker_local.read_text(encoding="utf-8"))
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        raise SystemExit(
+            "Console asset publication marker missing or unreadable") from None
+    finally:
+        marker_local.unlink(missing_ok=True)
+    require(marker.get("release") == release
+            and marker.get("manifest_sha256") == marker_digest(content["files"]),
+            "Publication marker does not match the activation manifest")
+    # Live CDN gate: every required asset must be reachable
+    # with byte-identical content before activation proceeds.
+    verify_live(release, manifest_path=manifest_path)
+    print(f"Console CDN asset gate PASSED for {release} "
+          f"({len(content['files'])} assets)")
 
 
 def main():
@@ -364,8 +395,9 @@ def main():
             require(args.path, "verify-live requires manifest or build dir")
             verify_live(args.release, build_dir=args.path, limit=args.limit)
     elif args.operation == "gate":
-        require(args.account, "gate requires --account")
-        gate(args.release, args.account)
+        require(args.account and args.path,
+                "gate requires --account and the manifest path")
+        gate(args.release, args.account, args.path)
 
 
 if __name__ == "__main__":

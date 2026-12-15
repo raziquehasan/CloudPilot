@@ -133,7 +133,36 @@ for f in /etc/cloudpilot/*.env /etc/cloudpilot/**/*.env; do
     [ -f "$f" ] && { echo "== $f (names only)"; sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' "$f"; } 
 done > "$OUT/env-names.txt" 2>/dev/null || true
 
+# --- Mandatory redaction pass ---------------------------------------------------------
+# Every collected file is filtered for credential-shaped
+# content. The bundle is STILL not automatically safe to
+# share: review REDACTION-NOTICE.txt and skim the output
+# before transmitting it anywhere.
+REDACT="$(cd "$(dirname "$0")" && pwd)/bin/redact-stream.sh"
+for f in "$OUT"/*.txt; do
+    [ -f "$f" ] || continue
+    "$REDACT" < "$f" > "$f.redacted" && mv "$f.redacted" "$f"
+done
+
+cat > "$OUT/REDACTION-NOTICE.txt" <<'NOTICE'
+REVIEW REQUIRED BEFORE SHARING
+================================
+This bundle passed through bin/redact-stream.sh, which masks
+private-key blocks, AWS access keys, URI passwords and
+credential-looking assignments. Redaction is best-effort:
+
+1. Skim every file for residual secrets, internal hostnames
+   you do not want disclosed, or tenant-identifying data.
+2. env-names.txt contains variable NAMES only — verify no
+   values leaked.
+3. systemd-units.txt may include Environment= lines from
+   drop-ins; confirm no secrets remain after redaction.
+4. Do NOT attach this bundle to public issues, PRs or chats.
+   Share it only through the approved private channel.
+NOTICE
+
 tar -czf "$OUT.tar.gz" -C "$(dirname "$OUT")" "$(basename "$OUT")"
 sha256sum "$OUT.tar.gz" > "$OUT.tar.gz.sha256"
 echo "Bundle: $OUT.tar.gz"
 echo "SHA256: $(cut -d' ' -f1 "$OUT.tar.gz.sha256")"
+echo "WARNING: review $OUT/REDACTION-NOTICE.txt before sharing the bundle."

@@ -93,10 +93,49 @@ class TestSystemdUnits(unittest.TestCase):
         self.assertIn("OnUnitActiveSec", body)
 
 
+class TestCollectorRedaction(unittest.TestCase):
+    def test_collector_applies_redaction_and_notice(self):
+        body = read("collect-live-config.sh")
+        self.assertIn("redact-stream.sh", body)
+        self.assertIn("REDACTION-NOTICE.txt", body)
+        self.assertIn("REVIEW REQUIRED BEFORE SHARING", body)
+
+    def test_redaction_filter_masks_secret_shapes(self):
+        import shutil
+        import subprocess
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash unavailable")
+        script = HERE / "bin" / "redact-stream.sh"
+        sample = "\n".join([
+            "DATABASE_URL=postgresql://cloudpilot:hunter2@127.0.0.1:5433/db",
+            "API_TOKEN=abc123secret",
+            "password: 'sup3r'",
+            "key = AKIAIOSFODNN7EXAMPLE",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "ordinary log line stays",
+        ])
+        result = subprocess.run(
+            [bash, str(script)], input=sample, text=True,
+            capture_output=True, check=True)
+        out = result.stdout
+        self.assertNotIn("hunter2", out)
+        self.assertNotIn("abc123secret", out)
+        self.assertNotIn("sup3r", out)
+        self.assertNotIn("AKIAIOSFODNN7EXAMPLE", out)
+        self.assertNotIn("BEGIN RSA PRIVATE KEY", out)
+        self.assertIn("REDACTED PRIVATE KEY BLOCK", out)
+        self.assertIn("ordinary log line stays", out)
+
+
 class TestNoSecrets(unittest.TestCase):
     def test_no_secret_patterns(self):
         for path in HERE.rglob("*"):
-            if (path.is_file() and path != Path(__file__)
+            # The redactor and this test legitimately contain
+            # the secret-shaped patterns they detect.
+            if (path.is_file()
+                    and path.name not in {Path(__file__).name,
+                                          "redact-stream.sh"}
                     and path.suffix not in {".gz"}):
                 text = path.read_text(encoding="utf-8", errors="ignore")
                 for pattern in ("BEGIN PRIVATE KEY", "AKIA", "password=",
