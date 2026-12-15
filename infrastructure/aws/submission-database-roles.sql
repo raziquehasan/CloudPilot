@@ -38,14 +38,15 @@ GRANT SELECT ON public.deployment_source_preparations, public.deployment_builds,
   public.alert_evaluation_states
 TO cloudpilot_api;
 -- Recovery and readiness probes verify applied migrations through
--- _prisma_migrations; read-only access is required for those checks.
--- The relation is created by the migration runner, so the grant is
--- applied only when it already exists (rehearsal databases may
--- legitimately predate it).
+-- _prisma_migrations; read-only access is required for those checks
+-- in both the API and the worker. The relation is created by the
+-- migration runner, so the grant is applied only when it already
+-- exists (rehearsal databases may legitimately predate it). SELECT
+-- only: neither runtime role may modify the migration ledger.
 DO $$
 BEGIN
   IF to_regclass('public._prisma_migrations') IS NOT NULL THEN
-    EXECUTE 'GRANT SELECT ON public._prisma_migrations TO cloudpilot_api';
+    EXECUTE 'GRANT SELECT ON public._prisma_migrations TO cloudpilot_api, cloudpilot_worker';
   END IF;
 END $$;
 -- API reconciliation and cancellation settle existing work in these tables.
