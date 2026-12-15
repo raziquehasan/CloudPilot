@@ -6,9 +6,7 @@ const bytes = (value) => Number.isSafeInteger(value) && value >= 0 ? value : und
 
 /** One process and one immutable active inventory. Failed slots publish no observation. */
 export function createDockerObservationSource(inventory, { read = dockerRead, clock = Date.now, includeCpu = false } = {}) {
-  const targets = inventory.map((target) => Object.freeze({
-    ...target, labels: Object.freeze({ ...target.labels }),
-  }));
+  const resolve = typeof inventory === "function" ? inventory : async () => inventory;
   const collectorIncarnation = randomUUID();
   const assignments = new Map();
   let inFlight = false;
@@ -65,6 +63,10 @@ export function createDockerObservationSource(inventory, { read = dockerRead, cl
     try {
       const signal = AbortSignal.timeout(3500);
       const currentSequence = ++sequence;
+      const inventoryNow = await resolve();
+      const targets = inventoryNow.map((target) => Object.freeze({
+        ...target, labels: Object.freeze({ ...target.labels }),
+      }));
       const observations = [];
       for (let i = 0; i < targets.length; i += 2) {
         const batch = await Promise.all(targets.slice(i, i + 2).map((target) => observe(target, signal, currentSequence)));

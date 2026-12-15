@@ -1,0 +1,33 @@
+[Unit]
+Description=CloudPilot infrastructure metrics collector
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cloudpilot-metrics
+Group=cloudpilot-metrics
+SupplementaryGroups=docker
+ExecStart=/usr/bin/node /opt/cloudpilot/infra-metrics/server.bundle.mjs
+Environment=CLOUDPILOT_INFRA_CONFIG=/etc/cloudpilot/infra-metrics/config.json
+Environment=CLOUDPILOT_INFRA_TOKEN_FILE=/etc/cloudpilot/infra-metrics/scrape.token
+Environment=CLOUDPILOT_INFRA_OBSERVATION_TOKEN_FILE=/etc/cloudpilot/infra-metrics/observation.token
+Environment=CLOUDPILOT_INFRA_HISTORY_ENABLED=true
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

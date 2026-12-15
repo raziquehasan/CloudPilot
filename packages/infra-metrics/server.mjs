@@ -4,6 +4,7 @@ import {
   containerMetricTypes, postgresMetricTypes, redisMetricTypes, validateInventory,
   createDockerCollector, readPostgres, readRedis,
 } from "./collectors.mjs";
+import { createDockerInventoryResolver } from "./inventory.mjs";
 import { createDockerObservationSource } from "./observations.mjs";
 import { createObservationHistory } from "./history.mjs";
 import { collectPeriodically, infrastructureRegistry } from "./sampler.mjs";
@@ -38,15 +39,21 @@ async function run() {
   const observationTokenFile = process.env.CLOUDPILOT_INFRA_OBSERVATION_TOKEN_FILE;
   const observationToken = observationTokenFile ? readToken(observationTokenFile) : undefined;
   if (observationToken === token) throw Error("Docker observations require a separate bearer credential");
-  const inventory = validateInventory(config.containers);
-  if (!inventory.length) throw Error("Empty Docker inventory");
-  const postgres = credentials(config.postgres, "postgres");
-  const redis = credentials(config.redis, "redis");
-  const sources = [
-    { backend: "docker", prefix: "cloudpilot_container", types: containerMetricTypes, read: createDockerCollector(inventory), port: 9470, slotted: true },
-    { backend: "postgres", prefix: "cloudpilot_postgres", types: postgresMetricTypes, read: () => readPostgres(postgres), port: 9471 },
-    { backend: "redis", prefix: "cloudpilot_redis", types: redisMetricTypes, read: () => readRedis(redis), port: 9472 },
-  ].map((source) => {
+  // "auto" discovers managed containers from local Docker ownership labels;
+  // an array remains the explicit static inventory for fixtures and tests.
+  const inventory = config.containers === "auto"
+    ? createDockerInventoryResolver()
+    : validateInventory(config.containers);
+  if (Array.isArray(inventory) && !inventory.length) throw Error("Empty Docker inventory");
+  const postgres = config.postgres ? credentials(config.postgres, "postgres") : undefined;
+  const redis = config.redis ? credentials(config.redis, "redis") : undefined;
+  const candidates = [
+    inventory !== undefined ? { backend: "docker", prefix: "cloudpilot_container", types: containerMetricTypes, read: createDockerCollector(inventory), port: 9470, slotted: true } : undefined,
+    postgres ? { backend: "postgres", prefix: "cloudpilot_postgres", types: postgresMetricTypes, read: () => readPostgres(postgres), port: 9471 } : undefined,
+    redis ? { backend: "redis", prefix: "cloudpilot_redis", types: redisMetricTypes, read: () => readRedis(redis), port: 9472 } : undefined,
+  ].filter(Boolean);
+  if (!candidates.length) throw Error("No infrastructure sources configured");
+  const sources = candidates.map((source) => {
     const registry = infrastructureRegistry();
     const history = source.slotted && observationToken && process.env.CLOUDPILOT_INFRA_HISTORY_ENABLED === "true"
       ? createObservationHistory(createDockerObservationSource(inventory, { includeCpu: true }))
@@ -96,7 +103,7 @@ async function run() {
 }
 
 try { await run(); }
-catch {
-  console.error("Infrastructure metrics unavailable; check private configuration and loopback listeners");
+catch (err) {
+  console.error("Infrastructure metrics unavailable; check private configuration and loopback listeners", err);
   process.exitCode = 1;
 }

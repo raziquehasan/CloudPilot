@@ -5,11 +5,11 @@
   "type": "module",
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test test/collectors.test.mjs"
+    "bundle": "esbuild server.mjs --bundle --platform=node --format=esm --target=node18 --banner:js=\"import { createRequire as __bannerRequire } from 'node:module'; const require = __bannerRequire(import.meta.url);\" --outfile=dist/server.bundle.mjs",
+    "test": "node --test test/collectors.test.mjs test/inventory.test.mjs"
   },
   "dependencies": {
     "@cloudpilot/metrics": "*",
-    "@cloudpilot/queue": "*",
     "ioredis": "6.1.0",
     "pg": "8.23.1"
   }

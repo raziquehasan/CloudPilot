@@ -1,0 +1,33 @@
+[Unit]
+Description=CloudPilot infrastructure metrics observation tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+ExecStart=/usr/bin/ssh -NT \
+    -i /home/ubuntu/.ssh/cloudpilot-execution-tunnel \
+    -o IdentitiesOnly=yes \
+    -o BatchMode=yes \
+    -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile=/home/ubuntu/.ssh/cloudpilot-execution-known-hosts \
+    -o GlobalKnownHostsFile=/dev/null \
+    -o HostKeyAlgorithms=ssh-ed25519 \
+    -o ExitOnForwardFailure=yes \
+    -o ConnectTimeout=10 \
+    -o ServerAliveInterval=15 \
+    -o ServerAliveCountMax=3 \
+    -L 127.0.0.1:9470:127.0.0.1:9470 \
+    cloudpilot-tunnel@172.31.14.213
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
