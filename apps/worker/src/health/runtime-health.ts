@@ -4,7 +4,7 @@ import {
 } from "@cloudpilot/database";
 import { workerEnv } from "../config/env.js";
 import { isHealthBinding, isHealthPath } from "./http-health.js";
-import { healthMonitoringExecutorAllowed, runtimeRemoteProbeHost } from "../runtime/execution-target.js";
+import { healthMonitoringExecutorAllowed, isIsolatedRuntimeExecutor, runtimeRemoteProbeHost } from "../runtime/execution-target.js";
 import { healthDefaults, transitionHealth, type HealthEvent } from "./health-state.js";
 import {
   inspectHealthRuntime, matchesHealthRuntime, probeRuntime,
@@ -79,7 +79,7 @@ function verifiedRuntime(runtime: RuntimeRecord | null): HealthRuntime | null {
   // trusted-local pilot. Isolated runtimes are already
   // constrained to the configured execution host and are
   // inspected through the ownership-verified backend.
-  if (workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY) {
+  if (workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY && !isIsolatedRuntimeExecutor()) {
     const repository = runtime.deployment.project.repository?.fullName?.toLowerCase();
     if (!repository || !workerEnv.BUILD_TRUSTED_REPOSITORIES.some((item) => item.toLowerCase() === repository)) return null;
   }
