@@ -348,6 +348,12 @@ class LiveProbeTests(unittest.TestCase):
 
         sql(f"CREATE ROLE {role} LOGIN PASSWORD 'fixture-probe-only';")
         self.addCleanup(sql, f"DROP ROLE {role};")
+        # Mirror production: the migration executor is distinct from
+        # the runtime roles, which hold read-only ledger access only.
+        api_role = f"{role}_api"
+        worker_role = f"{role}_worker"
+        sql(f"CREATE ROLE {api_role} NOLOGIN; CREATE ROLE {worker_role} NOLOGIN;")
+        self.addCleanup(sql, f"DROP ROLE {api_role}; DROP ROLE {worker_role};")
         sql(f"CREATE DATABASE {database};")
         self.addCleanup(sql, f"DROP DATABASE {database};")
         sql(f"""
@@ -368,6 +374,7 @@ GRANT USAGE, CREATE ON SCHEMA public TO {role};
 GRANT INSERT, UPDATE ON public._prisma_migrations TO {role};
 GRANT REFERENCES ON public.deployment_runtime_instances TO {role};
 GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {role};
+GRANT USAGE ON SCHEMA public TO {api_role}, {worker_role};
 """, database)
         oid, system_id = sql(
             "SELECT oid, (SELECT system_identifier FROM pg_control_system()) FROM pg_database WHERE datname=current_database();",
@@ -384,7 +391,7 @@ GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {role};
             config = Path(directory) / "migration.json"
             config.write_text(json.dumps(dict(port=port, database=database, user=role, password="fixture-probe-only",
                                               database_oid=int(oid), system_identifier=int(system_id), os_user="nobody",
-                                              admission_epoch=7, api_db_role=role, worker_db_role=role)))
+                                              admission_epoch=7, api_db_role=api_role, worker_db_role=worker_role)))
             config.chmod(0o600)
             insert(expected[:-1])
             with self.assertRaisesRegex(migrate.Refusal, "does-not-own-github-installations"):
