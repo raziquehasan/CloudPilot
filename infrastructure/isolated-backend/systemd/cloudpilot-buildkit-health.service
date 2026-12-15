@@ -1,0 +1,13 @@
+[Unit]
+Description=CloudPilot BuildKit health watchdog (one-shot)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cloudpilot-buildkit-health.sh
+# Read-only probes plus a single bounded systemctl
+# restart; no privileges beyond the unit's own sandbox.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/cloudpilot-buildkit

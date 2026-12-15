@@ -1,0 +1,33 @@
+# CloudPilot patched BuildKit daemon.
+# Runs the pinned upstream buildkitd with the versioned
+# configuration in /etc/cloudpilot/buildkitd.toml. The
+# socket lives under /run/cloudpilot-buildkit-patched so
+# it is recreated on boot and never collides with a stale
+# Docker-auto-created directory.
+[Unit]
+Description=CloudPilot patched BuildKit daemon (gVisor/CNI)
+Documentation=https://github.com/moby/buildkit
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=notify
+ExecStartPre=/usr/local/bin/cloudpilot-ensure-buildkit-socket.sh
+ExecStart=/usr/libexec/cloudpilot/buildkit/buildkitd --config /etc/cloudpilot/buildkitd.toml --root /var/lib/cloudpilot-buildkit --oci-worker=true --containerd-worker=false
+ExecReload=/bin/kill -s HUP $MAINPID
+TimeoutStartSec=120
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=10
+# BuildKit executes untrusted Dockerfile instructions;
+# keep the daemon off host D-Bus and limit its blast
+# radius to its own state and socket directories.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/cloudpilot-buildkit /run/cloudpilot-buildkit-patched /run/netns /var/run/netns
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

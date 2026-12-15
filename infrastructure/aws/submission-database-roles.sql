@@ -48,6 +48,12 @@ GRANT SELECT ON public.projects, public.repositories, public.workspaces,
   public.github_installations, public.project_build_configurations, public.environment_variables,
   public.runtime_dispatch_outbox, public.alert_events
 TO cloudpilot_worker;
+-- Hosting route discovery and settlement serialize on the project
+-- row with SELECT ... FOR UPDATE, which requires an UPDATE
+-- privilege. Column-level UPDATE on the primary key is the
+-- minimal grant that satisfies the lock without permitting the
+-- worker to mutate project columns.
+GRANT UPDATE (id) ON public.projects TO cloudpilot_worker;
 GRANT SELECT, UPDATE ON public.deployments, public.runtime_lifecycle_intents,
   public.alert_rules
 TO cloudpilot_worker;

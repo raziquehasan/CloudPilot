@@ -338,6 +338,13 @@ SELECT NOT pg_is_in_recovery() AND current_database() = '{target["database"]}'
 \\gset
 \\if :approved_primary
 GRANT SELECT, INSERT, UPDATE ON public.application_routes TO {roles};
+-- Hosting route discovery locks project rows with
+-- SELECT ... FOR UPDATE, which requires an UPDATE privilege.
+-- The column-level grant on the primary key is the minimal
+-- privilege that satisfies the lock without permitting the
+-- worker to mutate project columns (see
+-- submission-database-roles.sql).
+GRANT UPDATE (id) ON public.projects TO {roles};
 \\else
 DO $$ BEGIN RAISE EXCEPTION 'Unapproved database identity'; END $$;
 \\endif
@@ -391,7 +398,12 @@ SELECT CASE WHEN to_regclass('public.application_routes') IS NULL THEN 0 ELSE (
  AND has_schema_privilege(role, 'public', 'USAGE')
  AND has_table_privilege(role, 'public.application_routes', 'SELECT')
  AND has_table_privilege(role, 'public.application_routes', 'INSERT')
- AND has_table_privilege(role, 'public.application_routes', 'UPDATE')) END;
+ AND has_table_privilege(role, 'public.application_routes', 'UPDATE')
+ -- Hosting settlement locks project rows via SELECT ... FOR UPDATE,
+ -- which requires an UPDATE privilege; the worker role carries a
+ -- column-level grant on the primary key (see
+ -- submission-database-roles.sql).
+ AND has_column_privilege(role, 'public.projects', 'id', 'UPDATE')) END;
 """
     rows = postgres(target, LEDGER + SETTLED + (hosting_schema(target) if phase6 else "") + grants)
     suffix = 6 if phase6 else 4

@@ -47,7 +47,7 @@ export async function hasAvailableDeploymentWorker(): Promise<boolean> {
     const workers = await listWorkerHeartbeats(redisProducerConnection, {
       prefix: queueEnv.QUEUE_PREFIX,
       ttlSeconds: queueEnv.WORKER_HEARTBEAT_TTL_SECONDS,
-    }, "deployment");
+    }, "deployment", { cleanupExpired: false });
     return workers.some((worker) => worker.available && !worker.draining && worker.capabilities.deploymentQueue);
   } catch {
     return false;
@@ -69,11 +69,11 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
       listWorkerHeartbeats(redisProducerConnection, {
         prefix: queueEnv.QUEUE_PREFIX,
         ttlSeconds: queueEnv.WORKER_HEARTBEAT_TTL_SECONDS,
-      }, "deployment"),
+      }, "deployment", { cleanupExpired: false }),
       listWorkerHeartbeats(redisProducerConnection, {
         prefix: queueEnv.QUEUE_PREFIX,
         ttlSeconds: queueEnv.WORKER_HEARTBEAT_TTL_SECONDS,
-      }, "diagnostic"),
+      }, "diagnostic", { cleanupExpired: false }),
     ]);
     queueAvailable = queueResult[0]?.status === "fulfilled";
     if (queueResult[0]?.status === "rejected") {

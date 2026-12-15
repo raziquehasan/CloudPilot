@@ -65,6 +65,9 @@ jobs:
       - name: Run existing readiness tests
         run: node --test infrastructure/aws/startup-readiness/readiness.test.mjs
 
+      - name: Run isolated-backend infrastructure template tests
+        run: python3 -B infrastructure/isolated-backend/test_infrastructure.py
+
       - name: Generate Prisma client
         run: npm run db:generate
 
@@ -94,6 +97,7 @@ jobs:
         shell: bash
         env:
           NODE_ENV: test
+          CLOUDPILOT_QUEUE_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.pipeline-redis.ports[6379] }}
         run: |
           tests=()
           for file in test/*.test.ts; do
@@ -296,6 +300,8 @@ jobs:
         run: python3 -B infrastructure/aws/cloudpilot-release-migrate.test.py -v
       - name: Test protected publication and integrity checks
         run: python3 -B infrastructure/aws/public-release.test.py -v
+      - name: Test console CDN asset publication gate
+        run: python3 -B infrastructure/aws/console-assets-release.test.py -v
       - name: Test a synthetic service on the disposable runner systemd
         if: success() || failure()
         run: sudo bash infrastructure/aws/cloudpilot-release.systemd-test.sh --disposable-systemd-vm

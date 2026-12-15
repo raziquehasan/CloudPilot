@@ -208,3 +208,37 @@ curl --noproxy '*' --fail --silent --show-error http://127.0.0.1:8101/api/v1/hea
 Verify authenticated console access and signed browser assets. Stage feature changes individually using the [Phase 2 activation runbook](phase2-production-activation-runbook.md), beginning with read-only monitoring. Verify fresh CPU, RAM and network metrics and workspace isolation. Keep automatic recovery disabled and keep manual recovery disabled until its separate approval.
 
 With separate authorization for the live canary, follow the [production containment reopening commands](production-submission-containment.md#reopen-and-verify-a-real-portfolio-deployment). Open dispatch on the isolated host, restore the approved Redis permissions, unseal the database at the pinned closed epoch, and verify the active Worker commit and queue readiness. Advance the audited epoch with the maintenance operator and verify the returned OPEN epoch equals the prior epoch plus one. Restore submission ingress last with the operator-approved canary access restriction in place. Use the approved test workspace to import a Dockerfile-free public repository, build through the isolated backend, verify deployment logs, confirm the privately bound workload and its public `https://<slug>.cpapps.xyz` route return HTTP 200, and check the original retained workload still has its approved ID and start timestamp. If a canary check fails, close admission and reseal all producers before collecting rollback evidence. General admission requires a separate approval after the canary passes. Record the deployment IDs, both runtime identities, status codes, effective flags, epoch and evidence references privately.
+
+## Console CDN asset publication gate (mandatory)
+
+Every release whose console build uses the CDN `assetPrefix`
+(`https://<cdn>/assets/<release>`) MUST publish its versioned
+frontend assets before activation. A release without them
+serves the login page and dashboard without CSS/JavaScript.
+
+The versioned assets live in `apps/web/.next/static` and are
+published to `s3://cloudpilot-prod-static-assets/assets/<release>/_next/static/...`
+(immutable, `--if-none-match *`) by
+`infrastructure/aws/console-assets-release.py` using the
+approved `CloudPilotPublicPublisher` OIDC role — never a
+retired temporary publisher role.
+
+```bash
+# In the release workflow, after the console build:
+python3 -B infrastructure/aws/console-assets-release.py manifest "$RELEASE" apps/web/.next > console-assets.json
+python3 -B infrastructure/aws/console-assets-release.py publish apps/web/.next "$RELEASE" \
+    --account "$S3_OWNER_ACCOUNT" --role "arn:aws:iam::$S3_OWNER_ACCOUNT:role/CloudPilotPublicPublisher"
+python3 -B infrastructure/aws/console-assets-release.py verify-live "$RELEASE" console-assets.json
+
+# Activation gate — run BEFORE switching traffic to the release.
+# Fails closed when the private publication marker is absent.
+python3 -B infrastructure/aws/console-assets-release.py gate "$RELEASE" --account "$S3_OWNER_ACCOUNT"
+```
+
+The gate checks the private marker
+`candidates/<release>/console-assets-publication.json` in the
+build-artifacts bucket, which binds the release to the exact
+manifest digest. `verify-live` additionally fetches every
+manifest asset through CloudFront and fails on any missing or
+checksum-mismatched object. Both steps are mandatory; do not
+activate a release that has not passed them.
