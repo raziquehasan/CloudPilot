@@ -166,8 +166,12 @@ export function startDeploymentHealthMonitor(inspect: HealthInspector, signal: A
           const missing = await discoverRuntimesMissingHealthState(workerEnv.HEALTH_MONITORING_BATCH_SIZE, deploymentId);
           for (const row of missing) {
             if (signal.aborted) break;
-            const lastAttempt = missingStateAttempts.get(row.runtimeInstanceId) ?? 0;
-            if (now - lastAttempt < missingStateRetryMs) continue;
+            // performance.now() is relative to process start, so an
+            // absent entry must be treated as never-attempted — a
+            // ?? 0 default would suppress initialization for the first
+            // retry window after every worker restart.
+            const lastAttempt = missingStateAttempts.get(row.runtimeInstanceId);
+            if (lastAttempt !== undefined && now - lastAttempt < missingStateRetryMs) continue;
             missingStateAttempts.set(row.runtimeInstanceId, now);
             try {
               await syncRuntimeHealthAfterStart({

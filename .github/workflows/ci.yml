@@ -629,6 +629,7 @@ jobs:
             auto-recovery-candidates.integration \
             recovery.integration \
             runtime-health.integration \
+            health-monitor-isolated.integration \
           ; do
             DATABASE_URL="$SHARED_URL" node --import tsx --test "apps/worker/test/$file.test.ts"
           done
