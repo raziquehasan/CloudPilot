@@ -10,8 +10,11 @@ export async function bootRuntimeEligible(tx: Prisma.TransactionClient, scope: {
   const runtime = await tx.deploymentRuntimeInstance.findFirst({
     where: { ...identity, id: runtimeInstanceId, status: { in: ["RUNNING", "STOPPED"] },
       hostBindingAddress: workerEnv.ISOLATED_RUNTIME_HOST ?? null },
-    include: { build: { select: { status: true, imageId: true, resolvedCommitSha: true } }, deployment: { include: {
-      project: { include: { repository: { include: { installation: true } } } }, sourcePreparation: true,
+    include: { build: { select: { status: true, imageId: true, resolvedCommitSha: true } }, deployment: { select: {
+      status: true, environment: true, commitSha: true, createdAt: true,
+      project: { select: { repository: { select: { provider: true, fullName: true, isArchived: true,
+        installation: { select: { status: true } } } } } },
+      sourcePreparation: { select: { status: true, repositoryFullName: true, resolvedCommitSha: true } },
     } } },
   });
   if (!runtime || runtime.desiredState === "STOPPED" || !runtime.containerId || !runtime.imageId || !runtime.networkName ||

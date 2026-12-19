@@ -140,6 +140,7 @@ export const deploymentSelect = {
       runtimeAttempt: true,
       status: true,
       desiredState: true,
+      bootGeneration: true,
       lifecycleIntents: { where: { action: "boot" }, orderBy: { createdAt: "desc" }, take: 1, select: { state: true, createdAt: true } },
       containerName: true,
       imageId: true,
@@ -190,6 +191,7 @@ type DeploymentRow = {
     runtimeAttempt: number;
     status: string;
     desiredState?: string | null;
+    bootGeneration?: string | null;
     lifecycleIntents?: Array<{ state: string; createdAt: Date }>;
     containerName: string | null;
     imageId: string | null;
@@ -249,7 +251,10 @@ export function serializeDeployment<T extends DeploymentRow>(row: T) {
           runtimeAttempt: runtime.runtimeAttempt,
           status: runtime.status,
           desiredState: runtime.desiredState ?? null,
-          infrastructureRecovery: runtime.lifecycleIntents?.[0] ?? null,
+          infrastructureRecovery: runtime.status === "STOPPED" && runtime.desiredState === "RUNNING" && runtime.bootGeneration &&
+            (!runtime.lifecycleIntents?.[0] || runtime.lifecycleIntents[0].state === "SUCCEEDED")
+            ? { state: "WAITING", createdAt: runtime.stoppedAt }
+            : runtime.lifecycleIntents?.[0] ?? null,
           containerName: runtime.containerName,
           imageId: runtime.imageId,
           imageTag: runtime.imageTag,

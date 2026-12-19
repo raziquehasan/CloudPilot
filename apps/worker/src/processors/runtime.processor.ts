@@ -1431,14 +1431,14 @@ async function processRuntimeLifecycle(
   }
   if (work.state === "REVIEW") throw new UnrecoverableError("Runtime lifecycle operation requires reconciliation.");
 
-  async function fence(tx: Prisma.TransactionClient) {
+  async function fence(tx: Prisma.TransactionClient, dispatch = true) {
     if (signal.aborted || (boot && !await lockHostingProject(tx, scope.workspaceId, scope.projectId)) || !await lockRecoveryRuntime(tx, scope)) {
       throw new TransientJobError("Runtime lifecycle lease is unavailable.");
     }
     if (boot) {
       const admission = await observeMaintenanceState(tx);
-      if (!admission.observed || admission.open !== true || admission.sealed) throw new TransientJobError("Infrastructure recovery admission is closed.");
-      await requireBootAdmission(tx);
+      if (!admission.observed || admission.sealed || (dispatch && admission.open !== true)) throw new TransientJobError("Infrastructure recovery admission is closed.");
+      if (dispatch) await requireBootAdmission(tx);
     }
     const now = await recoveryNow(tx);
     const instance = await tx.deploymentRuntimeInstance.findFirst({
@@ -1465,7 +1465,7 @@ async function processRuntimeLifecycle(
 
   async function review(): Promise<never> {
     await prisma.$transaction(async (tx) => {
-      await fence(tx);
+      await fence(tx, false);
       await tx.runtimeLifecycleIntent.updateMany({
         where: { ...intent, state: { in: ["PENDING", "ISSUING"] } }, data: { state: "REVIEW" },
       });
@@ -1511,7 +1511,7 @@ async function processRuntimeLifecycle(
     // transaction that records issuance. The isolated dispatch proxy separately
     // enforces its seal when the HTTP mutation is sent.
     if (!await bootDispatchAllowed!()) throw new TransientJobError("Runtime queue writes are unavailable.");
-    if (work.bootAttempts >= 3) return review();
+    if (work.bootAttempts >= 3 && !observation.inspection.running) return review();
     const allowed = await prisma.$transaction(async tx => {
       const { currentTarget } = await fence(tx);
       const current = await bootRuntimeEligible(tx, scope);
@@ -1522,6 +1522,7 @@ async function processRuntimeLifecycle(
           data: { state: "ISSUING", issuedContainerId: id, sourceStartedAt: instance.dockerStartedAt, bootAttempts: { increment: 1 } } });
         return changed.count === 1;
       }
+      if (work.bootAttempts >= 3 && observation.inspection.running) return true;
       const changed = await tx.runtimeLifecycleIntent.updateMany({ where: { ...intent, state: "ISSUING", bootAttempts: { lt: 3 } },
         data: { bootAttempts: { increment: 1 } } });
       return changed.count === 1;
@@ -1556,7 +1557,10 @@ async function processRuntimeLifecycle(
         !(Date.parse(observation.inspection.startedAt ?? "") > Date.parse(instance.dockerStartedAt))) return review();
     assertRuntimeHostPort(actualPort);
     if (!await waitForReadiness(host, actualPort, workerEnv.RUNTIME_STARTUP_TIMEOUT_MS,
-      workerEnv.RUNTIME_HEALTH_CHECK_INTERVAL_MS, signal)) throw new TransientJobError("Infrastructure recovery readiness pending.");
+      workerEnv.RUNTIME_HEALTH_CHECK_INTERVAL_MS, signal)) {
+      if (work.bootAttempts >= 2) return review();
+      throw new TransientJobError("Infrastructure recovery readiness pending.");
+    }
     const verified = await inspect();
     const currentEvidence = await executor.inspectBootEvidence(id, signal);
     if (!verified.ownershipVerified || verified.inspection.imageId !== instance.imageId || !verified.inspection.running ||
@@ -1601,7 +1605,7 @@ async function processRuntimeLifecycle(
   }
 
   const settledAt = await prisma.$transaction(async (tx) => {
-    const { now, instance: current, currentTarget } = await fence(tx);
+    const { now, instance: current, currentTarget } = await fence(tx, false);
     if (!currentTarget || current.containerId !== id || (boot && (!await bootRuntimeEligible(tx, scope) || current.desiredState !== "RUNNING"))) throw new TransientJobError("Runtime identity changed.");
     const settled = await tx.runtimeLifecycleIntent.updateMany({
       where: { ...intent, state: "ISSUING", issuedContainerId: id }, data: { state: "SUCCEEDED" },

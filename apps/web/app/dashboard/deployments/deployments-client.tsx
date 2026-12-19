@@ -74,7 +74,7 @@ type DeploymentRuntime = {
   runtimeAttempt: number;
   status: RuntimeStatus;
   desiredState?: string | null;
-  infrastructureRecovery?: { state: string; createdAt: string } | null;
+  infrastructureRecovery?: { state: string; createdAt: string | null } | null;
   containerName: string | null;
   containerPort: number | null;
   hostPort: number | null;
@@ -769,7 +769,7 @@ function isRuntimeActionAllowed(
 function isDeploymentActive(
   item: Deployment,
 ): boolean {
-  if (["PENDING", "ISSUING"].includes(item.runtime?.infrastructureRecovery?.state ?? "")) return true;
+  if (["WAITING", "PENDING", "ISSUING"].includes(item.runtime?.infrastructureRecovery?.state ?? "")) return true;
   if (
     item.status === "BUILD_SUCCEEDED" &&
     !item.runtime
@@ -1106,6 +1106,9 @@ function RuntimeControls({
       <StatusBadge
         status={runtime.status}
       />
+      {runtime.infrastructureRecovery?.state === "WAITING" && (
+        <span className="text-xs text-zinc-500">Waiting for infrastructure recovery</span>
+      )}
       {runtime.infrastructureRecovery?.state === "PENDING" && (
         <span className="text-xs text-zinc-500">Infrastructure recovery queued</span>
       )}

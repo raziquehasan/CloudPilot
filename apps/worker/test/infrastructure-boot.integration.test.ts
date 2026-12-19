@@ -4,6 +4,8 @@ import { networkInterfaces } from "node:os";
 import { createServer } from "node:net";
 import test from "node:test";
 import type { Job } from "bullmq";
+import { Redis } from "ioredis";
+import { probeQueueWriteAccess } from "../src/maintenance/redis-probe.js";
 import type { QueueJob, RuntimeJob } from "@cloudpilot/queue";
 import type { InfrastructureBootEvidence, RuntimeExecutor } from "../src/runtime/runtime-executor.js";
 
@@ -136,6 +138,19 @@ test("durable boot reservation, barriers, duplicate events, ambiguous issuance a
     assert.equal((await prisma.deploymentHealthState.findFirstOrThrow({ where: runtimeScope, orderBy: { generation: "desc" } })).status, "STARTING");
     assert.equal(await prisma.applicationRoute.count({ where: { ...runtimeScope, status: "DISABLED", upstreamPort: null } }), 2);
     assert.equal(await prisma.auditLog.count({ where: { workspaceId: workspace.id, action: "INFRASTRUCTURE_BOOT_RECOVERY_SUCCEEDED" } }), 1);
+    // A stale observed RUNNING row cannot override a durable user stop or
+    // a repository revocation, even with an otherwise matching cohort.
+    running = false;
+    await prisma.deploymentRuntimeInstance.update({ where: { id: runtime.id }, data: { desiredState: "STOPPED", bootGeneration: old, dockerStartedAt: before } });
+    assert.equal((await run()).counts.stopped, 1);
+    assert.equal(await prisma.runtimeLifecycleIntent.count({ where: runtimeScope }), 1);
+    await prisma.deploymentRuntimeInstance.update({ where: { id: runtime.id }, data: { status: "RUNNING", desiredState: "RUNNING", bootGeneration: old, dockerStartedAt: before } });
+    await prisma.deployment.update({ where: { id: deployment.id }, data: { status: "RUNNING" } });
+    await prisma.gitHubInstallation.update({ where: { id: installation.id }, data: { status: "REMOVED" } });
+    await run();
+    assert.equal(await prisma.runtimeLifecycleIntent.count({ where: runtimeScope }), 1);
+    assert.equal((await prisma.deploymentRuntimeInstance.findUniqueOrThrow({ where: { id: runtime.id } })).bootGeneration, null);
+
   } finally {
     await prisma.$executeRaw`UPDATE public.submission_fence SET sealed = false WHERE singleton`;
     await admission(true);
@@ -143,5 +158,26 @@ test("durable boot reservation, barriers, duplicate events, ambiguous issuance a
     await prisma.auditLog.deleteMany({ where: { workspaceId: workspace.id } });
     await prisma.workspace.delete({ where: { id: workspace.id } });
     await prisma.user.delete({ where: { id: actor.id } });
+  }
+});
+
+
+test("the real Redis ACL probe denies boot dispatch for a read-only runtime identity", { skip: !enabled }, async () => {
+  const admin = new Redis(process.env.REDIS_URL!, { lazyConnect: true, maxRetriesPerRequest: 1 });
+  const name = `boot-fixture-${randomUUID()}`;
+  const password = randomUUID();
+  let restricted: Redis | undefined;
+  try {
+    await admin.connect();
+    await admin.call("ACL", "SETUSER", name, "on", `>${password}`, "~cloudpilot:*", "+@read", "+ping", "+client", "+select", "+info");
+    const url = new URL(process.env.REDIS_URL!);
+    url.username = name; url.password = password;
+    restricted = new Redis(url.toString(), { lazyConnect: true, maxRetriesPerRequest: 1 });
+    await restricted.connect();
+    assert.equal(await probeQueueWriteAccess(restricted, `cloudpilot:runtime:__boot_probe__${randomUUID()}`, 2000), false);
+  } finally {
+    restricted?.disconnect();
+    await admin.call("ACL", "DELUSER", name).catch(() => {});
+    admin.disconnect();
   }
 });

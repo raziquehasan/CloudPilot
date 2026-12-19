@@ -90,6 +90,7 @@ class TestSystemdUnits(unittest.TestCase):
 
     def test_docker_boot_generation_hook_observes_exact_shutdown_cohort(self):
         body = read("systemd/docker.service.d/20-cloudpilot-generation.conf")
+        self.assertIn("ExecStartPre=-/usr/local/bin/cloudpilot-docker-generation.py prepare", body)
         self.assertIn("ExecStartPost=-/usr/local/bin/cloudpilot-docker-generation.py start", body)
         self.assertIn("ExecStop=-/usr/local/bin/cloudpilot-docker-generation.py stop", body)
         script = read("bin/cloudpilot-docker-generation.py")
@@ -107,7 +108,7 @@ class TestSystemdUnits(unittest.TestCase):
 
 
 class TestDockerGenerationRecorder(unittest.TestCase):
-    @unittest.skipUnless(__import__("os").name == "posix", "Linux generation recorder")
+    @unittest.skipUnless(hasattr(__import__("os"), "geteuid") and __import__("os").geteuid() == 0, "Linux root generation recorder")
     def test_systemd_restart_and_host_reboot_preserve_only_exact_shutdown_cohort(self):
         import json
         import runpy
@@ -123,11 +124,14 @@ class TestDockerGenerationRecorder(unittest.TestCase):
             cohort = {"a" * 64: "2026-12-18T10:02:00Z"}
             record(root, "host-a:daemon-a", "stop", cohort=cohort, now="2026-12-18T11:00:00Z")
             self.assertTrue(json.loads(path.read_text())["stopping"])
+            record(root, "host-a:daemon-b", "prepare")
+            self.assertTrue(json.loads(path.read_text())["starting"])
             record(root, "host-a:daemon-b", "start", now="2026-12-18T11:01:00Z")
             marker = json.loads(path.read_text())
             self.assertEqual(marker["previousStop"]["containers"], cohort)
             self.assertEqual(marker["previousStop"]["generation"], "host-a:daemon-a")
             record(root, "host-a:daemon-b", "stop", cohort=cohort, now="2026-12-18T12:00:00Z")
+            record(root, "host-b:daemon-c", "prepare")
             record(root, "host-b:daemon-c", "start", now="2026-12-19T10:00:00Z")
             self.assertEqual(json.loads(path.read_text())["previousStop"]["generation"], "host-a:daemon-b")
             record(root, "host-b:daemon-d", "start", now="2026-12-19T10:05:00Z")
