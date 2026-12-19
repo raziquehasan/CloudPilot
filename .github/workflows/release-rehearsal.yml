@@ -22,6 +22,9 @@ on:
       - infrastructure/aws/cloudpilot-persona-activation.sh
       - infrastructure/aws/cloudpilot-persona-redis-acl.py
       - infrastructure/nginx/access-restricted.conf
+      - infrastructure/nginx/access-public.conf
+      - infrastructure/nginx/console-*.conf
+      - infrastructure/aws/cloudpilot-console-access*
       - infrastructure/nginx/test-routing.py
       - apps/web/lib/assistant-gateway.ts
       - apps/web/lib/assistant-policy.ts
@@ -63,6 +66,8 @@ jobs:
             scenario: nginx-failure
           - profile: phase6
             scenario: trust-rotation
+          - profile: phase6
+            scenario: public-console
     env:
       DATABASE_URL: postgresql://fixture:fixture@127.0.0.1:1/cloudpilot_build
       NEXT_PUBLIC_API_URL: http://localhost:8100

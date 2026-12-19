@@ -1,4 +1,5 @@
-"""Rehearse both Nginx configurations with a fixture certificate and loopback upstreams."""
+"""Rehearse console modes with a fixture certificate and loopback upstreams."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,7 +19,10 @@ class Candidate(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         assert self.headers["Host"] == "getcloudpilot.in"
         assert self.headers["X-Forwarded-Proto"] == "https"
-        assert self.headers["X-Forwarded-For"] == "127.0.0.1"
+        expected = self.headers.get("X-Fixture-Source", "127.0.0.1")
+        assert self.headers["X-Forwarded-For"] == expected
+        assert self.headers["X-Real-IP"] == expected
+        assert self.headers.get("Forwarded") is None
         if self.server.server_port == 3101:
             if path == "/api/persona/public/agents":
                 assert self.headers.get("Authorization") is None
@@ -47,6 +51,11 @@ class Candidate(BaseHTTPRequestHandler):
             self.wfile.write(self.path.encode("ascii"))
 
     def do_POST(self):
+        if self.server.server_port == 8101 and self.path in ("/api/v1/auth/register", "/api/v1/auth/login"):
+            assert self.headers["X-Forwarded-For"] == self.headers.get("X-Fixture-Source", "127.0.0.1")
+            self.send_response(201 if self.path.endswith("register") else 200)
+            self.end_headers()
+            return
         assert self.server.server_port == 3101 and self.path in ("/api/persona/public/chat", "/api/persona/public/threads")
         assert self.headers.get("Cookie") == "cloudpilot_public_guest=fixture-guest"
         assert self.headers.get("Authorization") is None
@@ -84,8 +93,9 @@ def main(archive_path):
             return (templates / name).read_text().replace("/etc/nginx/cloudpilot/landing-headers.conf", str(site / "landing-headers.conf")) \
                 .replace("/etc/nginx/cloudpilot/", f"{root}/")
 
-        for name in ("access-closed.conf", "access-restricted.conf", "console-proxy.conf", "console-allowlist.conf",
-                     "persona-public-proxy.conf"):
+        for name in ("access-closed.conf", "access-restricted.conf", "access-public.conf", "console-proxy.conf",
+                     "console-allowlist.conf", "persona-public-proxy.conf", "console-public-proxy.conf",
+                     "console-public-limits.conf", "console-rate-limits.conf"):
             (root / name).write_text(read_template(name))
         ingress_marker = root / "ingress.open"
         barrier = (templates.parent / "aws" / "submission-ingress.nginx.inc").read_text()
@@ -97,27 +107,31 @@ def main(archive_path):
                  .replace("/etc/letsencrypt/live/getcloudpilot.in/fullchain.pem", str(root / "cert.pem"))
                  .replace("/etc/letsencrypt/live/getcloudpilot.in/privkey.pem", str(root / "key.pem")))
 
-        def request(path, status, method="GET", **headers):
+        def request(path, status, method="GET", source="127.0.0.1", **headers):
             with closing(HTTPSConnection("getcloudpilot.in", port, context=tls, timeout=5)) as conn:
-                conn._create_connection = lambda _address, *args: socket.create_connection(("127.0.0.1", port), *args)
-                conn.request(method, path, headers={"Host": "getcloudpilot.in", **headers})
+                conn._create_connection = lambda _address, *_args: socket.create_connection(("127.0.0.1", port), 5, (source, 0))
+                conn.request(method, path, headers={"Host": "getcloudpilot.in", "X-Fixture-Source": source, **headers})
                 response = conn.getresponse()
-                assert response.status == status, (path, response.status, status)
+                assert status is None or response.status == status, (path, response.status, status)
+                if status is None:
+                    return response.status
                 return response.headers, response.read()
 
         blocked = ("/api/persona/public", "/api/persona/public/chat", "/api/persona/public/threads/other",
                    "/api/persona/agents", "/api/persona/architect", "/health", "/metrics", "/api/v1/health/ready")
-        for mode in ("closed", "restricted", "maintenance", "denied"):
-            include = "closed" if mode == "closed" else "restricted"
+        for mode in ("closed", "restricted", "maintenance", "denied", "public", "public-maintenance"):
+            public = mode.startswith("public")
+            include = "public" if public else "closed" if mode == "closed" else "restricted"
             if mode == "denied":
                 (root / "console-allowlist.conf").write_text("deny all;\n")
             config = root / "nginx.conf"
             temp_paths = " ".join(f"{name}_temp_path {root}/{name};" for name in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
             site_config = vhost.replace("access-closed.conf", f"access-{include}.conf")
-            if mode == "maintenance":
+            if mode.endswith("maintenance"):
+                ingress_marker.unlink(missing_ok=True)
                 site_config = site_config.replace("server {", f"server {{ include {root}/submission-ingress.inc;", 1)
             config.write_text(f"master_process off; pid {root}/nginx.pid; error_log stderr; events {{}} http {{ access_log off; {temp_paths} "
-                              f"{site_config} }}")
+                              f"include {root}/console-rate-limits.conf; {site_config} }}")
             command = ["nginx", "-p", f"{root}/", "-c", str(config), "-e", "stderr"]
             subprocess.run([*command, "-t"], check=True)
             with subprocess.Popen([*command, "-g", "daemon off;"]) as nginx:
@@ -158,7 +172,7 @@ def main(archive_path):
                                      "/api/v1/github/installations/authorize/callback?code=fixture"):
                             assert request(path, 200)[1] == path.encode("ascii")
                         request("/socket.io/", 101, Upgrade="websocket", Connection="Upgrade")
-                    elif mode == "maintenance":
+                    elif mode.endswith("maintenance"):
                         request(workspace_path, 401)
                         request(workspace_path, 200, Cookie="__Host-cloudpilot_session=fixture")
                         request("/api/persona/public/agents", 200, **guest)
@@ -167,6 +181,38 @@ def main(archive_path):
                                      "/api/v1/github/webhook"):
                             assert request(path, 503, method="POST", **guest)[1] == b"cloudpilot submission ingress sealed\n"
                         ingress_marker.touch()
+                    elif mode == "public":
+                        # The old canary allowlist remains deny-all on disk. PUBLIC ignores it.
+                        for source in ("127.0.0.2", "127.0.0.3"):
+                            spoof = {"X-Forwarded-For": "203.0.113.9", "X-Real-IP": "203.0.113.9",
+                                     "Forwarded": "for=203.0.113.9"}
+                            request("/login", 200, source=source, **spoof)
+                            request("/signup", 200, source=source, **spoof)
+                            request("/api/v1/auth/register", 201, method="POST", source=source, **spoof)
+                            request("/api/v1/auth/login", 200, method="POST", source=source, **spoof)
+                            request("/api/v1/auth/github/start", 200, source=source, **spoof)
+                            request("/api/v1/auth/github/callback?code=fixture&state=fixture", 200, source=source)
+                            assert request("/dashboard", 302, source=source)[0]["Location"].endswith("/login")
+                            request("/dashboard/deployments", 200, source=source, Cookie="__Host-cloudpilot_session=fixture")
+                        request("/socket.io/", 401, Upgrade="websocket", Connection="Upgrade")
+                        request("/socket.io/", 101, Upgrade="websocket", Connection="Upgrade",
+                                Cookie="__Host-cloudpilot_session=fixture")
+                        request(workspace_path, 401)
+                        request(workspace_path, 200, Cookie="__Host-cloudpilot_session=fixture")
+                        for path in ("/api/v1/auth/session", "/api/v1/AUTH/session", "/_cloudpilot_session",
+                                     "/api/v1/monitoring/platform/overview", "/api/v1/alerts/platform/overview",
+                                     "/api/v1/internal/metrics", "/api/v1/github/webhook", "/api/v1/projects/a/internal",
+                                     "/api/v1/projects/a/deployments/b/admin", "/api/v1/auth/%73ession"):
+                            request(path, 404)
+                        for path in ("/api/v1/projects/a/deployments/b/logs", "/api/v1/projects/a/deployments/b/logs/download",
+                                     "/api/v1/projects/a/deployments/b/monitoring/current",
+                                     "/api/v1/projects/a/deployments/b/monitoring/history",
+                                     "/api/v1/projects/a/deployments/b/health", "/api/v1/projects/a/deployments/b/recoveries"):
+                            request(path, 200)
+                        with ThreadPoolExecutor(max_workers=16) as requests:
+                            statuses = list(requests.map(lambda _: request("/login", None, source="127.0.0.4"), range(60)))
+                        assert 429 in statuses and 200 in statuses, statuses
+                        request("/login", 200, source="127.0.0.5", **{"X-Forwarded-For": "127.0.0.4"})
                     else:
                         request(workspace_path, 403)
                         for path in ("/login", "/dashboard", "/api/v1/auth/github/start", "/socket.io/"):
