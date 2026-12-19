@@ -39,6 +39,14 @@ class AssignmentTests(unittest.TestCase):
         self.assertEqual(approved["api"]["MANUAL_RECOVERY_ENABLED"], "true")
         self.assertEqual(approved["worker"]["HEALTH_MONITORING_ENABLED"], "true")
 
+    def test_boot_recovery_requires_worker_specific_release_approval(self):
+        flag = "INFRASTRUCTURE_BOOT_RECOVERY_ENABLED"
+        self.assertEqual(POLICY["validate_assignments"]({"worker": {flag: "true"}}), {"worker": {flag: "true"}})
+        with self.assertRaises(ValueError):
+            POLICY["validate_assignments"]({"api": {flag: "true"}})
+        with self.assertRaises(ValueError):
+            POLICY["validate_assignments"]({"worker": {flag: "true", "AUTO_RECOVERY_ENABLED": "true"}})
+
     def test_baseline_only_validates_to_empty(self):
         self.assertEqual(POLICY["validate_assignments"]({}), {})
 

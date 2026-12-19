@@ -913,6 +913,7 @@ const runtimeWorker =
 
             {
               executor: runtimeExecutor,
+              bootDispatchAllowed: async () => await redisRuntimeWritesAllowed(),
             },
           );
         },
@@ -935,6 +936,8 @@ async function reconcileRuntimeOnce(phase: "startup" | "periodic", signal: Abort
       concurrency: workerEnv.RUNTIME_RECONCILIATION_CONCURRENCY,
       limit: workerEnv.RUNTIME_RECONCILIATION_LIMIT,
       bindHost: runtimeBindHost(),
+      bootRecovery: workerEnv.INFRASTRUCTURE_BOOT_RECOVERY_ENABLED && workerEnv.RUNTIME_EXECUTOR === "isolated",
+      dispatchAllowed: workerEnv.INFRASTRUCTURE_BOOT_RECOVERY_ENABLED && await redisRuntimeWritesAllowed(),
     });
     const level = summary.complete ? "info" : "warn";
     workerLogger[level]({ workerId, phase, ...summary }, "Runtime reconciliation pass finished");
@@ -2256,6 +2259,11 @@ async function activateWorkers(): Promise<void> {
 // ==================================================
 
 const REDIS_PROBE_TIMEOUT_MS = 5_000;
+
+async function redisRuntimeWritesAllowed(): Promise<boolean> {
+  return await probeQueueWriteAccess(workerConnection,
+    `${workerEnv.QUEUE_PREFIX}:${QUEUE_NAMES.runtime}:__boot_probe__${Date.now()}`, REDIS_PROBE_TIMEOUT_MS) === true;
+}
 
 async function redisQueueWritesAllowed(): Promise<boolean | null> {
   const key =

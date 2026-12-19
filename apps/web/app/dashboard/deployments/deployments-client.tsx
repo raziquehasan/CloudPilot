@@ -73,6 +73,8 @@ type DeploymentRuntime = {
   id: string;
   runtimeAttempt: number;
   status: RuntimeStatus;
+  desiredState?: string | null;
+  infrastructureRecovery?: { state: string; createdAt: string } | null;
   containerName: string | null;
   containerPort: number | null;
   hostPort: number | null;
@@ -739,7 +741,7 @@ function isPermissionError(
 function getAllowedRuntimeActions(
   runtime: DeploymentRuntime,
 ): readonly RuntimeAction[] {
-  if (!runtime) {
+  if (!runtime || ["PENDING", "ISSUING", "REVIEW"].includes(runtime.infrastructureRecovery?.state ?? "")) {
     return [];
   }
 
@@ -767,6 +769,7 @@ function isRuntimeActionAllowed(
 function isDeploymentActive(
   item: Deployment,
 ): boolean {
+  if (["PENDING", "ISSUING"].includes(item.runtime?.infrastructureRecovery?.state ?? "")) return true;
   if (
     item.status === "BUILD_SUCCEEDED" &&
     !item.runtime
@@ -1103,6 +1106,15 @@ function RuntimeControls({
       <StatusBadge
         status={runtime.status}
       />
+      {runtime.infrastructureRecovery?.state === "PENDING" && (
+        <span className="text-xs text-zinc-500">Infrastructure recovery queued</span>
+      )}
+      {runtime.infrastructureRecovery?.state === "ISSUING" && (
+        <span className="text-xs text-zinc-500">Infrastructure recovery in progress</span>
+      )}
+      {runtime.infrastructureRecovery?.state === "REVIEW" && (
+        <span className="text-xs text-red-600 dark:text-red-400">Infrastructure recovery needs review</span>
+      )}
 
       {runtime.hostPort !== null &&
         runtime.hostBindingAddress && (

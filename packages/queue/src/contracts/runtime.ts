@@ -342,6 +342,7 @@ export const runtimeJobActions = Object.freeze([
   "stop",
   "restart",
   "recover",
+  "boot",
 ] as const);
 
 export type RuntimeJobAction =

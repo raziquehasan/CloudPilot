@@ -44,6 +44,7 @@ import {
 import { ImageRegistry, isImmutableImageId } from "./image-registry.js";
 import { extractTar, TarExtractionError } from "./tar-extract.js";
 import { logger } from "./log.js";
+import { readInfrastructureGeneration } from "./infrastructure-generation.js";
 import {
   executeBuildKit,
   type BuildKitExecutionOptions,
@@ -164,6 +165,7 @@ interface DockerContainerInspect {
     Running?: boolean;
     ExitCode?: number;
     StartedAt?: string;
+    FinishedAt?: string;
     Restarting?: boolean;
     Paused?: boolean;
     Dead?: boolean;
@@ -171,10 +173,31 @@ interface DockerContainerInspect {
   RestartCount?: number;
   Config?: {
     Image?: string;
+    User?: string;
     Labels?: Record<string, string> | null;
   };
   HostConfig?: {
     Privileged?: boolean;
+    Runtime?: string;
+    NetworkMode?: string;
+    ReadonlyRootfs?: boolean;
+    IpcMode?: string;
+    CapDrop?: string[];
+    CapAdd?: string[] | null;
+    SecurityOpt?: string[];
+    NanoCpus?: number;
+    Memory?: number;
+    MemorySwap?: number;
+    PidsLimit?: number;
+    RestartPolicy?: { Name?: string };
+    Binds?: string[] | null;
+    PidMode?: string;
+    UTSMode?: string;
+    VolumesFrom?: string[] | null;
+    Devices?: unknown[];
+    DeviceRequests?: unknown[] | null;
+    Mounts?: Array<{ Type?: string; Source?: string; Target?: string; ReadOnly?: boolean }>;
+
     PortBindings?: Record<
       string,
       Array<{ HostIp?: string; HostPort?: string }> | null
@@ -362,6 +385,7 @@ export function createServer(
   env: BackendEnv,
   dockerClient?: DockerApi,
   buildDeps?: SecureBuildDeps,
+  generationReader = readInfrastructureGeneration,
 ): IsolatedBackendApp {
   const app = express() as IsolatedBackendApp;
   const docker: DockerApi =
@@ -1484,6 +1508,108 @@ export function createServer(
       }
     },
   );
+
+  // Separate versioned endpoint keeps the ordinary inspection contract
+  // compatible with workers from the previous signed release.
+  app.get("/v1/containers/:id/boot-evidence", requireRole(env, "runtime"), async (req, res) => {
+    try {
+      const id = param(req.params.id);
+      const before = await generationReader(env.STATE_ROOT);
+      const entry = await ownedContainer(id);
+      const after = await generationReader(env.STATE_ROOT);
+      if (!entry || entry.Id !== id || before.generation !== after.generation) {
+        res.status(409).json({ error: "boot_evidence_unavailable" });
+        return;
+      }
+      const previous = after.previousStop;
+      const portBindings = Object.entries(entry.NetworkSettings?.Ports ?? {}).filter(([, bindings]) => bindings !== null);
+      const binding = portBindings.length === 1 && portBindings[0]?.[1]?.length === 1 ? portBindings[0][1][0] : null;
+      const observedPort = binding?.HostIp === env.HOST_BIND_ADDRESS ? Number(binding.HostPort) : null;
+      res.json({ backendId: env.BACKEND_ID, ...after,
+        previousStop: previous && previous.containers[id]
+          ? { generation: previous.generation, at: previous.at, sourceStartedAt: previous.containers[id] } : null,
+        hostPort: entry.State?.Running && Number.isInteger(observedPort) && observedPort! > 0 && observedPort! <= 65535 ? observedPort : null,
+        dockerStartedAt: entry.State?.StartedAt ?? null, finishedAt: entry.State?.FinishedAt ?? null });
+    } catch {
+      res.status(503).json({ error: "boot_evidence_unavailable" });
+    }
+  });
+
+  const bootStartSchema = z.object({
+    generation: z.string(), sourceGeneration: z.string(), sourceStartedAt: z.string(),
+    imageId: z.string(), labels: z.record(z.string(), z.string()), networkName: z.string(),
+    containerPort: z.number().int().min(1).max(65535), bindHost: z.string(),
+  }).strict();
+
+  const bootStarts = new Set<string>();
+  app.post("/v1/containers/:id/boot-start", requireRole(env, "runtime"), async (req, res) => {
+    if (!env.DEDICATED_HOST || !env.EGRESS_RESTRICTED) { res.status(409).json({ error: "boot_isolation_unavailable" }); return; }
+    const parsed = bootStartSchema.safeParse(req.body);
+    if (!parsed.success) { res.status(400).json({ error: "invalid_boot_start" }); return; }
+    const input = parsed.data;
+    const id = param(req.params.id);
+    if (bootStarts.has(id)) { res.status(503).json({ error: "boot_start_in_progress" }); return; }
+    bootStarts.add(id);
+    try {
+      const marker = await generationReader(env.STATE_ROOT);
+      const entry = await ownedContainer(id);
+      const labels = entry?.Config?.Labels ?? {};
+      const config = entry?.HostConfig;
+      const scope = networkScope(input.networkName, input.labels);
+      const networks = Object.entries(entry?.NetworkSettings?.Networks ?? {});
+      const networkId = scope && ownedNetworkId(await inspectNetwork(input.networkName), input.networkName, scope);
+      const bindings = Object.entries(config?.PortBindings ?? {});
+      const [portKey, ports] = bindings[0] ?? [];
+      const mounts = config?.Mounts ?? [];
+      const safeMount = mounts.length === 1 && mounts[0]?.Type === "bind" &&
+        mounts[0].Source === "/etc/cloudpilot/runtime/resolv.conf" && mounts[0].Target === "/etc/resolv.conf" && mounts[0].ReadOnly === true;
+      if (!entry || !/^[0-9a-f]{64}$/u.test(id) || entry.Id !== id ||
+          !isImmutableImageId(input.imageId) || entry.Image !== input.imageId ||
+          labels["cloudpilot.image-id"] !== input.imageId ||
+          !Object.entries(input.labels).every(([key, value]) => labels[key] === value) ||
+          !NETWORK_SCOPE_ID.test(input.labels["cloudpilot.deploymentId"] ?? "") ||
+          !NETWORK_SCOPE_ID.test(input.labels["cloudpilot.runtimeInstanceId"] ?? "") ||
+          !/^[1-9][0-9]*$/u.test(input.labels["cloudpilot.attempt"] ?? "") ||
+          !scope || !networkId || networks.length !== 1 || networks[0]?.[0] !== input.networkName ||
+          networks[0]?.[1].NetworkID !== networkId || config?.NetworkMode !== networkId ||
+          input.bindHost !== env.HOST_BIND_ADDRESS || bindings.length !== 1 || portKey !== `${input.containerPort}/tcp` ||
+          ports?.length !== 1 || ports[0]?.HostIp !== input.bindHost ||
+          config.Privileged !== false || config.Runtime !== "runsc" || entry.Config?.User !== "1000:1000" ||
+          config.ReadonlyRootfs !== true || config.IpcMode !== "private" || !config.CapDrop?.includes("ALL") ||
+          (config.CapAdd?.length ?? 0) !== 0 || !config.SecurityOpt?.includes("no-new-privileges:true") || config.SecurityOpt.length !== 1 ||
+          config.PidMode === "host" || config.UTSMode === "host" || (config.VolumesFrom?.length ?? 0) !== 0 ||
+          !(Number(config.NanoCpus) > 0) || !(Number(config.Memory) > 0) || config.MemorySwap !== config.Memory || !(Number(config.PidsLimit) > 0) ||
+          config.RestartPolicy?.Name !== "no" || !safeMount || (config.Binds?.length ?? 0) !== 0 ||
+          (config.Devices?.length ?? 0) !== 0 || (config.DeviceRequests?.length ?? 0) !== 0 ||
+          marker.generation !== input.generation || marker.previousStop?.generation !== input.sourceGeneration || marker.previousStop.containers[id] !== input.sourceStartedAt) {
+        res.status(409).json({ error: "boot_start_identity_mismatch" }); return;
+      }
+      const image = await withImageLock(input.imageId, async () => registry.isManaged(input.imageId) ? resolveImageId(input.imageId) : null);
+      if (image !== input.imageId) { res.status(409).json({ error: "boot_start_image_unavailable" }); return; }
+      const state = entry.State;
+      // A repeated start after an ambiguous response is safe only while the
+      // exact source startup remains exited. A later crash must not restart.
+      if (state?.Running === true && state.Status === "running" && Date.parse(state.StartedAt ?? "") > Date.parse(input.sourceStartedAt)) {
+        res.status(204).end(); return;
+      }
+      const finished = Date.parse(state?.FinishedAt ?? "");
+      const stopped = Date.parse(marker.previousStop.at);
+      if (state?.Status !== "exited" || state.Running !== false || state.StartedAt !== input.sourceStartedAt ||
+          !(finished >= stopped && finished <= stopped + 180_000 && finished <= Date.parse(marker.startedAt)) ||
+          (await generationReader(env.STATE_ROOT)).generation !== marker.generation) {
+        res.status(409).json({ error: "boot_start_evidence_mismatch" }); return;
+      }
+      const result = await docker.request("POST", `/containers/${encodeURIComponent(id)}/start`,
+        { timeoutMs: env.CONTAINER_START_TIMEOUT_MS + 30_000 });
+      result.body.resume();
+      if (result.status !== 204 && result.status !== 304) { res.status(502).json({ error: "boot_start_failed" }); return; }
+      res.status(204).end();
+    } catch {
+      res.status(503).json({ error: "boot_start_unavailable" });
+    } finally {
+      bootStarts.delete(id);
+    }
+  });
 
   app.post(
     "/v1/containers/:id/start",

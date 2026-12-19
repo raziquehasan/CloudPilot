@@ -1699,6 +1699,7 @@ async function settleSuccess(
               runtimeAttempt: 1,
 
               status: "QUEUED",
+              desiredState: "RUNNING",
 
               imageId: artifact.imageId,
 

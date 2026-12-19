@@ -103,7 +103,17 @@ install -d -m 0755 /etc/systemd/system/cloudpilot-execution-backend-sealed.servi
 install -m 0644 "$HERE/systemd/cloudpilot-execution-backend-sealed.service.d/10-socket-readiness.conf" \
     /etc/systemd/system/cloudpilot-execution-backend-sealed.service.d/10-socket-readiness.conf
 
+# The existing backend state bind mount supplies this root-written observation.
+install -m 0755 "$HERE/bin/cloudpilot-docker-generation.py" /usr/local/bin/cloudpilot-docker-generation.py
+install -d -m 0755 /etc/systemd/system/docker.service.d
+install -m 0644 "$HERE/systemd/docker.service.d/20-cloudpilot-generation.conf" \
+    /etc/systemd/system/docker.service.d/20-cloudpilot-generation.conf
 systemctl daemon-reload
+# Establish the current live invocation without restarting Docker.
+if systemctl is-active --quiet docker.service; then
+    INVOCATION_ID=$(systemctl show docker.service --property=InvocationID --value) \
+        /usr/local/bin/cloudpilot-docker-generation.py start
+fi
 systemctl enable cloudpilot-buildkit-patched.service cloudpilot-buildkit-health.timer
 
 # --- 6. Start order --------------------------------------------------------

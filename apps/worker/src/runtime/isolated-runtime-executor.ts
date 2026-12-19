@@ -43,6 +43,7 @@
  */
 
 import { z } from "zod";
+import { workerEnv } from "../config/env.js";
 
 import type {
   ContainerInspection,
@@ -51,6 +52,8 @@ import type {
   CreatedContainer,
   HostingPeerEndpoint,
   ImageVerification,
+  InfrastructureBootEvidence,
+  InfrastructureBootStart,
   InspectHostingPeerInput,
   RuntimeCapabilities,
   RuntimeExecutor,
@@ -331,6 +334,26 @@ export class IsolatedRuntimeExecutor implements RuntimeExecutor {
     }
 
     return parsed;
+  }
+
+  async inspectBootEvidence(id: string, signal: AbortSignal): Promise<InfrastructureBootEvidence> {
+    const response = await isolatedBackendRequest("runtime", "GET", `/v1/containers/${pathSegment(id)}/boot-evidence`, { signal });
+    const generation = z.string().regex(/^[0-9a-f-]{36}:[0-9a-f]{32}$/u);
+    const evidence = await parseJson(response, z.object({
+      backendId: z.string(), generation, stopping: z.literal(false), startedAt: z.string().datetime({ offset: true }),
+      previousStop: z.object({ generation, at: z.string().datetime({ offset: true }), sourceStartedAt: z.string() }).nullable(),
+      dockerStartedAt: z.string().nullable(), finishedAt: z.string().nullable(), hostPort: z.number().int().min(1).max(65535).nullable(),
+    }).strict());
+    if (!evidence || !workerEnv.ISOLATED_BACKEND_ID || evidence.backendId !== workerEnv.ISOLATED_BACKEND_ID) {
+      throw new Error("Authenticated infrastructure evidence unavailable");
+    }
+    return evidence;
+  }
+
+  async startOwnedAfterBoot(id: string, input: InfrastructureBootStart, signal: AbortSignal): Promise<void> {
+    await isolatedBackendRequest("runtime", "POST", `/v1/containers/${pathSegment(id)}/boot-start`, {
+      body: JSON.stringify(input), headers: { "content-type": "application/json" }, signal,
+    });
   }
 
   async startContainer(

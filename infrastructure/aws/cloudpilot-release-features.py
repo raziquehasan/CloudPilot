@@ -33,7 +33,7 @@ ROLES = ("api", "web", "worker")
 APPROVABLE = {
     "api": {"AWS_INVENTORY_ENABLED", "MANUAL_RECOVERY_ENABLED"},
     "web": set(),
-    "worker": {"MANUAL_RECOVERY_ENABLED", "HEALTH_MONITORING_ENABLED"},
+    "worker": {"MANUAL_RECOVERY_ENABLED", "HEALTH_MONITORING_ENABLED", "INFRASTRUCTURE_BOOT_RECOVERY_ENABLED"},
 }
 
 # Flags that must remain disabled on every release. Automatic recovery needs
