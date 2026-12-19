@@ -194,7 +194,7 @@ redis-cli -p 56379 ACL SETUSER default off >/dev/null
 redis() { REDISCLI_AUTH=fixture-redis-admin redis-cli -p 56379 --user fixture_admin "$@"; }
 redis ACL SETUSER fixture_app on '>fixture-app' '~rehearsal:*' '+@all' >/dev/null
 if [[ $scenario == public-console ]]; then
-  redis ACL SETUSER fixture_app '&cloudpilot:logs:*' >/dev/null
+  redis ACL SETUSER fixture_app '&cloudpilot:logs:*' '&cloudpilot:logs:deployment:*' >/dev/null
 fi
 redis ACL SETUSER fixture_producer on '>fixture-producer' '~rehearsal:*' '+@all' >/dev/null
 redis ACL SETUSER fixture_observer on '>fixture-observer' '~rehearsal:*' \

@@ -177,14 +177,27 @@ class SubmissionRedis(unittest.TestCase):
         self.assertEqual(call("ACL", "SETUSER", "default", "reset"), "OK")
         config = {"observer": "fixture_observer", "persona": "fixture_persona",
                   "queue_prefix": "fixture-submission", "log_prefix": "fixture-submission-logs"}
+
+        def verify_log_topics():
+            pattern = f"{config['log_prefix']}:deployment:*"
+            channel = f"{config['log_prefix']}:deployment:fixture"
+            self.assertEqual(call("ACL", "DRYRUN", "cloudpilot-api", "PSUBSCRIBE", pattern), "OK")
+            self.assertEqual(call("ACL", "DRYRUN", "cloudpilot-worker", "PUBLISH", channel, "fixture"), "OK")
+            self.assertNotEqual(call("ACL", "DRYRUN", "cloudpilot-api", "PSUBSCRIBE", "other:deployment:*"), "OK")
+            self.assertNotEqual(call("ACL", "DRYRUN", "cloudpilot-worker", "PSUBSCRIBE", pattern), "OK")
+            self.assertNotEqual(call("ACL", "DRYRUN", "fixture_observer", "PSUBSCRIBE", pattern), "OK")
+            self.assertNotEqual(call("ACL", "DRYRUN", "fixture_persona", "PSUBSCRIBE", pattern), "OK")
+
         with tempfile.TemporaryDirectory() as scratch:
             receipt = Path(scratch) / "state.sha256"
             with patch.dict(tool["ACL"], secret=lambda path: path.read_text().strip()):
                 tool["apply"](call, config, administrator, "open", receipt)
+                verify_log_topics()
                 self.queue("drain")
                 tool["apply"](call, config, administrator, "sealed", receipt)
                 self.assertEqual(call("ACL", "LOAD"), "OK")
                 tool["verify"](call, config, administrator, "sealed", receipt)
+                verify_log_topics()
                 self.queue("sealed")
                 self.assertEqual(self.call("fixture_observer", "LLEN", "fixture-submission:deployment:wait"), 0)
                 persona_acl = tool["ACL"]["verify_acl"]

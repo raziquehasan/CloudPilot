@@ -25,6 +25,8 @@ on:
       - infrastructure/nginx/cloudpilot-site.conf
       - infrastructure/nginx/console-*.conf
       - infrastructure/aws/submission-ingress.nginx.inc
+      - infrastructure/aws/cloudpilot-submission-redis*
+      - infrastructure/aws/cloudpilot-submission-containment.test.py
       - infrastructure/aws/cloudpilot-console-access*
       - infrastructure/nginx/test-routing.py
       - apps/web/lib/assistant-gateway.ts

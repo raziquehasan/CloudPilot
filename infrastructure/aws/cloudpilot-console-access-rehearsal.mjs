@@ -41,6 +41,10 @@ try {
   );
   assert.equal((await subscribe(fixture.own, fixture.deployment)).ok, true);
   assert.equal((await subscribe(fixture.foreign, fixture.otherDeployment)).ok, false);
+  const patternCount = execFileSync("redis-cli", ["-h", "127.0.0.1", "-p", "56379", "--user", "fixture_admin", "PUBSUB", "NUMPAT"], {
+    env: { ...process.env, REDISCLI_AUTH: "fixture-redis-admin" }, encoding: "utf8",
+  });
+  assert.ok(Number(patternCount.trim()) >= 1, "Gateway deployment-log pattern subscription missing");
   assert.match(fixture.deployment, /^[a-f0-9-]{36}$/);
   const live = new Promise((resolve, reject) => {
     const seen = new Set();
