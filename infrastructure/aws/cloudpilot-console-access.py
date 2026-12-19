@@ -175,7 +175,7 @@ def render(package, record):
             rendered[name] = contents
     selected = rendered[access]
     if mode == "PUBLIC" and record["alerts"] == "dedicated":
-        start = selected.index(b"location ~ ^/api/v1/alerts/")
+        start = selected.index(b'location ~ "^/api/v1/alerts/')
         end = selected.index(b"\n}", start)
         selected = selected[:start] + selected[start:end].replace(b"127.0.0.1:8101", b"127.0.0.1:8102") + selected[end:]
     rendered["access.conf"] = selected
@@ -235,7 +235,8 @@ def verify_live():
             and read(MANAGER) == read(package / "cloudpilot-console-access.py"), "installed-console-configuration-changed")
     # -T validates the complete configuration and proves the managed files are included.
     config = run("nginx", "-T")
-    require(not re.search(rb"(?m)^\s*(?:set_real_ip_from|real_ip_header)\s", config), "unapproved-real-ip-rewrite")
+    uncommented = re.sub(rb"(?m)#.*$", b"", config)
+    require(not re.search(rb"\b(?:set_real_ip_from|real_ip_header)\s", uncommented), "unapproved-real-ip-rewrite")
     for path in (RATES, ROOT / "current/access.conf", ROOT / "current/submission-ingress.nginx.inc"):
         require(f"# configuration file {path}:".encode() in config, "managed-include-not-loaded")
     require(rendered["site.conf"].rstrip() in config, "managed-site-not-loaded")

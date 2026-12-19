@@ -100,7 +100,7 @@ class ConsoleAccessTests(unittest.TestCase):
             self.nginx.terminate()
             self.nginx.wait(timeout=10)
 
-    def package(self, mode, reference):
+    def package(self, mode, reference, alerts="primary"):
         package = self.base / reference
         package.mkdir()
         for name in access.FILES:
@@ -119,7 +119,7 @@ class ConsoleAccessTests(unittest.TestCase):
         # A deliberately denied CIDR verifies that public mode has no canary dependency.
         (package / "console-allowlist.conf").write_text("allow 192.0.2.1;\ndeny all;\n")
         manifest = package / access.MANIFEST
-        manifest.write_bytes(access.json_bytes(access.manifest(package, "a" * 40, mode, reference, "primary")))
+        manifest.write_bytes(access.json_bytes(access.manifest(package, "a" * 40, mode, reference, alerts)))
         access.run("openssl", "dgst", "-sha256", "-sign", str(self.key), "-out", str(package / access.SIGNATURE), str(manifest))
         return package, access.digest(manifest.read_bytes())
 
@@ -141,6 +141,17 @@ class ConsoleAccessTests(unittest.TestCase):
         with self.assertRaisesRegex(access.Refusal, "approval-or-signer"):
             self.activate(public, "b" * 64, bootstrap=True)
         self.assertFalse(self.root.exists())
+        extra = public / "unexpected.conf"
+        extra.write_text("fixture")
+        with self.assertRaisesRegex(access.Refusal, "unexpected-package-files"):
+            self.activate(public, public_pin, bootstrap=True)
+        extra.unlink()
+        config = public / "access-public.conf"
+        original = config.read_bytes()
+        config.write_bytes(original + b"\n# unsigned change\n")
+        with self.assertRaisesRegex(access.Refusal, "package-checksum-mismatch"):
+            self.activate(public, public_pin, bootstrap=True)
+        config.write_bytes(original)
 
         self.activate(closed, closed_pin, bootstrap=True)
         self.assertEqual(access.verify_live()["mode"], "CLOSED")
@@ -183,6 +194,11 @@ class ConsoleAccessTests(unittest.TestCase):
             access.verify_live()
         signature.write_bytes(original)
         self.assertEqual(access.verify_live()["mode"], "PUBLIC")
+        dedicated, dedicated_pin = self.package("PUBLIC", "dedicated-alerts-approval", alerts="dedicated")
+        self.activate(dedicated, dedicated_pin)
+        _, selected = access.active_generation()
+        self.assertIn(b"proxy_pass http://127.0.0.1:8102;", (selected / "access.conf").read_bytes())
+        self.assertEqual(access.verify_live()["alerts"], "dedicated")
         self.activate(closed, closed_pin)
         self.assertEqual(access.verify_live()["mode"], "CLOSED")
 

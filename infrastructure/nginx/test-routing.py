@@ -202,13 +202,13 @@ def main(archive_path):
                         for path in ("/api/v1/auth/session", "/api/v1/AUTH/session", "/_cloudpilot_session",
                                      "/api/v1/monitoring/platform/overview", "/api/v1/alerts/platform/overview",
                                      "/api/v1/internal/metrics", "/api/v1/github/webhook", "/api/v1/projects/a/internal",
-                                     "/api/v1/projects/a/deployments/b/admin", "/api/v1/auth/%73ession"):
+                                     "/api/v1/projects/a/deployments/b/admin", "/api/v1/auth/%73ession",
+                                     "/api/v1/projects/internal", "/api/v1/alerts/rules/internal"):
                             request(path, 404)
-                        for path in ("/api/v1/projects/a/deployments/b/logs", "/api/v1/projects/a/deployments/b/logs/download",
-                                     "/api/v1/projects/a/deployments/b/monitoring/current",
-                                     "/api/v1/projects/a/deployments/b/monitoring/history",
-                                     "/api/v1/projects/a/deployments/b/health", "/api/v1/projects/a/deployments/b/recoveries"):
-                            request(path, 200)
+                        deployment = "/api/v1/projects/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/deployments/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+                        for path in ("logs", "logs/download", "monitoring/current", "monitoring/history", "health", "recoveries"):
+                            request(f"{deployment}/{path}", 200)
+                        request(f"{deployment}/internal", 404)
                         with ThreadPoolExecutor(max_workers=16) as requests:
                             statuses = list(requests.map(lambda _: request("/login", None, source="127.0.0.4"), range(60)))
                         assert 429 in statuses and 200 in statuses, statuses

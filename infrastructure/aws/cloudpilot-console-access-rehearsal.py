@@ -113,13 +113,17 @@ def main(application):
         subprocess.run(["node", str(Path(__file__).with_suffix(".mjs")), str(application)],
                        input=json.dumps(dict(cookie=cookie, own=own, foreign=foreign, deployment=deployments[0],
                                              otherDeployment=deployments[1])), text=True, check=True, timeout=30)
+        _, logs = request(current + "/logs", 200, cookie=cookie)
+        assert b"fixture-build-log" in logs and b"fixture-runtime-log" in logs
     finally:
         for deployment in deployments:
             sql(f"DELETE FROM public.deployments WHERE id='{deployment}';")
     # The actual runtime endpoints bind to loopback; their names are never routed by the console.
-    for port in (8101, 3101, 55432, 56379):
+    for port in (8101, 3101):
         endpoints = subprocess.check_output(["ss", "-Hlt", f"sport = :{port}"], text=True).splitlines()
         assert endpoints and all(line.split()[3] == f"127.0.0.1:{port}" for line in endpoints), port
+    for container, internal, port in (("release-fixture-pg", "5432/tcp", 55432), ("release-fixture-redis", "6379/tcp", 56379)):
+        assert subprocess.check_output(["docker", "port", container, internal], text=True).strip() == f"127.0.0.1:{port}"
     print("PASS public HTTPS authentication, CSRF, tenant isolation, monitoring authorization, and private listeners")
 
 

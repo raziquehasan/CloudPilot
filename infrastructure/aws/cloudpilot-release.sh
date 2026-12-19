@@ -793,7 +793,7 @@ verify_console_access() {
   if [[ $phase6 == yes && ( -e /etc/nginx/cloudpilot/console-access || -L /etc/nginx/cloudpilot/console-access ||
                             -e /etc/systemd/system/nginx.service.d/90-cloudpilot-console-access.conf ) ]]; then
     local access_manager=/usr/local/libexec/cloudpilot/console-access.py
-    step=console-access-integrity
+    step='console-access-integrity'
     [[ -f $access_manager && ! -L $access_manager && $(stat -c '%u:%a:%h' "$access_manager") == 0:644:1 ]] || fail
     bounded 60s python3 -I "$access_manager" verify-live >/dev/null || fail
   fi

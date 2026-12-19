@@ -63,12 +63,14 @@ try {
       SELECT "workspaceId","projectId",id,'BUILD','STDOUT','INFO','fixture-build-log',1,now() FROM deployments WHERE id='${fixture.deployment}';
       INSERT INTO deployment_log_entries ("workspaceId","projectId","deploymentId",source,stream,level,message,sequence,"eventTimestamp")
       SELECT "workspaceId","projectId",id,'RUNTIME','STDOUT','INFO','fixture-runtime-log',2,now() FROM deployments WHERE id='${fixture.deployment}';
+      INSERT INTO deployment_log_sequences ("workspaceId","deploymentId",value)
+      SELECT "workspaceId",id,2 FROM deployments WHERE id='${fixture.deployment}';
       INSERT INTO deployment_log_notification_outbox ("workspaceId","projectId","deploymentId","fromSequence","toSequence")
       SELECT "workspaceId","projectId",id,1,2 FROM deployments WHERE id='${fixture.deployment}';
       COMMIT;`,
   });
   await live;
-  console.log("PASS authenticated public WebSocket and cross-tenant log subscription refusal");
+  console.log("PASS authenticated public WebSocket, committed build/runtime log delivery and cross-tenant subscription refusal");
 } finally {
   signedIn.client.disconnect();
   agent.destroy();

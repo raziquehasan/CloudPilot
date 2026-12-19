@@ -21,9 +21,10 @@ on:
       - infrastructure/nginx/*persona*
       - infrastructure/aws/cloudpilot-persona-activation.sh
       - infrastructure/aws/cloudpilot-persona-redis-acl.py
-      - infrastructure/nginx/access-restricted.conf
-      - infrastructure/nginx/access-public.conf
+      - infrastructure/nginx/access-*.conf
+      - infrastructure/nginx/cloudpilot-site.conf
       - infrastructure/nginx/console-*.conf
+      - infrastructure/aws/submission-ingress.nginx.inc
       - infrastructure/aws/cloudpilot-console-access*
       - infrastructure/nginx/test-routing.py
       - apps/web/lib/assistant-gateway.ts
