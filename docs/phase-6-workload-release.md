@@ -252,7 +252,9 @@ sudo nginx -t
 sudo stat -c '%U:%G:%a %n' /run/cloudpilot-hosting /run/cloudpilot-hosting/edge.sock
 ```
 
-Keep the console behind the closed access include during cutover. Retain a private copy of the previous control-plane Nginx files. Under the existing ingress approval procedure, stage the signed toolkit's `cloudpilot-site.conf` and `access-restricted.conf` at their approved installed paths.
+For a host with managed console access, retain the independently approved access mode and seal submissions during cutover. Run `sudo python3 -I /usr/local/libexec/cloudpilot/console-access.py verify-live` before and after the release. The release runner also verifies the managed state under its lock. The access mode, site and Nginx includes are maintained by the [signed access-mode procedure](production-console-access.md). The following legacy ingress staging instructions apply only to hosts that have yet to bootstrap managed console access.
+
+Keep the legacy console behind the closed access include during cutover. Retain a private copy of the previous control-plane Nginx files. Under the existing ingress approval procedure, stage the signed toolkit's `cloudpilot-site.conf` and `access-restricted.conf` at their approved installed paths.
 
 For Phase 6.1, also stage the signed `persona-public-proxy.conf` at `/etc/nginx/cloudpilot/persona-public-proxy.conf`, owned by root with mode `0644`, before installing the restricted access include that references it. Preserve the previous files and record whether the Persona include existed before the change.
 
@@ -299,4 +301,4 @@ sudo "$tool/cloudpilot-release.sh" --phase6 "$PHASE6_COMMIT" rollback
 sudo nginx -t
 ```
 
-Restore the previous control-plane Nginx configuration with ingress still contained, run `sudo nginx -t && sudo systemctl reload nginx`, and verify the previous console before requesting permission to reopen it.
+With managed access, verify the retained signed mode and the previous application on the approved production edge ports. Change the access mode through the separately signed procedure only. On legacy hosts, restore the previous control-plane Nginx configuration with ingress still contained, run `sudo nginx -t && sudo systemctl reload nginx`, and verify the previous console before requesting permission to reopen it.

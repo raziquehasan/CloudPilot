@@ -106,15 +106,20 @@ for unit in cloudpilot-api.service cloudpilot-web.service cloudpilot-worker.serv
   [[ $(systemctl show "$unit" -p WorkingDirectory --value) == "/home/ubuntu/cloudpilot-releases/$old" ]]
 done
 sudo install -d -o root -g root -m 0755 /var/lib/cloudpilot-submission
-sudo install -o root -g root -m 0644 "$tool/submission-ingress.nginx.inc" /etc/nginx/cloudpilot/submission-ingress.inc
-read -rp 'Verified real control-plane HTTPS vhost file: ' vhost
-[[ $(sudo readlink -e "$vhost") == "$vhost" ]]
-sudo cp --preserve=all "$vhost" "$stage/vhost.previous"
-sudoedit "$vhost"
-# In the getcloudpilot.in HTTPS server block add exactly:
-# include /etc/nginx/cloudpilot/submission-ingress.inc;
-sudo nginx -t
-sudo systemctl reload nginx
+if sudo test -d /etc/nginx/cloudpilot/console-access; then
+  # The signed managed vhost already includes the durable submission barrier.
+  sudo python3 -I /usr/local/libexec/cloudpilot/console-access.py verify-live
+else
+  sudo install -o root -g root -m 0644 "$tool/submission-ingress.nginx.inc" /etc/nginx/cloudpilot/submission-ingress.inc
+  read -rp 'Verified real control-plane HTTPS vhost file: ' vhost
+  [[ $(sudo readlink -e "$vhost") == "$vhost" ]]
+  sudo cp --preserve=all "$vhost" "$stage/vhost.previous"
+  sudoedit "$vhost"
+  # In the getcloudpilot.in HTTPS server block add exactly:
+  # include /etc/nginx/cloudpilot/submission-ingress.inc;
+  sudo nginx -t
+  sudo systemctl reload nginx
+fi
 sudo rm -f /var/lib/cloudpilot-submission/ingress.open
 probe=$(curl -fsS --resolve getcloudpilot.in:443:127.0.0.1 https://getcloudpilot.in/ -o /dev/null -w '%{http_code}')
 [[ $probe == 200 ]]

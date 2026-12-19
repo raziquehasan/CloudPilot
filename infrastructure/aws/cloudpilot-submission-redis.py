@@ -47,11 +47,14 @@ def profiles(config, mode, setinfo=False):
     queue_keys = tuple(f"{prefix}:{queue}:*" for queue in QUEUES)
     heartbeat = (f"{prefix}:worker-heartbeat:*", f"{prefix}:worker-heartbeats:*")
     log_topics = (f"&{config['log_prefix']}:*",)
+    # Redis requires an exact channel-pattern ACL for PSUBSCRIBE, even when
+    # a broader channel glob already permits publishing to the same topic.
+    api_log_topics = (*log_topics, f"&{config['log_prefix']}:deployment:*")
     app_keys = tuple(f"%R~{key}" for key in (*queue_keys, *heartbeat))
     write_queues = tuple(f"%W~{key}" for key in queue_keys) if mode == "open" else ()
     open_commands = ("+@write", "-@dangerous", "+info") if mode == "open" else ()
     result = {
-        "cloudpilot-api": (*APPS_COMMON, *open_commands, *app_keys, *write_queues, *log_topics),
+        "cloudpilot-api": (*APPS_COMMON, *open_commands, *app_keys, *write_queues, *api_log_topics),
         "cloudpilot-worker": (*APPS_COMMON, *open_commands, *WORKER_HEARTBEAT, *app_keys,
                               *write_queues, *(f"%W~{key}" for key in heartbeat), *log_topics),
         config["observer"]: (*OBSERVER, *(f"%R~{key}" for key in queue_keys)),
