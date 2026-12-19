@@ -2,7 +2,6 @@
 """Offline console approval and atomic, durable Linux Nginx activation."""
 import argparse
 from contextlib import contextmanager
-import fcntl
 import hashlib
 import ipaddress
 import json
@@ -126,6 +125,8 @@ def sync_directory(path):
 
 @contextmanager
 def transaction_lock():
+    import fcntl  # Linux activation only. Offline manifest creation also works on Windows.
+
     fd = os.open(LOCK, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -355,7 +356,7 @@ def main():
         if args.action == "manifest":
             print(json_bytes(manifest(args.package, args.commit, args.mode, args.reference, args.alerts)).decode().strip())
             return 0
-        require(os.geteuid() == 0, "root-required")
+        require(getattr(os, "geteuid", lambda: -1)() == 0, "root-required")
         if args.action == "verify-live":
             record = verify_live()
         elif args.action == "activate":
