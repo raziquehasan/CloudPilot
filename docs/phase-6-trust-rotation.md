@@ -33,7 +33,10 @@ git -c core.autocrlf=false -c core.eol=lf archive -o "$staging/source.tar" "$too
   infrastructure/aws/cloudpilot-release-console-config.py \
   infrastructure/aws/cloudpilot-release-evidence.py \
   infrastructure/aws/cloudpilot-release-phase6.py \
-  infrastructure/aws/cloudpilot-release-features.py
+  infrastructure/aws/cloudpilot-release-features.py \
+  infrastructure/aws/submission-database-check.sql \
+  infrastructure/aws/cloudpilot-submission-redis.py \
+  infrastructure/aws/cloudpilot-persona-redis-acl.py
 tar --strip-components=2 -xf "$staging/source.tar" -C "$staging/toolkit"
 python3 -I "$staging/toolkit/cloudpilot-release-verify.py" recovery-manifest \
   "$staging/toolkit" "$application" "$toolkit_commit" >"$staging/toolkit/recovery-toolkit.json"
@@ -48,7 +51,7 @@ openssl dgst -sha256 -verify "$staging/rotation/signing.pub" -signature "$stagin
 sha256sum "$staging/rotation/signing.pub" "$staging/toolkit/recovery-toolkit.json"
 ```
 
-The independent approver compares all seven toolkit files with the reviewed Git commit, checks both release proofs and the replacement key's custody, and separately communicates the approved toolkit commit, toolkit manifest digest and new public PEM digest. Use the approved private channel for the files and the independent approval channel for the pins.
+The independent approver compares all eleven toolkit files with the reviewed Git commit, checks both release proofs and the replacement key's custody, and separately communicates the approved toolkit commit, toolkit manifest digest and new public PEM digest. Use the approved private channel for the files and the independent approval channel for the pins.
 
 ## Bootstrap the versioned toolkit and obtain the transaction binding
 
@@ -76,7 +79,8 @@ sudo test ! -L "$tool"
 sudo install -d -o root -g root -m 0755 "$tool"
 for name in cloudpilot-release.sh cloudpilot-release-migrate.py cloudpilot-release-hosting-schema.json \
     cloudpilot-release-verify.py cloudpilot-release-console-config.py cloudpilot-release-evidence.py \
-    cloudpilot-release-phase6.py cloudpilot-release-features.py recovery-toolkit.json recovery-toolkit.sig; do
+    cloudpilot-release-phase6.py cloudpilot-release-features.py submission-database-check.sql \
+    cloudpilot-submission-redis.py cloudpilot-persona-redis-acl.py recovery-toolkit.json recovery-toolkit.sig; do
   sudo install -o root -g root -m 0644 "$TRANSFERRED_TOOLKIT/$name" "$tool/$name"
 done
 sudo chmod 0755 "$tool/cloudpilot-release.sh"

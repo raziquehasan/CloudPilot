@@ -389,6 +389,7 @@ if __name__ == "__main__":
         failure = {"deploy-migration-failure": "deploy/migration-apply",
                    "deploy-expired-approval": "deploy/evidence-refresh",
                    "deploy-trust-rotation": "deploy/migration-apply",
+                   "deploy-legacy-recovery": "deploy/migration-apply",
                    "deploy-startup-failure": "deploy/start cloudpilot-api.service",
                    "deploy-interrupted-cutover": "deploy/confirm-new-runtime",
                    "deploy-stopped-worker": "deploy/confirm-new-runtime",

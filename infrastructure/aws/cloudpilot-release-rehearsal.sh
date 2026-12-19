@@ -5,14 +5,14 @@ umask 077
 [[ ( $# == 4 || $# == 5 ) && $EUID == 0 && ${RUNNER_ENVIRONMENT:-} == github-hosted &&
    ${GITHUB_ACTIONS:-} == true && ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ &&
    $(cat /proc/1/comm) == systemd ]]
-[[ $4 =~ ^(cutover|migration-failure|startup-failure|interrupted-cutover|stopped-worker|gateway-failure|nginx-failure|trust-rotation)$ ]]
+[[ $4 =~ ^(cutover|migration-failure|startup-failure|interrupted-cutover|stopped-worker|gateway-failure|nginx-failure|trust-rotation|legacy-recovery)$ ]]
 original_input=$(realpath -- "$1")
 target_input=$(realpath -- "$2")
 node_input=$(realpath -- "$3")
 scenario=$4
 profile=${5:-tunnel}
 [[ $profile == tunnel || $profile == console || $profile == phase6 ]]
-if [[ $scenario =~ ^(stopped-worker|gateway-failure|nginx-failure|trust-rotation)$ ]]; then [[ $profile == phase6 ]]; fi
+if [[ $scenario =~ ^(stopped-worker|gateway-failure|nginx-failure|trust-rotation|legacy-recovery)$ ]]; then [[ $profile == phase6 ]]; fi
 export CLOUDPILOT_REHEARSAL_PROFILE=$profile
 export CLOUDPILOT_REHEARSAL_SCENARIO=$scenario
 here=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
@@ -113,6 +113,8 @@ install -m 0644 "$here"/cloudpilot-release-{migrate,verify,evidence,features}.py
 install -m 0644 "$here/cloudpilot-release-console-config.py" "$tool/"
 install -m 0644 "$here/cloudpilot-release-phase6.py" "$tool/"
 install -m 0644 "$here/cloudpilot-release-hosting-schema.json" "$tool/"
+install -m 0644 "$here/submission-database-check.sql" "$here/cloudpilot-submission-redis.py" \
+  "$here/cloudpilot-persona-redis-acl.py" "$tool/"
 install -m 0644 "$here/startup-readiness/readiness.mjs" /usr/local/libexec/cloudpilot/
 install -m 0755 "$here/workload-security/apply-metadata-firewall.sh" /usr/local/sbin/cloudpilot-apply-metadata-firewall
 install -m 0644 "$here/workload-security/cloudpilot-metadata-early.service" /etc/systemd/system/
@@ -560,6 +562,19 @@ openssl pkey -in "$scratch/key" -pubout >"$inputs/signing.pub"
 sha256sum "$inputs/signing.pub" | cut -d ' ' -f1 >"$inputs/signing.sha256"
 python3 -I "$tool/cloudpilot-release-verify.py" manifest "$new" "$scratch/provenance.json" "${profile_args[@]}" >"$inputs/manifest.json"
 openssl dgst -sha256 -sign "$scratch/key" -out "$inputs/manifest.sig" "$inputs/manifest.json"
+if [[ $scenario == legacy-recovery ]]; then
+  toolkit_repo=$(realpath "$here/../..")
+  toolkit_commit=$(git -c "safe.directory=$toolkit_repo" -C "$toolkit_repo" rev-parse HEAD)
+  [[ $toolkit_commit != "$candidate" ]]
+  recovery_tool="/usr/local/libexec/cloudpilot/recovery-$toolkit_commit"
+  [[ ! -e $recovery_tool && ! -L $recovery_tool ]]
+  cp -a -- "$tool" "$recovery_tool"
+  python3 -I "$recovery_tool/cloudpilot-release-verify.py" recovery-manifest \
+    "$recovery_tool" "$candidate" "$toolkit_commit" >"$recovery_tool/recovery-toolkit.json"
+  openssl dgst -sha256 -sign "$scratch/key" -out "$recovery_tool/recovery-toolkit.sig" "$recovery_tool/recovery-toolkit.json"
+  python3 -I "$recovery_tool/cloudpilot-release-verify.py" verify-recovery-toolkit \
+    "$recovery_tool" "$candidate" "$inputs/signing.pub" "$(cat "$inputs/signing.sha256")"
+fi
 rm -- "$scratch/key"
 python3 -I "$tool/cloudpilot-release-verify.py" verify "$new" \
   "$inputs/manifest.json" "$inputs/manifest.sig" "$inputs/signing.pub" "$(cat "$inputs/signing.sha256")" \
@@ -624,7 +639,7 @@ SQL
   { printf '\\set epoch 0\n\\set sealed true\n'; cat "$here/submission-database-seal.sql"; } | admin fixture
   redis ACL SETUSER fixture_app resetkeys '%R~rehearsal:*' >/dev/null
 fi
-if [[ $scenario == migration-failure || $scenario == trust-rotation ]]; then
+if [[ $scenario == migration-failure || $scenario == trust-rotation || $scenario == legacy-recovery ]]; then
   if [[ $profile == phase6 ]]; then
     admin fixture <<'SQL'
 CREATE FUNCTION public.rehearsal_refuse_route_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$
@@ -681,7 +696,7 @@ fi
 if [[ $scenario == stopped-worker ]]; then
   [[ $(<"$state/previous-worker-stopped") == "$previous" ]]
 fi
-if [[ $scenario == trust-rotation ]]; then
+if [[ $scenario == trust-rotation || $scenario == legacy-recovery ]]; then
   admin fixture <<'SQL'
 DROP EVENT TRIGGER rehearsal_refuse_route_ddl;
 DROP FUNCTION public.rehearsal_refuse_route_ddl();
@@ -691,6 +706,18 @@ SQL
      /usr/bin/node "$new/node_modules/prisma/build/index.js" migrate resolve --rolled-back 20261205200000_application_hosting
    runuser -u rehearsal-migrator -- env DATABASE_URL="$baseline_url" \
      /usr/bin/node "$new/node_modules/prisma/build/index.js" migrate deploy)
+fi
+if [[ $scenario == legacy-recovery ]]; then
+  find "$inputs" "$state" -type f -print0 | sort -z | xargs -0 sha256sum >"$scratch/original-transaction.sha256"
+  tool=$recovery_tool
+  release evidence-recover-migration
+  release recover-migration
+  sha256sum -c "$scratch/original-transaction.sha256"
+  grep -q '^phase6-reconciled-v1 ' "$state/migration-verified"
+  release evidence-resume
+  release resume
+  release smoke-target
+elif [[ $scenario == trust-rotation ]]; then
   package="$scratch/rotation-package"
   mkdir -m 0700 "$package"
   openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$scratch/rotation-fixture.key" 2>/dev/null

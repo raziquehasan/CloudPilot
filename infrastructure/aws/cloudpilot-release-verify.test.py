@@ -1,5 +1,6 @@
 """Verification tests on a disposable Linux runner."""
 import concurrent.futures
+from contextlib import ExitStack
 import hashlib
 import importlib.util
 import json
@@ -16,8 +17,8 @@ from unittest.mock import patch
 HERE = Path(__file__).absolute().parent
 
 
-def load(name):
-    spec = importlib.util.spec_from_file_location(name, HERE / f"{name}.py")
+def load(name, directory=HERE):
+    spec = importlib.util.spec_from_file_location(name, directory / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -243,13 +244,13 @@ class VerificationTests(unittest.TestCase):
 
     @unittest.skipUnless(getattr(os, "geteuid", lambda: -1)() == 0, "requires disposable Linux root")
     def test_signed_recovery_toolkit_is_bound_to_the_existing_application_and_exact_files(self):
-        application = "a" * 40
+        application = "6bb5c61f4e402bbae96d31716fdf17f250547e55"
         with tempfile.TemporaryDirectory() as temp:
             parent = Path(temp)
             root = parent / "recovery"
             root.mkdir(mode=0o700)
             for name in verify.RECOVERY_FILES:
-                (root / name).write_text(f"fixture {name}")
+                shutil.copyfile(HERE / name, root / name)
             manifest = root / verify.RECOVERY_MANIFEST
             signature = root / verify.RECOVERY_SIGNATURE
             manifest.write_text(json.dumps(verify.recovery_manifest(root, application, "b" * 40)))
@@ -269,12 +270,155 @@ class VerificationTests(unittest.TestCase):
             with self.assertRaisesRegex(verify.Refusal, "invalid-manifest-signature"):
                 verify.verify_recovery_toolkit(root, application, public_key, digest)
             manifest.write_bytes(original)
-            (root / "cloudpilot-release-migrate.py").write_text("changed fixture")
-            with self.assertRaisesRegex(verify.Refusal, "recovery-toolkit-checksum-or-pin-mismatch"):
-                verify.verify_recovery_toolkit(root, application, public_key, digest)
-            (root / "unsigned.py").write_text("unexpected fixture")
-            with self.assertRaisesRegex(verify.Refusal, "unexpected-recovery-toolkit-files"):
-                verify.verify_recovery_toolkit(root, application, public_key, digest)
+            for name in ("submission-database-check.sql", "cloudpilot-submission-redis.py",
+                         "cloudpilot-persona-redis-acl.py", "cloudpilot-release-migrate.py"):
+                with self.subTest(dependency=name):
+                    dependency = root / name
+                    contents = dependency.read_bytes()
+                    dependency.unlink()
+                    with self.assertRaisesRegex(verify.Refusal, "unexpected-recovery-toolkit-files"):
+                        verify.verify_recovery_toolkit(root, application, public_key, digest)
+                    with self.assertRaises(FileNotFoundError):
+                        verify.recovery_manifest(root, application, "b" * 40)
+                    dependency.write_bytes(contents + b"\n# changed fixture\n")
+                    with self.assertRaisesRegex(verify.Refusal, "recovery-toolkit-checksum-or-pin-mismatch"):
+                        verify.verify_recovery_toolkit(root, application, public_key, digest)
+                    dependency.write_bytes(contents)
+            for name in ("unsigned.py", ".git"):
+                extra = root / name
+                extra.write_text("unexpected fixture")
+                with self.assertRaisesRegex(verify.Refusal, "unexpected-recovery-toolkit-files"):
+                    verify.verify_recovery_toolkit(root, application, public_key, digest)
+                extra.unlink()
+            self.assertEqual(verify.verify_recovery_toolkit(root, application, public_key, digest),
+                             hashlib.sha256(original).hexdigest())
+
+    @unittest.skipUnless(getattr(os, "geteuid", lambda: -1)() == 0
+                         and os.getenv("CLOUDPILOT_DISPOSABLE_FIXTURE") == "yes"
+                         and os.getenv("FIXTURE_POSTGRES_PORT") and os.getenv("FIXTURE_SUBMISSION_REDIS_PORT"),
+                         "requires disposable Linux root, PostgreSQL and ACL-backed Redis")
+    def test_signed_package_observes_real_submission_barrier(self):
+        application = "6bb5c61f4e402bbae96d31716fdf17f250547e55"
+        pg_port = int(os.environ["FIXTURE_POSTGRES_PORT"])
+        redis_port = int(os.environ["FIXTURE_SUBMISSION_REDIS_PORT"])
+        database = "recovery_submission_fixture"
+
+        def sql(statement, db=database):
+            return subprocess.run(["psql", "-XqAt", "-h", "127.0.0.1", "-p", str(pg_port),
+                                   "-U", "postgres", "-d", db, "-v", "ON_ERROR_STOP=1"],
+                                  input=statement, text=True, capture_output=True, check=True, timeout=30,
+                                  env=dict(os.environ, PGPASSWORD="fixture-admin")).stdout.strip()
+
+        sql(f"CREATE DATABASE {database};", "fixture")
+        self.addCleanup(sql, f"DROP DATABASE {database};", "fixture")
+        for migration in sorted((HERE.parents[1] / "packages/database/prisma/migrations").glob("*/migration.sql")):
+            sql(migration.read_text(encoding="utf-8"))
+        for name in ("roles", "fence"):
+            sql((HERE / f"submission-database-{name}.sql").read_text())
+        sql("""
+ALTER ROLE cloudpilot_api LOGIN;
+ALTER ROLE cloudpilot_worker LOGIN;
+CREATE ROLE recovery_observer LOGIN PASSWORD 'fixture-observer';
+GRANT SELECT ON maintenance_admission, submission_fence TO recovery_observer;
+GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO recovery_observer;
+UPDATE maintenance_admission SET epoch = 24 WHERE singleton;
+UPDATE submission_fence SET sealed = true WHERE singleton;
+""")
+        oid, system_id = map(int, sql("SELECT oid || '|' || (SELECT system_identifier FROM pg_control_system()) "
+                                      "FROM pg_database WHERE datname=current_database();").split("|"))
+        target = dict(port=pg_port, database=database, database_oid=oid, system_identifier=system_id,
+                      admission_epoch=24, api_db_role="cloudpilot_api", worker_db_role="cloudpilot_worker")
+        scope = dict(redis_port=redis_port, redis_db=0, redis_prefix="recovery-fixture", redis_username="fixture_reader")
+        redis = ["redis-cli", "-h", "127.0.0.1", "-p", str(redis_port)]
+        for user in ("fixture_admin", "cloudpilot-api", "cloudpilot-worker", "fixture_reader"):
+            subprocess.run([*redis, "ACL", "SETUSER", user, "on", f">fixture-{user}"], check=True, capture_output=True)
+        subprocess.run([*redis, "ACL", "SETUSER", "fixture_admin", "allkeys", "allchannels", "+@all"],
+                       check=True, capture_output=True)
+        subprocess.run([*redis, "ACL", "SETUSER", "default", "reset"], check=True, capture_output=True)
+
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            package = parent / "toolkit"
+            package.mkdir(mode=0o700)
+            for name in verify.RECOVERY_FILES:
+                shutil.copyfile(HERE / name, package / name)
+            verifier = ["python3", "-I", str(package / "cloudpilot-release-verify.py")]
+            manifest = package / verify.RECOVERY_MANIFEST
+            manifest.write_bytes(verify.command([*verifier, "recovery-manifest", str(package), application, "b" * 40]))
+            private, public = parent / "private.key", parent / "public.pem"
+            verify.command(["openssl", "genpkey", "-algorithm", "RSA", "-out", str(private)])
+            verify.command(["openssl", "pkey", "-in", str(private), "-pubout", "-out", str(public)])
+            verify.command(["openssl", "dgst", "-sha256", "-sign", str(private), "-out",
+                            str(package / verify.RECOVERY_SIGNATURE), str(manifest)])
+            digest = hashlib.sha256(public.read_bytes()).hexdigest()
+            self.assertEqual(verify.command([*verifier, "verify-recovery-toolkit", str(package), application,
+                                             str(public), digest]).decode().strip(), hashlib.sha256(manifest.read_bytes()).hexdigest())
+
+            profile = parent / "submission-redis.json"
+            profile.write_text(json.dumps(dict(admin_url=f"redis://fixture_admin:fixture-fixture_admin@127.0.0.1:{redis_port}/0",
+                                               observer="fixture_reader", persona=None, queue_prefix=scope["redis_prefix"],
+                                               log_prefix="fixture-logs")))
+            service, password = parent / "pg_service", parent / "pgpass"
+            service.write_text(f"[cloudpilot-release-observer]\nhost=127.0.0.1\nport={pg_port}\n"
+                               f"dbname={database}\nuser=recovery_observer\n")
+            password.write_text(f"127.0.0.1:{pg_port}:{database}:recovery_observer:fixture-observer\n")
+            (parent / "migration.json").write_text(json.dumps(target))
+            for path in (profile, service, password, parent / "migration.json"):
+                path.chmod(0o600)
+            redis_tool = ["python3", "-I", str(package / "cloudpilot-submission-redis.py")]
+            verify.command([*redis_tool, "apply", "sealed", str(profile)])
+            packaged = load("cloudpilot-release-evidence", package)
+            real_run = packaged.run
+            ingress = "cloudpilot submission ingress sealed\n503"
+            dispatch = "cloudpilot isolated dispatch sealed\n503"
+
+            def host_probe(args, *a, **kw):
+                if args[0] == "getent":
+                    return "docker:x:999:"
+                if args[0] == "runuser":
+                    return ""
+                if args[0] == "curl":
+                    return ingress if "--resolve" in args else dispatch
+                return real_run(args, *a, **kw)
+
+            def unit_environment(unit, keys):
+                role = unit.removeprefix("cloudpilot-").removesuffix(".service")
+                return dict(DATABASE_URL=f"postgresql://cloudpilot_{role}:fixture@127.0.0.1:{pg_port}/{database}",
+                            REDIS_URL=f"redis://cloudpilot-{role}:fixture@127.0.0.1:{redis_port}/0",
+                            QUEUE_PREFIX=scope["redis_prefix"], BUILD_EXECUTOR="isolated", RUNTIME_EXECUTOR="isolated",
+                            ISOLATED_BUILD_BACKEND_URL="http://172.31.14.213:18090",
+                            ISOLATED_RUNTIME_BACKEND_URL="http://172.31.14.213:18090")
+
+            with ExitStack() as stack:
+                for name, value in dict(PHASE6=True, PG_SERVICE=service, PG_PASS=password, CONSOLE_INPUTS=parent,
+                                        SUBMISSION_REDIS_PROFILE=profile).items():
+                    stack.enter_context(patch.object(packaged, name, value))
+                stack.enter_context(patch.object(packaged, "rehearsal_run_id", return_value=None))
+                stack.enter_context(patch.object(packaged, "unit_dependency_environment", side_effect=unit_environment))
+                stack.enter_context(patch.object(packaged, "unit_property", return_value="0"))
+                stack.enter_context(patch.object(packaged, "isolated_upstream_unreachable"))
+                stack.enter_context(patch.object(packaged, "run", side_effect=host_probe))
+                for mode in ("recover-migration", "resume", "rollback"):
+                    packaged.live_submission_barrier(mode, scope)
+                with self.assertRaisesRegex(packaged.Refusal, "redis-submission-target-mismatch"):
+                    packaged.live_submission_barrier("recover-migration", dict(scope, redis_port=redis_port + 1))
+                dispatch = "unexpected dispatch response"
+                with self.assertRaisesRegex(packaged.Refusal, "isolated-dispatch-unsealed"):
+                    packaged.live_submission_barrier("recover-migration", scope)
+                dispatch = "cloudpilot isolated dispatch sealed\n503"
+                verify.command([*redis_tool, "apply", "open", str(profile)])
+                with self.assertRaisesRegex(packaged.Refusal, "observer-command-failed"):
+                    packaged.live_submission_barrier("recover-migration", scope)
+                verify.command([*redis_tool, "apply", "sealed", str(profile)])
+                sql("UPDATE submission_fence SET sealed = false WHERE singleton;")
+                with self.assertRaisesRegex(packaged.Refusal, "database-submission-fence-unverified"):
+                    packaged.live_submission_barrier("recover-migration", scope)
+                sql("UPDATE maintenance_admission SET open = true WHERE singleton;")
+                with self.assertRaisesRegex(packaged.Refusal, "database-submission-fence-unverified"):
+                    packaged.live_submission_barrier("recover-migration", scope)
+                (parent / "migration.json").write_text(json.dumps(dict(target, database_oid=oid + 1)))
+                with self.assertRaisesRegex(packaged.Refusal, "observer-database-identity-mismatch"):
+                    packaged.live_submission_barrier("recover-migration", scope)
 
     def test_configuration_precedence_defaults_and_unsupported_syntax(self):
         result = verify.resolve("FLAG=true", ["FLAG=false", "FLAG=0"], ["FLAG=1", "OTHER=yes"])
