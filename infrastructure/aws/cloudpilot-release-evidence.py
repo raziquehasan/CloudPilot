@@ -1280,7 +1280,7 @@ def console_effective_flags(mode, scope):
         invocation = unit_property(unit, "InvocationID")
         disabled = {"api": {"AWS_INVENTORY_ENABLED", "AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED"},
                     "web": {"PERSONA_ASSISTANT_READ_ONLY"},
-                    "worker": {"AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED", "HEALTH_MONITORING_ENABLED"}}[role]
+                    "worker": {"AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED", "HEALTH_MONITORING_ENABLED", "INFRASTRUCTURE_BOOT_RECOVERY_ENABLED"}}[role]
         trusted = ({"RUNTIME_TRUSTED_LOCAL_ONLY"} if role != "web" else set())
         if role == "worker":
             trusted.add("BUILD_TRUSTED_LOCAL_ONLY")
@@ -1315,7 +1315,7 @@ def console_effective_flags(mode, scope):
             snapshot.append((unit, root, state, invocation, pid))
             continue
         role_features = approved_features.get(role, {})
-        require(all(values.get(flag) == role_features.get(flag, "false") for flag in disabled),
+        require(all(values.get(flag, "false" if flag == "INFRASTRUCTURE_BOOT_RECOVERY_ENABLED" else None) == role_features.get(flag, "false") for flag in disabled),
                 "unsafe-effective-feature-policy")
         if role != "web":
             require(all(values.get(flag) == "true" for flag in trusted)

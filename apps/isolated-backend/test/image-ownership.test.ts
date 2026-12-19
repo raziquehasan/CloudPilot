@@ -18,6 +18,7 @@ import { createBuildKitArgs } from "../src/buildkit-args.js";
 import { verifyBuildMetadata } from "../src/buildkit-artifact.js";
 import { verifyArtifact } from "../src/artifact-verifier.js";
 import { importVerifiedArtifact } from "../src/artifact-importer.js";
+import type { readInfrastructureGeneration } from "../src/infrastructure-generation.js";
 
 // ==================================================
 // Fixtures
@@ -376,8 +377,9 @@ async function withServer(
   docker: FakeDocker,
   fn: (base: string, app: IsolatedBackendApp) => Promise<void>,
   buildDeps?: SecureBuildDeps,
+  generationReader?: typeof readInfrastructureGeneration,
 ): Promise<void> {
-  const app = createServer(env, docker, buildDeps);
+  const app = createServer(env, docker, buildDeps, generationReader);
   const server = app.listen(0);
   await new Promise<void>((resolve) => server.once("listening", resolve));
   const port = (server.address() as AddressInfo).port;
@@ -1574,4 +1576,73 @@ test("container lifecycle accepts backend-owned containers", async () => {
     });
     assert.equal(del.status, 204);
   });
+});
+
+
+test("boot start authenticates generation, managed image, tenant network and sandbox before idempotent Docker dispatch", async () => {
+  const { env, docker, stateRoot } = fixture();
+  env.DEDICATED_HOST = env.EGRESS_RESTRICTED = true;
+  env.HOST_BIND_ADDRESS = "10.0.0.10";
+  const id = "d".repeat(64);
+  const startup = "2026-12-18T10:00:00Z";
+  const finished = "2026-12-18T11:00:03Z";
+  const newStartup = "2026-12-19T10:00:02Z";
+  const networkId = docker.networks.get(NETWORK_NAME)!.Id;
+  const labels = { ...NETWORK_LABELS, "cloudpilot.managed": "true", "cloudpilot.backend": env.BACKEND_ID,
+    "cloudpilot.image-id": MANAGED_ID, "cloudpilot.deploymentId": OTHER_PROJECT_ID,
+    "cloudpilot.runtimeInstanceId": OTHER_WORKSPACE_ID, "cloudpilot.attempt": "1" };
+  const marker = { generation: "new", stopping: false as const, startedAt: "2026-12-19T10:00:00Z",
+    previousStop: { generation: "old", at: "2026-12-18T11:00:00Z", containers: { [id]: startup } } };
+  seedRegistry(stateRoot, [{ id: MANAGED_ID, tags: [] }]);
+  docker.addImage(MANAGED_ID);
+  const config = { Runtime: "runsc", NetworkMode: networkId, ReadonlyRootfs: true, Privileged: false,
+    IpcMode: "private", CapDrop: ["ALL"], SecurityOpt: ["no-new-privileges:true"], NanoCpus: 1000000000,
+    Memory: 128 * 1024 * 1024, MemorySwap: 128 * 1024 * 1024, PidsLimit: 64, RestartPolicy: { Name: "no" },
+    PortBindings: { "8080/tcp": [{ HostIp: env.HOST_BIND_ADDRESS, HostPort: "" }] },
+    Mounts: [{ Type: "bind", Source: "/etc/cloudpilot/runtime/resolv.conf", Target: "/etc/resolv.conf", ReadOnly: true }] };
+  const inspection = { Image: MANAGED_ID, State: { Status: "exited", Running: false, StartedAt: startup, FinishedAt: finished },
+    Config: { Image: MANAGED_ID, Labels: labels, User: "1000:1000" }, HostConfig: config,
+    NetworkSettings: { Networks: { [NETWORK_NAME]: { NetworkID: networkId } }, Ports: {} as Record<string, Array<{ HostIp: string; HostPort: string }>> } };
+  docker.containers.push({ Id: id, ImageID: MANAGED_ID, Name: "boot-app", Labels: labels, inspection });
+  let starts = 0;
+  const request = docker.request.bind(docker);
+  docker.request = async (method, path, options) => {
+    if (method === "POST" && path === `/containers/${id}/start`) {
+      starts++;
+      inspection.State = { Status: "running", Running: true, StartedAt: newStartup, FinishedAt: finished };
+      inspection.NetworkSettings.Ports = { "8080/tcp": [{ HostIp: env.HOST_BIND_ADDRESS, HostPort: "32769" }] };
+    }
+    return request(method, path, options);
+  };
+  const input = { generation: "new", sourceGeneration: "old", sourceStartedAt: startup,
+    imageId: MANAGED_ID, labels, networkName: NETWORK_NAME, containerPort: 8080, bindHost: env.HOST_BIND_ADDRESS };
+  await withServer(env, docker, async base => {
+    const path = `${base}/v1/containers/${id}/boot-start`;
+    const start = (body = input, token = RUNTIME_TOKEN) => fetch(path, { method: "POST", headers: { ...auth(token), "content-type": "application/json" }, body: JSON.stringify(body) });
+    assert.equal((await start(input, BUILD_TOKEN)).status, 401);
+    assert.equal((await start({ ...input, generation: "stale" })).status, 409);
+    assert.equal((await start({ ...input, labels: { ...labels, "cloudpilot.workspaceId": OTHER_WORKSPACE_ID } })).status, 409);
+    config.Privileged = true;
+    assert.equal((await start()).status, 409);
+    config.Privileged = false;
+    docker.images.delete(MANAGED_ID);
+    assert.equal((await start()).status, 409);
+    docker.addImage(MANAGED_ID);
+    inspection.State.FinishedAt = "2026-12-18T10:59:59Z";
+    assert.equal((await start()).status, 409);
+    inspection.State.FinishedAt = finished;
+    assert.equal(starts, 0);
+    assert.equal((await start()).status, 204);
+    assert.equal((await start()).status, 204);
+    assert.equal(starts, 1);
+    const observed = await fetch(`${base}/v1/containers/${id}/boot-evidence`, { headers: auth(RUNTIME_TOKEN) });
+    assert.equal(observed.status, 200);
+    const data = await observed.json();
+    assert.equal(data.hostPort, 32769);
+    assert.equal(data.dockerStartedAt, newStartup);
+    // A later application crash cannot replay the old startup operation.
+    inspection.State = { Status: "exited", Running: false, StartedAt: newStartup, FinishedAt: "2026-12-19T10:01:00Z" };
+    assert.equal((await start()).status, 409);
+    assert.equal(starts, 1);
+  }, undefined, async () => marker);
 });

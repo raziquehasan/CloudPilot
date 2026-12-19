@@ -51,6 +51,13 @@ ok "systemd units enabled"
     || fail "socket-readiness drop-in missing"
 ok "socket-readiness drop-in"
 
+cmp -s "$HERE/bin/cloudpilot-docker-generation.py" /usr/local/bin/cloudpilot-docker-generation.py \
+    || fail "Docker generation recorder mismatch"
+cmp -s "$HERE/systemd/docker.service.d/20-cloudpilot-generation.conf" /etc/systemd/system/docker.service.d/20-cloudpilot-generation.conf \
+    || fail "Docker generation unit mismatch"
+ok "Docker generation hooks"
+
+
 # Watchdog safety invariants (static checks).
 wd=/usr/local/bin/cloudpilot-buildkit-health.sh
 [ -x "$wd" ] || fail "watchdog missing"

@@ -88,9 +88,54 @@ class TestSystemdUnits(unittest.TestCase):
         self.assertIn("After=cloudpilot-buildkit-patched.service", body)
         self.assertIn("-S /run/cloudpilot-buildkit-patched/buildkitd.sock", body)
 
+    def test_docker_boot_generation_hook_observes_exact_shutdown_cohort(self):
+        body = read("systemd/docker.service.d/20-cloudpilot-generation.conf")
+        self.assertIn("ExecStartPre=-/usr/local/bin/cloudpilot-docker-generation.py prepare", body)
+        self.assertIn("ExecStartPost=-/usr/local/bin/cloudpilot-docker-generation.py start", body)
+        self.assertIn("ExecStop=-/usr/local/bin/cloudpilot-docker-generation.py stop", body)
+        script = read("bin/cloudpilot-docker-generation.py")
+        self.assertIn("/proc/sys/kernel/random/boot_id", script)
+        self.assertIn("INVOCATION_ID", script)
+        self.assertIn("{{.State.StartedAt}}", script)
+        self.assertIn("{{.State.Running}}", script)
+        self.assertIn("os.replace(temporary, file)", script)
+        self.assertIn("os.fsync", script)
+        self.assertNotIn('"restart"', script)
+
     def test_watchdog_timer_periodic(self):
         body = read("systemd/cloudpilot-buildkit-health.timer")
         self.assertIn("OnUnitActiveSec", body)
+
+
+class TestDockerGenerationRecorder(unittest.TestCase):
+    @unittest.skipUnless(hasattr(__import__("os"), "geteuid") and __import__("os").geteuid() == 0, "Linux root generation recorder")
+    def test_systemd_restart_and_host_reboot_preserve_only_exact_shutdown_cohort(self):
+        import json
+        import runpy
+        import tempfile
+        record = runpy.run_path(str(HERE / "bin/cloudpilot-docker-generation.py"))["record"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "infrastructure-generation.json"
+            record(root, "host-a:daemon-a", "start", now="2026-12-18T10:00:00Z")
+            initial = path.read_bytes()
+            record(root, "host-a:daemon-a", "start", now="2026-12-18T10:01:00Z")
+            self.assertEqual(path.read_bytes(), initial)
+            cohort = {"a" * 64: "2026-12-18T10:02:00Z"}
+            record(root, "host-a:daemon-a", "stop", cohort=cohort, now="2026-12-18T11:00:00Z")
+            self.assertTrue(json.loads(path.read_text())["stopping"])
+            record(root, "host-a:daemon-b", "prepare")
+            self.assertTrue(json.loads(path.read_text())["starting"])
+            record(root, "host-a:daemon-b", "start", now="2026-12-18T11:01:00Z")
+            marker = json.loads(path.read_text())
+            self.assertEqual(marker["previousStop"]["containers"], cohort)
+            self.assertEqual(marker["previousStop"]["generation"], "host-a:daemon-a")
+            record(root, "host-a:daemon-b", "stop", cohort=cohort, now="2026-12-18T12:00:00Z")
+            record(root, "host-b:daemon-c", "prepare")
+            record(root, "host-b:daemon-c", "start", now="2026-12-19T10:00:00Z")
+            self.assertEqual(json.loads(path.read_text())["previousStop"]["generation"], "host-a:daemon-b")
+            record(root, "host-b:daemon-d", "start", now="2026-12-19T10:05:00Z")
+            self.assertIsNone(json.loads(path.read_text())["previousStop"])
 
 
 class TestCollectorRedaction(unittest.TestCase):

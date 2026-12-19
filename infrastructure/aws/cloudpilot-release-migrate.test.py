@@ -40,7 +40,7 @@ class MigrationGateTests(unittest.TestCase):
         self.legacy = Path(temporary.name)
         relative = Path("packages/database/prisma/migrations")
         for source in (ROOT / relative).iterdir():
-            if source.is_dir() and source.name != migrate.HOSTING_MIGRATION:
+            if source.is_dir() and source.name < migrate.HOSTING_MIGRATION:
                 shutil.copytree(source, self.legacy / relative / source.name)
         self.ledger = migrate.expected_ledger(self.legacy)
 
@@ -82,7 +82,7 @@ class MigrationGateTests(unittest.TestCase):
 
     def test_phase6_checks_exact_history_schema_and_closed_epoch(self):
         expected = migrate.expected_ledger(ROOT, phase6=True)
-        self.assertEqual(expected[:-1], self.ledger)
+        self.assertEqual(expected[:len(self.ledger)], self.ledger)
         self.target.update(admission_epoch=2, api_db_role="api", worker_db_role="worker")
         baseline = self.ledger + ["closed|2", "0", "0", "0", "t", "t", "t"]
         after = expected + ["closed|2", "0", "0", "0", SCHEMA, "2"]
@@ -96,12 +96,12 @@ class MigrationGateTests(unittest.TestCase):
             ("deploy", baseline[:-1] + ["f"], "missing-ddl-privileges"),
             ("closed", after[:-2] + ["{}", "2"], "hosting-schema-mismatch"),
             ("closed", after[:-1] + ["1"], "hosting-grants-mismatch"),
-            ("closed", expected + ["closed|3", *after[24:]], "admission-not-closed"),
-            ("settled", expected + ["closed|1", *after[24:]], "admission-not-closed"),
+            ("closed", expected + ["closed|3", *after[len(expected) + 1:]], "admission-not-closed"),
+            ("settled", expected + ["closed|1", *after[len(expected) + 1:]], "admission-not-closed"),
         ):
             with self.subTest(reason=reason), self.assertRaisesRegex(migrate.Refusal, reason):
                 self.run_phase(action, rows, True)
-        self.assertEqual(self.run_phase("settled", expected + ["closed|3", *after[24:]], True), 0)
+        self.assertEqual(self.run_phase("settled", expected + ["closed|3", *after[len(expected) + 1:]], True), 0)
 
     def test_phase6_upgrade_baseline_allows_post_hosting_migrations(self):
         self.target.update(admission_epoch=2, api_db_role="api", worker_db_role="worker")
@@ -109,7 +109,7 @@ class MigrationGateTests(unittest.TestCase):
             candidate = Path(tmp) / "release"
             shutil.copytree(ROOT / "packages/database/prisma/migrations",
                             candidate / "packages/database/prisma/migrations")
-            post = candidate / "packages/database/prisma/migrations" / "20261210000000_post_hosting_review"
+            post = candidate / "packages/database/prisma/migrations" / "20991231000000_post_hosting_review"
             post.mkdir()
             (post / "migration.sql").write_text("SELECT 1;\n")
             expected = migrate.expected_ledger(candidate, phase6=True)
@@ -144,7 +144,7 @@ class MigrationGateTests(unittest.TestCase):
                 migrate.run("deploy", candidate, Path("fixture.json"), True)
             deploy.assert_not_called()
             # 'f' is impossible while the hosting boundary is still pending.
-            pre_hosting = expected[:-2]
+            pre_hosting = expected[:len(self.ledger)]
             wrong = pre_hosting + ["closed|2", "0", "0", "0", "f", "t", "t"]
             with (patch.object(migrate, "postgres", return_value=wrong),
                   patch.object(migrate, "deploy") as deploy,
@@ -323,7 +323,7 @@ class MigrationGateTests(unittest.TestCase):
         for bad in (
             expected + [expected[-1]],
             expected + [reconciled.replace("|rolled-back", "|invalid")],
-            expected + [reconciled.replace(migrate.HOSTING_MIGRATION, "unexpected_migration")],
+            expected + [reconciled.replace(expected[-1].split("|")[0], "unexpected_migration")],
             expected + [reconciled.split("|")[0] + "|" + "0" * 64 + "|rolled-back"],
             expected[:-1] + [reconciled],
         ):
@@ -379,7 +379,13 @@ GRANT USAGE ON SCHEMA public TO {api_role}, {worker_role};
         oid, system_id = sql(
             "SELECT oid, (SELECT system_identifier FROM pg_control_system()) FROM pg_database WHERE datname=current_database();",
             database).split("|")
-        expected = migrate.expected_ledger(ROOT, phase6=True)
+        self.addCleanup((historical := tempfile.TemporaryDirectory()).cleanup)
+        release = Path(historical.name)
+        relative = Path("packages/database/prisma/migrations")
+        for migration_dir in (ROOT / relative).iterdir():
+            if migration_dir.is_dir() and migration_dir.name <= migrate.HOSTING_MIGRATION:
+                shutil.copytree(migration_dir, release / relative / migration_dir.name)
+        expected = migrate.expected_ledger(release, phase6=True)
 
         def insert(rows):
             for row in rows:
@@ -395,27 +401,27 @@ GRANT USAGE ON SCHEMA public TO {api_role}, {worker_role};
             config.chmod(0o600)
             insert(expected[:-1])
             with self.assertRaisesRegex(migrate.Refusal, "does-not-own-github-installations"):
-                migrate.run("baseline", ROOT, config, True)
+                migrate.run("baseline", release, config, True)
             sql(f"ALTER TABLE public.github_installations OWNER TO {role};", database)
-            migrate.run("baseline", ROOT, config, True)
+            migrate.run("baseline", release, config, True)
             with self.assertRaisesRegex(migrate.Refusal, "target-ledger-mismatch"):
-                migrate.run("closed", ROOT, config, True)
+                migrate.run("closed", release, config, True)
             migration = ROOT / "packages/database/prisma/migrations" / migrate.HOSTING_MIGRATION / "migration.sql"
             sql(migration.read_text(), database)
             sql(f"GRANT SELECT ON public.application_routes TO {role};", database)
             insert(expected[-1:])
             with self.assertRaisesRegex(migrate.Refusal, "hosting-grants-mismatch"):
-                migrate.run("closed", ROOT, config, True)
+                migrate.run("closed", release, config, True)
             grant_target = dict(json.loads(config.read_text()), user="postgres", password="fixture-admin")
             migrate.grant_hosting_access(grant_target)
-            migrate.run("closed", ROOT, config, True)
+            migrate.run("closed", release, config, True)
             sql('ALTER TABLE public.github_installations ALTER COLUMN "githubAppId" TYPE text;', database)
             with self.assertRaisesRegex(migrate.Refusal, "hosting-schema-mismatch"):
-                migrate.run("closed", ROOT, config, True)
+                migrate.run("closed", release, config, True)
             sql('ALTER TABLE public.github_installations ALTER COLUMN "githubAppId" TYPE bigint USING NULL;', database)
             sql('INSERT INTO public.runtime_dispatch_outbox VALUES (now());', database)
             with self.assertRaisesRegex(migrate.Refusal, "unsettled-dispatch"):
-                migrate.run("settled", ROOT, config, True)
+                migrate.run("settled", release, config, True)
 
 
 @unittest.skipUnless(os.getenv("CLOUDPILOT_DISPOSABLE_FIXTURE") == "yes" and os.getenv("FIXTURE_POSTGRES_PORT")
@@ -447,7 +453,9 @@ class LivePrismaRecoveryTests(unittest.TestCase):
             schema = package / "prisma"
             migrations = schema / "migrations"
             source = ROOT / "packages/database/prisma"
-            shutil.copytree(source / "migrations", migrations, ignore=shutil.ignore_patterns(migrate.HOSTING_MIGRATION))
+            shutil.copytree(source / "migrations", migrations,
+                ignore=lambda directory, names: [name for name in names if (Path(directory) / name).is_dir() and name >= migrate.HOSTING_MIGRATION]
+                if Path(directory) == source / "migrations" else [])
             shutil.copyfile(source / "schema.prisma", schema / "schema.prisma")
             (package / "prisma.config.ts").write_text("""
 import { defineConfig, env } from "prisma/config";

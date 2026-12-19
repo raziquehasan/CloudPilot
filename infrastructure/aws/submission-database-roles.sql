@@ -70,6 +70,7 @@ GRANT SELECT, UPDATE ON public.deployments, public.runtime_lifecycle_intents,
   public.alert_rules
 TO cloudpilot_worker;
 GRANT SELECT, INSERT ON public.audit_logs, public.deployment_build_logs TO cloudpilot_worker;
+GRANT INSERT ON public.runtime_lifecycle_intents, public.runtime_dispatch_outbox TO cloudpilot_worker;
 GRANT SELECT, INSERT, UPDATE ON public.deployment_source_preparations,
   public.deployment_builds, public.deployment_runtime_instances, public.deployment_outbox_events,
   public.deployment_recovery_attempts, public.deployment_health_states, public.application_routes,

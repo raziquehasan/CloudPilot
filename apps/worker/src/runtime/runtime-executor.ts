@@ -354,7 +354,30 @@ export interface InspectHostingPeerInput {
 // Executor contract
 // ==================================================
 
+export interface InfrastructureBootEvidence {
+  generation: string;
+  startedAt: string;
+  previousStop: { generation: string; at: string; sourceStartedAt: string } | null;
+  dockerStartedAt: string | null;
+  finishedAt: string | null;
+  hostPort: number | null;
+}
+
+export interface InfrastructureBootStart {
+  generation: string;
+  sourceGeneration: string;
+  sourceStartedAt: string;
+  imageId: string;
+  labels: Record<string, string>;
+  networkName: string;
+  containerPort: number;
+  bindHost: string;
+}
+
 export interface RuntimeExecutor {
+  inspectBootEvidence?(id: string, signal: AbortSignal): Promise<InfrastructureBootEvidence>;
+  startOwnedAfterBoot?(id: string, input: InfrastructureBootStart, signal: AbortSignal): Promise<void>;
+
   /**
    * Detect runtime availability and isolation capabilities.
    *

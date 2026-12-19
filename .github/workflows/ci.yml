@@ -182,6 +182,8 @@ jobs:
         run: |
           docker pull node:22-alpine
           node apps/isolated-backend/test/release-retention.live.mjs
+      - name: Verify Docker daemon restart generation on disposable runner
+        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" PATH="$PATH" bash infrastructure/isolated-backend/test-docker-generation.systemd.sh --disposable-github-runner
       - name: Build image and verify packaging
         run: npm run test:packaging -w @cloudpilot/isolated-backend
       - name: Test backend provenance and signed image approval
@@ -633,6 +635,13 @@ jobs:
           ; do
             DATABASE_URL="$SHARED_URL" node --import tsx --test "apps/worker/test/$file.test.ts"
           done
+      - name: Boot recovery integration with production submission guards
+        run: |
+          createdb -T cloudpilot_health_test_tpl cloudpilot_health_test_boot
+          export BOOT_URL="postgresql://postgres:fixture-admin@127.0.0.1:$PGPORT/cloudpilot_health_test_boot"
+          psql "$BOOT_URL" -v ON_ERROR_STOP=1 -f infrastructure/aws/submission-database-roles.sql
+          psql "$BOOT_URL" -v ON_ERROR_STOP=1 -f infrastructure/aws/submission-database-fence.sql
+          DATABASE_URL="$BOOT_URL" node --import tsx --test apps/worker/test/infrastructure-boot.integration.test.ts
       - name: Resilience fault suite against dedicated disposable containers
         run: |
           docker run -d --name cloudpilot-resilience-579-postgres \

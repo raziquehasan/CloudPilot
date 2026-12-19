@@ -18,6 +18,7 @@ PENDING = (
     "20261201220000_workspace_aws_inventory",
 )
 HOSTING_MIGRATION = "20261205200000_application_hosting"
+BOOT_MIGRATION = "20261219100000_infrastructure_boot_recovery"
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": "/nonexistent",
        "CI": "1", "PRISMA_HIDE_UPDATE_MESSAGE": "1", "CHECKPOINT_DISABLE": "1",
        "DOTENV_CONFIG_QUIET": "true"}
@@ -284,6 +285,7 @@ def expected_ledger(root, phase6=False):
 def ledger_finished(rows, expected, reason):
     accepted = {tuple(row.split("|")[:2]) for row in expected}
     finished = set()
+    reconciled = set()
     for row in rows:
         parts = row.split("|")
         require(len(parts) == 3 and tuple(parts[:2]) in accepted, reason)
@@ -291,6 +293,9 @@ def ledger_finished(rows, expected, reason):
         if parts[2] == "finished":
             require(parts[0] not in finished, reason)
             finished.add(parts[0])
+        else:
+            reconciled.add(parts[0])
+    require(reconciled <= finished, reason)
     return finished
 
 
@@ -364,6 +369,15 @@ BEGIN
     EXECUTE 'GRANT SELECT ON public._prisma_migrations TO {roles}';
   END IF;
 END $$;
+-- New boot recovery reservations use the existing guarded tables. Grant
+-- the configured worker role insertion only when the boot migration exists.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('public.runtime_lifecycle_intents')
+      AND attname = 'bootRecoveryGeneration' AND NOT attisdropped) THEN
+    EXECUTE 'GRANT INSERT ON public.runtime_lifecycle_intents, public.runtime_dispatch_outbox TO "{target["worker_db_role"]}"';
+  END IF;
+END $$;
 \\else
 DO $$ BEGIN RAISE EXCEPTION 'Unapproved database identity'; END $$;
 \\endif
@@ -389,10 +403,11 @@ def run(action, root, config_path, phase6=False):
             # Upgrades may carry migrations appended after the hosting
             # boundary; only those and an unapplied hosting migration are
             # pending. Everything before them must already be finished.
-            pending = set(names[names.index(HOSTING_MIGRATION) + 1:])
-            if HOSTING_MIGRATION not in finished:
-                pending.add(HOSTING_MIGRATION)
-            require(finished == set(names) - pending, "baseline-ledger-mismatch")
+            # An upgrade from any previously signed append-only prefix is
+            # valid. Earlier gaps, unknown checksums and incomplete attempts
+            # still fail closed.
+            require(len(finished) >= names.index(HOSTING_MIGRATION) and
+                    finished == set(names[:len(finished)]), "baseline-ledger-mismatch")
             require(rows[-7:-3] == [f"closed|{target['admission_epoch']}", "0", "0", "0"],
                     "baseline-state-mismatch")
             # The pre-hosting probe reports 't' only while the hosting boundary
@@ -410,6 +425,15 @@ def run(action, root, config_path, phase6=False):
         return
     grants = ""
     if phase6:
+        boot_grant = ""
+        if any(row.startswith(BOOT_MIGRATION + "|") for row in expected):
+            boot_grant = f"""
+ AND (role <> '{target["worker_db_role"]}' OR (
+   has_table_privilege(role, 'public.runtime_lifecycle_intents', 'INSERT')
+   AND has_table_privilege(role, 'public.runtime_dispatch_outbox', 'INSERT')
+   AND has_column_privilege(role, 'public.runtime_lifecycle_intents', 'bootRecoveryGeneration', 'SELECT')
+   AND has_column_privilege(role, 'public.deployment_runtime_instances', 'desiredState', 'SELECT')))
+"""
         grants = f"""
 SELECT CASE WHEN to_regclass('public.application_routes') IS NULL THEN 0 ELSE (
  SELECT count(*) FROM (VALUES ('{target["api_db_role"]}'), ('{target["worker_db_role"]}')) AS approved(role)
@@ -434,7 +458,7 @@ SELECT CASE WHEN to_regclass('public.application_routes') IS NULL THEN 0 ELSE (
  -- production database missing the grant still fails closed.
  AND CASE WHEN to_regclass('public.projects') IS NULL THEN true
           ELSE has_column_privilege(role, 'public.projects', 'id', 'UPDATE')
-     END) END;
+     END {boot_grant}) END;
 """
     rows = postgres(target, LEDGER + SETTLED + (hosting_schema(target) if phase6 else "") + grants)
     suffix = 6 if phase6 else 4

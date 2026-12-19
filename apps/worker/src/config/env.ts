@@ -686,6 +686,7 @@ const envSchema = z
     HEALTH_MONITORING_ENABLED: booleanEnv(false),
     MANUAL_RECOVERY_ENABLED: booleanEnv(false),
     AUTO_RECOVERY_ENABLED: booleanEnv(false),
+    INFRASTRUCTURE_BOOT_RECOVERY_ENABLED: booleanEnv(false),
     HEALTH_MONITORING_CONCURRENCY: integerEnv(1, 16, 4),
     HEALTH_MONITORING_BATCH_SIZE: integerEnv(1, 128, 16),
 
@@ -1429,6 +1430,12 @@ const envSchema = z
         message:
           "An isolated build backend token is required when BUILD_EXECUTOR=isolated.",
       });
+    }
+
+    if (value.INFRASTRUCTURE_BOOT_RECOVERY_ENABLED &&
+        (!value.RUNTIME_ENABLED || value.RUNTIME_EXECUTOR !== "isolated" || !value.ISOLATED_BACKEND_ID)) {
+      context.addIssue({ code: "custom", path: ["INFRASTRUCTURE_BOOT_RECOVERY_ENABLED"],
+        message: "Infrastructure boot recovery requires enabled isolated execution with a pinned backend identity." });
     }
 
     if (

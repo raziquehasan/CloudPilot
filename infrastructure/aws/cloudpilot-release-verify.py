@@ -610,7 +610,7 @@ def check_effective(api, worker, database_api, database_worker, allowed, activat
     for role, values, disabled, restrictions in (
         ("api", api, ("AWS_INVENTORY_ENABLED", "MANUAL_RECOVERY_ENABLED", "AUTO_RECOVERY_ENABLED"),
          ("RUNTIME_TRUSTED_LOCAL_ONLY",)),
-        ("worker", worker, ("HEALTH_MONITORING_ENABLED", "MANUAL_RECOVERY_ENABLED", "AUTO_RECOVERY_ENABLED"),
+        ("worker", worker, ("HEALTH_MONITORING_ENABLED", "MANUAL_RECOVERY_ENABLED", "AUTO_RECOVERY_ENABLED", "INFRASTRUCTURE_BOOT_RECOVERY_ENABLED"),
          ("BUILD_TRUSTED_LOCAL_ONLY", "RUNTIME_TRUSTED_LOCAL_ONLY")),
     ):
         role_approved = approved.get(role, {})

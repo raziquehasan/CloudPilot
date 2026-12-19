@@ -75,7 +75,7 @@ export function isRecoveryRuntimeEligible(runtime: Runtime | null,
   bindHosts: readonly string[] = recoveryLoopbackBindHosts): runtime is Runtime & {
   containerId: string; imageId: string; hostPort: number; hostBindingAddress: string; readyAt: Date;
 } {
-  return !!runtime && runtime.status === "RUNNING" && runtime.deployment.status === "RUNNING" &&
+  return !!runtime && runtime.desiredState !== "STOPPED" && runtime.status === "RUNNING" && runtime.deployment.status === "RUNNING" &&
     runtime.readyAt !== null && runtime.containerId !== null && /^[a-f0-9]{64}$/.test(runtime.containerId) &&
     runtime.imageId !== null && /^sha256:[a-f0-9]{64}$/.test(runtime.imageId) &&
     runtime.hostPort !== null && runtime.hostPort >= 1 && runtime.hostPort <= 65535 &&
@@ -278,7 +278,7 @@ async function reserveRecovery(
         if (repeated) return { kind: "replay", attempt: repeated };
       }
       if (await tx.runtimeLifecycleIntent.findFirst({
-        where: { ...runtimeScope, state: { in: ["ISSUING", "REVIEW"] } }, select: { id: true },
+        where: { ...runtimeScope, state: { in: ["PENDING", "ISSUING", "REVIEW"] } }, select: { id: true },
       })) return { kind: "busy" };
       const runtime = await currentRecoveryRuntime(tx, scope);
       if (!isRecoveryRuntimeEligible(runtime, options.bindHosts) || runtime.id !== candidate.id) return { kind: "ineligible" };

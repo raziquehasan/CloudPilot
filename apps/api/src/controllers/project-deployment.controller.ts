@@ -1,4 +1,4 @@
-import { MaintenanceAdmissionUnavailable, prisma, requireMaintenanceAdmission } from "@cloudpilot/database";
+import { lockRecoveryRuntime, MaintenanceAdmissionUnavailable, prisma, requireMaintenanceAdmission } from "@cloudpilot/database";
 
 
 import { Router } from "express";
@@ -139,6 +139,9 @@ export const deploymentSelect = {
       id: true,
       runtimeAttempt: true,
       status: true,
+      desiredState: true,
+      bootGeneration: true,
+      lifecycleIntents: { where: { action: "boot" }, orderBy: { createdAt: "desc" }, take: 1, select: { state: true, createdAt: true } },
       containerName: true,
       imageId: true,
       imageTag: true,
@@ -187,6 +190,9 @@ type DeploymentRow = {
     id: string;
     runtimeAttempt: number;
     status: string;
+    desiredState?: string | null;
+    bootGeneration?: string | null;
+    lifecycleIntents?: Array<{ state: string; createdAt: Date }>;
     containerName: string | null;
     imageId: string | null;
     imageTag: string | null;
@@ -244,6 +250,11 @@ export function serializeDeployment<T extends DeploymentRow>(row: T) {
           id: runtime.id,
           runtimeAttempt: runtime.runtimeAttempt,
           status: runtime.status,
+          desiredState: runtime.desiredState ?? null,
+          infrastructureRecovery: runtime.status === "STOPPED" && runtime.desiredState === "RUNNING" && runtime.bootGeneration &&
+            (!runtime.lifecycleIntents?.[0] || runtime.lifecycleIntents[0].state === "SUCCEEDED")
+            ? { state: "WAITING", createdAt: runtime.stoppedAt }
+            : runtime.lifecycleIntents?.[0] ?? null,
           containerName: runtime.containerName,
           imageId: runtime.imageId,
           imageTag: runtime.imageTag,
@@ -2030,11 +2041,16 @@ async function runtimeLifecycle(
           select: { id: true, buildId: true, containerId: true, status: true },
         });
         if (!instance?.containerId || !["RUNNING", "STOPPED"].includes(instance.status)) return null;
+        if (!await lockRecoveryRuntime(tx, { ...identity, runtimeInstanceId: instance.id })) return null;
         const [accepted] = await tx.runtimeLifecycleIntent.createManyAndReturn({
           data: { ...intentKey, runtimeInstanceId: instance.id, buildId: instance.buildId, action },
           skipDuplicates: true,
         });
         if (!accepted) return tx.runtimeLifecycleIntent.findFirst({ where: intentKey });
+        await tx.deploymentRuntimeInstance.updateMany({
+          where: { ...identity, id: instance.id },
+          data: { desiredState: action === "stop" ? "STOPPED" : "RUNNING", bootGeneration: null, dockerStartedAt: null },
+        });
         await tx.runtimeDispatchOutbox.create({ data: { id: accepted.id, intentId: accepted.id } });
         await tx.auditLog.create({
           data: {

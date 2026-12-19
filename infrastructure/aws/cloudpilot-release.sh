@@ -446,7 +446,7 @@ if console_file:
 disabled = {
     "cloudpilot-api.service": {"AWS_INVENTORY_ENABLED", "AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED"},
     "cloudpilot-web.service": {"PERSONA_ASSISTANT_READ_ONLY"},
-    "cloudpilot-worker.service": {"AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED", "HEALTH_MONITORING_ENABLED"},
+    "cloudpilot-worker.service": {"AUTO_RECOVERY_ENABLED", "MANUAL_RECOVERY_ENABLED", "HEALTH_MONITORING_ENABLED", "INFRASTRUCTURE_BOOT_RECOVERY_ENABLED"},
 }.get(unit, set()) if verify_flags == "yes" else set()
 effective = {}
 if disabled:
@@ -494,7 +494,7 @@ if disabled:
     except (OSError, ValueError, KeyError) as error:
         raise ValueError("unapproved feature activation policy") from error
     for name in disabled:
-        if effective.get(name) != approved.get(name, "false") or name in unset:
+        if effective.get(name, "false" if name == "INFRASTRUCTURE_BOOT_RECOVERY_ENABLED" else None) != approved.get(name, "false") or name in unset:
             raise ValueError("unsafe effective feature flags")
 for name, value in sorted(settings.items()):
     payload = json.dumps([name, value], ensure_ascii=True, separators=(",", ":"))
@@ -627,7 +627,7 @@ env_paths = env_paths.splitlines()
 keys = {
     "cloudpilot-api.service": {b"AWS_INVENTORY_ENABLED", b"MANUAL_RECOVERY_ENABLED", b"AUTO_RECOVERY_ENABLED"},
     "cloudpilot-web.service": {b"PERSONA_ASSISTANT_READ_ONLY"},
-    "cloudpilot-worker.service": {b"MANUAL_RECOVERY_ENABLED", b"AUTO_RECOVERY_ENABLED", b"HEALTH_MONITORING_ENABLED"},
+    "cloudpilot-worker.service": {b"MANUAL_RECOVERY_ENABLED", b"AUTO_RECOVERY_ENABLED", b"HEALTH_MONITORING_ENABLED", b"INFRASTRUCTURE_BOOT_RECOVERY_ENABLED"},
 }[unit]
 expected_flags = {key: b"false" for key in keys}
 role = unit.removeprefix("cloudpilot-").removesuffix(".service")
@@ -643,7 +643,10 @@ if console == "yes":
             expected_flags[name.encode()] = value.encode()
 entries = [entry.partition(b"=") for entry in Path(f"/proc/{pid}/environ").read_bytes().split(b"\x00")]
 for key in keys:
-    if [value for name, _, value in entries if name == key] != [expected_flags[key]]:
+    actual = [value for name, _, value in entries if name == key]
+    if key == b"INFRASTRUCTURE_BOOT_RECOVERY_ENABLED" and not actual and expected_flags[key] == b"false":
+        continue
+    if actual != [expected_flags[key]]:
         raise SystemExit(1)
 if console == "yes":
     policy = config

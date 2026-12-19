@@ -15,7 +15,7 @@
 
 import { randomUUID } from "node:crypto";
 
-import { lockRecoveryRuntime, prisma, recoveryNow } from "@cloudpilot/database";
+import { clearHostingEvidence, lockHostingProject, lockRecoveryRuntime, prisma, recoveryNow } from "@cloudpilot/database";
 import type { Prisma } from "@cloudpilot/database";
 
 import {
@@ -42,6 +42,10 @@ import { processRecoveryJob, withRuntimeLifecycleLease } from "../health/recover
 import { DeploymentLogWriter } from "../logging/log-writer.js";
 import { emitSystemLog } from "../logging/system-logs.js";
 
+import { bootRuntimeEligible, requireBootAdmission } from "../runtime/infrastructure-boot-store.js";
+import { interruptedByInfrastructure } from "../runtime/infrastructure-boot-policy.js";
+import { observeMaintenanceState } from "../maintenance/maintenance-state.js";
+import { IsolatedBackendError } from "../execution/isolated-backend.js";
 import { lifecycleEffectObserved } from "../runtime/runtime-lifecycle-policy.js";
 import type { RuntimeExecutor } from "../runtime/runtime-executor.js";
 
@@ -96,6 +100,7 @@ export interface RuntimeProcessorContext {
 
 export interface ProcessRuntimeOptions {
   executor: RuntimeExecutor;
+  bootDispatchAllowed?: () => Promise<boolean>;
 }
 
 async function initializeHealthAfterStart(payload: RuntimeJob, readyAt: Date, executor: RuntimeExecutor, signal: AbortSignal) {
@@ -537,6 +542,8 @@ async function settleSuccess(
     imageId: string;
     imageTag: string | null;
     readyAt: Date;
+    bootGeneration?: string;
+    dockerStartedAt?: string;
   },
 ): Promise<"succeeded" | "stale"> {
   return prisma.$transaction(async (tx) => {
@@ -553,6 +560,9 @@ async function settleSuccess(
 
         data: {
           status: "RUNNING",
+          desiredState: "RUNNING",
+          bootGeneration: metadata.bootGeneration ?? null,
+          dockerStartedAt: metadata.dockerStartedAt ?? null,
           imageId: metadata.imageId,
           imageTag: metadata.imageTag,
           containerId: metadata.containerId,
@@ -847,6 +857,12 @@ export async function processRuntimeJob(
   if (payload.action !== "deploy") {
     if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(payload.correlationId) ||
         job.id !== `runtime-intent-${payload.correlationId}`) return { status: "skipped" };
+    if (payload.action === "boot") {
+      if (!workerEnv.INFRASTRUCTURE_BOOT_RECOVERY_ENABLED || !await options.bootDispatchAllowed?.()) {
+        throw new TransientJobError("Infrastructure recovery dispatch is unavailable.");
+      }
+      await prisma.$transaction(requireBootAdmission);
+    }
     return withRuntimeLifecycleLease(payload, signal, (operationSignal, token) =>
       processRuntimeLifecycle(payload, operationSignal, options, token));
   }
@@ -1255,6 +1271,17 @@ export async function processRuntimeJob(
 
     stage = "runtime settlement";
     const readyAt = new Date();
+    let bootBaseline: { bootGeneration: string; dockerStartedAt: string } | undefined;
+    if (workerEnv.INFRASTRUCTURE_BOOT_RECOVERY_ENABLED && options.executor.inspectBootEvidence) {
+      try {
+        const evidence = await options.executor.inspectBootEvidence(createdContainer.containerId, signal);
+        if (evidence.dockerStartedAt && evidence.dockerStartedAt === inspection.startedAt && evidence.hostPort === inspection.hostPort) {
+          bootBaseline = { bootGeneration: evidence.generation, dockerStartedAt: evidence.dockerStartedAt };
+        }
+      } catch {
+        workerLogger.warn({ deploymentId: payload.deploymentId }, "Infrastructure boot baseline deferred to reconciliation");
+      }
+    }
     settlingSuccess = true;
     const settled = await settleSuccess(claim, {
       containerId: createdContainer.containerId,
@@ -1264,6 +1291,7 @@ export async function processRuntimeJob(
       imageId: artifact.imageId,
       imageTag: artifact.imageTag,
       readyAt,
+      ...bootBaseline,
     });
 
     if (settled === "succeeded") {
@@ -1382,7 +1410,7 @@ export async function processRuntimeJob(
 async function processRuntimeLifecycle(
   payload: RuntimeJob,
   signal: AbortSignal,
-  { executor }: ProcessRuntimeOptions,
+  { executor, bootDispatchAllowed }: ProcessRuntimeOptions,
   token: string,
 ): Promise<ProcessRuntimeResult> {
   if (!workerEnv.RUNTIME_ENABLED) {
@@ -1392,15 +1420,25 @@ async function processRuntimeLifecycle(
   const target = { ...runtimeScope(payload), id: payload.runtimeInstanceId, buildId: payload.buildId };
   const intent = {
     ...scope, id: payload.correlationId, buildId: payload.buildId,
-    action: payload.action as "start" | "stop" | "restart",
+    action: payload.action as "start" | "stop" | "restart" | "boot",
   };
   const work = await prisma.runtimeLifecycleIntent.findFirst({ where: intent });
   if (!work || work.state === "SUCCEEDED") return { status: "skipped" };
+  const boot = work.bootRecoveryGeneration;
+  if ((intent.action === "boot") !== Boolean(boot)) throw new UnrecoverableError("Invalid infrastructure recovery intent.");
+  if (boot && (!workerEnv.INFRASTRUCTURE_BOOT_RECOVERY_ENABLED || !bootDispatchAllowed)) {
+    throw new TransientJobError("Infrastructure boot recovery is disabled.");
+  }
   if (work.state === "REVIEW") throw new UnrecoverableError("Runtime lifecycle operation requires reconciliation.");
 
-  async function fence(tx: Prisma.TransactionClient) {
-    if (signal.aborted || !await lockRecoveryRuntime(tx, scope)) {
+  async function fence(tx: Prisma.TransactionClient, dispatch = true) {
+    if (signal.aborted || (boot && !await lockHostingProject(tx, scope.workspaceId, scope.projectId)) || !await lockRecoveryRuntime(tx, scope)) {
       throw new TransientJobError("Runtime lifecycle lease is unavailable.");
+    }
+    if (boot) {
+      const admission = await observeMaintenanceState(tx);
+      if (!admission.observed || admission.sealed || (dispatch && admission.open !== true)) throw new TransientJobError("Infrastructure recovery admission is closed.");
+      if (dispatch) await requireBootAdmission(tx);
     }
     const now = await recoveryNow(tx);
     const instance = await tx.deploymentRuntimeInstance.findFirst({
@@ -1414,13 +1452,32 @@ async function processRuntimeLifecycle(
   }
 
   const { instance, currentTarget } = await prisma.$transaction(fence);
+  async function bootLog(message: string, level: "INFO" | "ERROR") {
+    if (!boot || !workerEnv.DEPLOYMENT_LOGS_ENABLED) return;
+    try {
+      const writer = new DeploymentLogWriter({ ...scope, maxEntryBytes: workerEnv.LOG_MAX_ENTRY_BYTES });
+      emitSystemLog(writer, message, level);
+      await writer.stop();
+    } catch {
+      workerLogger.warn({ deploymentId: scope.deploymentId }, "Infrastructure recovery log unavailable");
+    }
+  }
+
   async function review(): Promise<never> {
     await prisma.$transaction(async (tx) => {
-      await fence(tx);
+      await fence(tx, false);
       await tx.runtimeLifecycleIntent.updateMany({
         where: { ...intent, state: { in: ["PENDING", "ISSUING"] } }, data: { state: "REVIEW" },
       });
+      if (boot) {
+        await tx.deploymentRuntimeInstance.updateMany({ where: target, data: { bootGeneration: null, dockerStartedAt: null,
+          status: "FAILED", readyAt: null, failureCode: "CONTAINER_START_FAILED", failureMessage: "Infrastructure recovery requires operator review." } });
+        await tx.deployment.updateMany({ where: { ...deploymentScope(scope), status: "STOPPED" }, data: { status: "FAILED", failureCode: "RUNTIME_FAILED", failureMessage: "Infrastructure recovery requires operator review." } });
+        await tx.auditLog.create({ data: { workspaceId: payload.workspaceId, entityType: "Deployment", entityId: payload.deploymentId,
+          action: "INFRASTRUCTURE_BOOT_RECOVERY_REVIEW", metadata: { runtimeInstanceId: scope.runtimeInstanceId, intentId: intent.id } } });
+      }
     });
+    await bootLog("Infrastructure boot recovery requires operator review.", "ERROR");
     throw new UnrecoverableError("Runtime lifecycle operation requires reconciliation.");
   }
 
@@ -1434,10 +1491,86 @@ async function processRuntimeLifecycle(
   let observation = await inspect();
   if (!observation.ownershipVerified || observation.inspection.containerId !== id) return review();
 
-  const { action } = intent;
+  const action = intent.action === "boot" ? "start" : intent.action;
+  if (boot) {
+    if (!executor.inspectBootEvidence || !executor.startOwnedAfterBoot || !instance.bootGeneration ||
+        !instance.dockerStartedAt || !instance.imageId || !instance.networkName ||
+        instance.desiredState !== "RUNNING" || host !== runtimeBindHost() || action !== "start") return review();
+    const capabilities = await executor.probe(signal);
+    if (!capabilities.available || !capabilities.supportsResourceLimits || !capabilities.supportsStrongIsolation || !capabilities.supportsNetworkIsolation) {
+      throw new TransientJobError("Infrastructure execution authorization unavailable.");
+    }
+    const evidence = await executor.inspectBootEvidence(id, signal);
+    if (evidence.generation !== boot || evidence.previousStop?.generation !== instance.bootGeneration) return review();
+    if (observation.inspection.imageId !== instance.imageId ||
+        (!observation.inspection.running && !interruptedByInfrastructure(instance, evidence))) return review();
+    if (work.state === "PENDING" && observation.inspection.running) return review();
+    if (work.state === "ISSUING" && observation.inspection.running &&
+        !(Date.parse(observation.inspection.startedAt ?? "") > Date.parse(instance.dockerStartedAt))) return review();
+    // Check authorization and the newly accepted admission in the same scoped
+    // transaction that records issuance. The isolated dispatch proxy separately
+    // enforces its seal when the HTTP mutation is sent.
+    if (!await bootDispatchAllowed!()) throw new TransientJobError("Runtime queue writes are unavailable.");
+    if (work.bootAttempts >= 3 && !observation.inspection.running) return review();
+    const allowed = await prisma.$transaction(async tx => {
+      const { currentTarget } = await fence(tx);
+      const current = await bootRuntimeEligible(tx, scope);
+      if (!currentTarget || !current || current.desiredState !== "RUNNING" || current.bootGeneration !== instance.bootGeneration ||
+          current.dockerStartedAt !== instance.dockerStartedAt) return false;
+      if (work.state === "PENDING") {
+        const changed = await tx.runtimeLifecycleIntent.updateMany({ where: { ...intent, state: "PENDING" },
+          data: { state: "ISSUING", issuedContainerId: id, sourceStartedAt: instance.dockerStartedAt, bootAttempts: { increment: 1 } } });
+        return changed.count === 1;
+      }
+      if (work.bootAttempts >= 3 && observation.inspection.running) return true;
+      const changed = await tx.runtimeLifecycleIntent.updateMany({ where: { ...intent, state: "ISSUING", bootAttempts: { lt: 3 } },
+        data: { bootAttempts: { increment: 1 } } });
+      return changed.count === 1;
+    });
+    if (!allowed) return review();
+    await bootLog("Infrastructure boot recovery dispatch authorized.", "INFO");
+    signal.throwIfAborted();
+    try {
+      // The backend validates the full security and ownership configuration and
+      // accepts replay only for this exact exited source or newer running start.
+      // Keep the admission transaction lock across dispatch. This transaction
+      // is bounded by the lifecycle lease and HTTP timeout, and the durable
+      // ISSUING record was committed independently before entering it.
+      await prisma.$transaction(async tx => {
+        await fence(tx);
+        if (!await bootRuntimeEligible(tx, scope) || !await bootDispatchAllowed!()) {
+          throw new TransientJobError("Infrastructure dispatch authorization unavailable.");
+        }
+        signal.throwIfAborted();
+        await executor.startOwnedAfterBoot!(id, { generation: boot, sourceGeneration: instance.bootGeneration!,
+          sourceStartedAt: instance.dockerStartedAt!, imageId: instance.imageId!, labels,
+          networkName: instance.networkName!, containerPort: port, bindHost: host }, signal);
+      }, { maxWait: 2_000, timeout: 90_000 });
+    } catch (error) {
+      if (error instanceof IsolatedBackendError && [400, 404, 409].includes(error.status)) return review();
+      throw error;
+    }
+    observation = await inspect();
+    const actualPort = observation.inspection.hostPort;
+    if (!observation.ownershipVerified || observation.inspection.imageId !== instance.imageId ||
+        !observation.inspection.running || !actualPort ||
+        !(Date.parse(observation.inspection.startedAt ?? "") > Date.parse(instance.dockerStartedAt))) return review();
+    assertRuntimeHostPort(actualPort);
+    if (!await waitForReadiness(host, actualPort, workerEnv.RUNTIME_STARTUP_TIMEOUT_MS,
+      workerEnv.RUNTIME_HEALTH_CHECK_INTERVAL_MS, signal)) {
+      if (work.bootAttempts >= 2) return review();
+      throw new TransientJobError("Infrastructure recovery readiness pending.");
+    }
+    const verified = await inspect();
+    const currentEvidence = await executor.inspectBootEvidence(id, signal);
+    if (!verified.ownershipVerified || verified.inspection.imageId !== instance.imageId || !verified.inspection.running ||
+        verified.inspection.hostPort !== actualPort || verified.inspection.startedAt !== observation.inspection.startedAt ||
+        currentEvidence.generation !== boot || currentEvidence.hostPort !== actualPort || currentEvidence.dockerStartedAt !== verified.inspection.startedAt) return review();
+    observation = verified;
+  }
   const stopped = () => ["created", "exited"].includes(observation.inspection.state);
   const sourceStartedAt = work.state === "PENDING" ? observation.inspection.startedAt : work.sourceStartedAt;
-  if (work.state === "PENDING") {
+  if (!boot && work.state === "PENDING") {
     if (action === "restart" && (!observation.inspection.running || !sourceStartedAt)) return review();
     if (observation.inspection.running ? observation.inspection.state !== "running" : !stopped()) return review();
     await retireRuntimeHealth(scope);
@@ -1472,8 +1605,8 @@ async function processRuntimeLifecycle(
   }
 
   const settledAt = await prisma.$transaction(async (tx) => {
-    const { now, instance: current, currentTarget } = await fence(tx);
-    if (!currentTarget || current.containerId !== id) throw new TransientJobError("Runtime identity changed.");
+    const { now, instance: current, currentTarget } = await fence(tx, false);
+    if (!currentTarget || current.containerId !== id || (boot && (!await bootRuntimeEligible(tx, scope) || current.desiredState !== "RUNNING"))) throw new TransientJobError("Runtime identity changed.");
     const settled = await tx.runtimeLifecycleIntent.updateMany({
       where: { ...intent, state: "ISSUING", issuedContainerId: id }, data: { state: "SUCCEEDED" },
     });
@@ -1483,9 +1616,11 @@ async function processRuntimeLifecycle(
       where: target,
       data: {
         status: running ? "RUNNING" : "STOPPED",
+        desiredState: running ? "RUNNING" : "STOPPED",
         stoppedAt: running ? null : now,
         readyAt: running ? now : null,
-        ...(running ? { hostPort: observation.inspection.hostPort } : {}),
+        ...(running ? { hostPort: observation.inspection.hostPort, failureCode: null, failureMessage: null, exitCode: null } : {}),
+        ...(boot ? { bootGeneration: boot, dockerStartedAt: observation.inspection.startedAt, restartCount: { increment: 1 } } : { bootGeneration: null, dockerStartedAt: null }),
         ...(action === "restart" ? { restartCount: { increment: 1 } } : {}),
       },
     });
@@ -1495,18 +1630,27 @@ async function processRuntimeLifecycle(
           ...deploymentScope(scope), status: running ? "STOPPED" : "RUNNING",
           runtimeInstances: { none: { runtimeAttempt: { gt: instance.runtimeAttempt } } },
         },
-        data: { status: running ? "RUNNING" : "STOPPED", updatedAt: now },
+        data: { status: running ? "RUNNING" : "STOPPED", updatedAt: now, ...(running ? { failureCode: null, failureMessage: null } : {}) },
       });
     }
     await tx.auditLog.create({ data: {
       workspaceId: payload.workspaceId,
-      action: `DEPLOYMENT_RUNTIME_${action.toUpperCase()}_SETTLED`,
+      action: boot ? "INFRASTRUCTURE_BOOT_RECOVERY_SUCCEEDED" : `DEPLOYMENT_RUNTIME_${action.toUpperCase()}_SETTLED`,
       entityType: "Deployment",
       entityId: payload.deploymentId,
       metadata: { runtimeInstanceId: instance.id, intentId: work.id },
     } });
+    if (boot) {
+      await tx.applicationRoute.updateMany({ where: scope, data: { ...clearHostingEvidence,
+        // Reverification starts from the new readyAt and promotes the stable route.
+        status: "DISABLED", runtimeReadyAt: null, probeToken: null, leaseExpiresAt: null, revision: { increment: 1 } } });
+      const latestHealth = await tx.deploymentHealthState.findFirst({ where: scope, orderBy: { generation: "desc" } });
+      await tx.deploymentHealthState.create({ data: { ...scope, generation: (latestHealth?.generation ?? -1) + 1,
+        status: "STARTING", nextCheckAt: now } });
+    }
     return now;
   });
   if (action !== "stop") await initializeHealthAfterStart(payload, settledAt, executor, signal);
+  await bootLog("Infrastructure boot recovery completed. Runtime readiness verified.", "INFO");
   return { status: "succeeded" };
 }

@@ -646,6 +646,9 @@ model DeploymentRuntimeInstance {
   buildId              String                  @db.Uuid
   runtimeAttempt       Int                     @default(1)
   status               DeploymentRuntimeStatus @default(QUEUED)
+  desiredState         String?                 @db.VarChar(16)
+  bootGeneration       String?                 @db.VarChar(128)
+  dockerStartedAt      String?
   containerId          String?                 @db.VarChar(255)
   containerName        String?                 @db.VarChar(255)
   imageId              String?                 @db.VarChar(255)
@@ -1123,6 +1126,7 @@ enum RuntimeLifecycleAction {
   start
   stop
   restart
+  boot
 }
 
 enum RuntimeLifecycleState {
@@ -1144,6 +1148,8 @@ model RuntimeLifecycleIntent {
   state RuntimeLifecycleState @default(PENDING)
   issuedContainerId String?
   sourceStartedAt String?
+  bootRecoveryGeneration String? @db.VarChar(128)
+  bootAttempts Int @default(0)
   createdAt DateTime @default(now())
   runtime DeploymentRuntimeInstance @relation(fields: [workspaceId, projectId, deploymentId, runtimeInstanceId], references: [workspaceId, projectId, deploymentId, id], onDelete: Cascade, onUpdate: Cascade, map: "runtime_intent_runtime_fkey")
   dispatch RuntimeDispatchOutbox?
