@@ -1,5 +1,7 @@
 # Phase 6 migration recovery for 8694812
 
+For the interrupted infrastructure boot recovery release at `6bb5c61f4e402bbae96d31716fdf17f250547e55` with valid existing signing trust, use the [legacy-trust recovery procedure](phase-6-recovery-6bb5c61.md).
+
 This procedure targets the existing Phase 6 transaction for application commit `8694812f79c3396628778107e74990850860a3a4`. Use it after the database owner has completed the missing DDL, compared the affected PostgreSQL objects against a successful isolated migration, and used the pinned Prisma CLI to resolve the failed migration as applied. Preserve the original rolled-back attempt and its successful successor. The recovery command checks the result and records verification. It performs no database writes, starts no services, and installs no systemd overrides.
 
 ## Establish rotated trust

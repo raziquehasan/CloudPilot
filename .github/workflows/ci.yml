@@ -430,6 +430,25 @@ jobs:
           sudo env CLOUDPILOT_DISPOSABLE_FIXTURE=yes FIXTURE_POSTGRES_PORT="$FIXTURE_POSTGRES_PORT" \
             python3 -B infrastructure/aws/cloudpilot-release-verify.test.py -v
 
+      - name: Observe the signed recovery package against real sealed submission dependencies
+        env:
+          FIXTURE_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          set -euo pipefail
+          redis=cloudpilot-recovery-package-fixture
+          docker run -d --name "$redis" -p 127.0.0.1::6379 redis:7.4 \
+            sh -c 'touch /data/users.acl && exec redis-server --aclfile /data/users.acl'
+          trap 'docker rm -fv "$redis"' EXIT
+          for attempt in {1..15}; do
+            if docker exec "$redis" redis-cli ping | grep -qx PONG; then break; fi
+            sleep 1
+          done
+          docker exec "$redis" redis-cli ping | grep -qx PONG
+          binding=$(docker port "$redis" 6379/tcp)
+          sudo env CLOUDPILOT_DISPOSABLE_FIXTURE=yes FIXTURE_POSTGRES_PORT="$FIXTURE_POSTGRES_PORT" \
+            FIXTURE_SUBMISSION_REDIS_PORT="${binding##*:}" python3 -B infrastructure/aws/cloudpilot-release-verify.test.py \
+            VerificationTests.test_signed_package_observes_real_submission_barrier -v
+
       - name: Test record reconciliation against disposable PostgreSQL
         env:
           FIXTURE_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}

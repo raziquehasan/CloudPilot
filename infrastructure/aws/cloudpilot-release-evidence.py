@@ -34,6 +34,7 @@ CONSOLE_INPUTS = Path("/etc/cloudpilot/release-7403edc")
 OLD_ROOT = "/home/ubuntu/CloudPilot"
 NEW_ROOT = "/home/ubuntu/cloudpilot-releases/7403edc"
 PHASE6 = False
+SUBMISSION_REDIS_PROFILE = Path("/etc/cloudpilot/submission-redis.json")
 REHEARSAL_MARKER = Path("/run")
 MODES = ("preflight", "deploy", "recover-migration", "resume", "rollback")
 STOPPED_MODES = {"recover-migration", "resume", "rollback"}
@@ -1796,7 +1797,7 @@ def live_submission_barrier(mode, scope):
             "database-submission-fence-unverified")
 
     tool = Path(__file__).with_name("cloudpilot-submission-redis.py")
-    profile = Path("/etc/cloudpilot/submission-redis.json")
+    profile = SUBMISSION_REDIS_PROFILE
     redis_tool = runpy.run_path(str(tool))
     config, redis_target = redis_tool["load_config"](profile)
     require(redis_target[:2] == ("127.0.0.1", scope["redis_port"])
