@@ -182,6 +182,8 @@ jobs:
         run: |
           docker pull node:22-alpine
           node apps/isolated-backend/test/release-retention.live.mjs
+      - name: Verify Docker daemon restart generation on disposable runner
+        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" PATH="$PATH" bash infrastructure/isolated-backend/test-docker-generation.systemd.sh --disposable-github-runner
       - name: Build image and verify packaging
         run: npm run test:packaging -w @cloudpilot/isolated-backend
       - name: Test backend provenance and signed image approval
