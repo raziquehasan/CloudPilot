@@ -204,6 +204,9 @@ set -euo pipefail
 # until the mandatory Persona policy gate below passes.
 sudo nginx -t && sudo systemctl reload nginx
 curl --noproxy '*' --fail --silent --show-error http://127.0.0.1:8101/api/v1/health/ready
+# Managed console access hosts must also pass the mode-aware public probe
+# (login/signup reachability contract for the signed access mode).
+sudo bash "$TOOL/cloudpilot-console-probe.sh"
 ```
 
 ### Persona policy gate (mandatory)
