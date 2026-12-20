@@ -13,7 +13,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
     cat >&2 <<'EOF'
-Usage: install.sh --bundle <server.bundle.mjs> [--config <config.json>] [--bundle-sha256 <hex>]
+Usage: install.sh --bundle <server.bundle.mjs> --bundle-sha256 <hex> [--config <config.json>]
        install.sh --verify-only
 EOF
     exit 64
@@ -75,10 +75,8 @@ fi
 [[ $EUID -eq 0 ]] || fail "must run as root"
 [[ -n "$BUNDLE" && -f "$BUNDLE" && ! -L "$BUNDLE" ]] || fail "bundle missing or unsafe"
 [[ "$(stat -c '%s' "$BUNDLE")" -gt 1024 ]] || fail "bundle implausibly small"
-if [[ -n "$EXPECTED_SHA" ]]; then
-    [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{64}$ ]] || fail "invalid bundle digest"
-    [[ "$(sha256sum "$BUNDLE" | awk '{print $1}')" == "$EXPECTED_SHA" ]] || fail "bundle digest mismatch"
-fi
+[[ "$EXPECTED_SHA" =~ ^[a-f0-9]{64}$ ]] || fail "--bundle-sha256 is required"
+[[ "$(sha256sum "$BUNDLE" | awk '{print $1}')" == "$EXPECTED_SHA" ]] || fail "bundle digest mismatch"
 [[ -z "$CONFIG" || ( -f "$CONFIG" && ! -L "$CONFIG" ) ]] || fail "config source missing or unsafe"
 
 if ! id -u "$ACCOUNT" >/dev/null 2>&1; then
@@ -108,6 +106,14 @@ fi
 
 install -m 0644 -o root -g root "$HERE/$UNIT" "/etc/systemd/system/$UNIT"
 systemctl daemon-reload
-systemctl enable --now "$SERVICE"
-sleep 1
+systemctl enable "$SERVICE"
+# Always restart: a reinstall must load the newly staged bundle even when the
+# service is already running; on first install restart behaves as start.
+systemctl restart "$SERVICE"
+
+# Bounded readiness wait before verification.
+for _ in $(seq 1 30); do
+    systemctl is-active --quiet "$SERVICE" && break
+    sleep 1
+done
 verify_installation

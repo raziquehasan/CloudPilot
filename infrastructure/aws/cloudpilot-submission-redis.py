@@ -133,7 +133,7 @@ def inventory(call, expected, administrator):
     require(set(call("ACL", "USERS")) == {"default", administrator, *expected})
     require("off" in policy(call, "default")["flags"])
     passwords = []
-    for name, rules in expected.items():
+    for name in (administrator, *expected):
         current = policy(call, name)
         require("on" in current["flags"] and "nopass" not in current["flags"] and len(current["passwords"]) == 1)
         passwords.extend(current["passwords"])

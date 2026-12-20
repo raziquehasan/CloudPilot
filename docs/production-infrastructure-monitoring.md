@@ -45,11 +45,14 @@ upgrade path is the existing signed-release mechanism — **do not patch the
 installed scripts**:
 
 1. Materialize the new signed release exactly as for any application release
-   (`cloudpilot-release-console-bundle.py materialize` → toolkit tree under
-   `/usr/local/libexec/cloudpilot/release-<new-tag>`). The fixed
-   `cloudpilot-submission-redis.py` and `cloudpilot-persona-redis-acl.py` ship
-   in `toolkit.tar.gz` via `PHASE6_TOOLKIT`; their checksums are covered by the
-   release receipt.
+   (`cloudpilot-release-console-bundle.py materialize`). The release
+   procedure copies `toolkit/infrastructure/aws/` **flat** into
+   `/usr/local/libexec/cloudpilot/release-<new-tag>/`, so the fixed tools are
+   `$TOOL/cloudpilot-submission-redis.py` and
+   `$TOOL/cloudpilot-persona-redis-acl.py`; their checksums are covered by the
+   release receipt. The monitoring installer and Prometheus lifecycle tool
+   remain under `$MATERIALIZED/toolkit/infrastructure/` in the verified
+   materialized tree (they are not part of the flat `$TOOL` copy).
 2. Update `/etc/cloudpilot/submission-redis.json` to add the monitoring
    identity, preserving every existing field and password:
 
@@ -62,7 +65,7 @@ installed scripts**:
 3. With submissions still sealed, run the **new** toolkit's check first:
 
    ```bash
-   sudo python3 -I /usr/local/libexec/cloudpilot/release-<new-tag>/infrastructure/aws/cloudpilot-submission-redis.py \
+   sudo python3 -I /usr/local/libexec/cloudpilot/release-<new-tag>/cloudpilot-submission-redis.py \
      check sealed /etc/cloudpilot/submission-redis.json
    ```
 
@@ -89,16 +92,21 @@ rollback (verify which toolkit the rollback evidence path invokes).
 
 ## 3. Control-plane collector installation
 
-On `ip-172-31-8-205`, from the materialized release tree:
+On `ip-172-31-8-205`. The bundle is built inside the verified materialized
+**application** tree (`$MATERIALIZED/application`, which carries the signed
+lockfile and `node_modules`); the installer itself runs from the verified
+materialized **toolkit** tree (`$MATERIALIZED/toolkit/infrastructure/`).
+Record both absolute paths:
 
 ```bash
+cd "$MATERIALIZED/application"
 # Build once per verified release commit; record the digest.
 npm run bundle -w @cloudpilot/infra-metrics
 sha256sum packages/infra-metrics/dist/server.bundle.mjs
 
 # Private config: postgres + redis credentials for cloudpilot_metrics,
 # mode 0640 root:cloudpilot-infra-metrics. See config.example.json.
-sudo infrastructure/infra-metrics-control/install.sh \
+sudo "$MATERIALIZED/toolkit/infrastructure/infra-metrics-control/install.sh" \
     --bundle /path/to/server.bundle.mjs \
     --bundle-sha256 <recorded-sha256> \
     --config /path/to/private-config.json
@@ -127,7 +135,7 @@ approved change.
 Verify:
 
 ```bash
-sudo infrastructure/infra-metrics-control/install.sh --verify-only
+sudo "$MATERIALIZED/toolkit/infrastructure/infra-metrics-control/install.sh" --verify-only
 systemctl status cloudpilot-infra-metrics-control
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9471/metrics   # 401
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9472/metrics   # 401
@@ -144,14 +152,16 @@ Production currently mounts `prometheus.yml` from an immutable release
 directory and the optional targets from release paths. Migrate once, under
 the same approval:
 
-1. Create the persistent config directory and populate it from the release
-tree's `infrastructure/monitoring/prometheus/`:
+1. Create the persistent config directory and populate it from the
+   materialized toolkit's `infrastructure/monitoring/prometheus/` (run from
+   `$MATERIALIZED/toolkit`):
 
    ```bash
+   cd "$MATERIALIZED/toolkit/infrastructure/monitoring/prometheus"
    sudo install -d -m 0755 -o root -g root /etc/cloudpilot/monitoring/prometheus/optional
-   sudo install -m 0644 prometheus/prometheus.yml /etc/cloudpilot/monitoring/prometheus/prometheus.yml
-   sudo install -m 0644 prometheus/application-targets.yml /etc/cloudpilot/monitoring/prometheus/optional/application-targets.yml
-   sudo install -m 0644 prometheus/infrastructure-targets.yml /etc/cloudpilot/monitoring/prometheus/optional/infrastructure-targets.yml
+   sudo install -m 0644 prometheus.yml /etc/cloudpilot/monitoring/prometheus/prometheus.yml
+   sudo install -m 0644 application-targets.yml /etc/cloudpilot/monitoring/prometheus/optional/application-targets.yml
+   sudo install -m 0644 infrastructure-targets.yml /etc/cloudpilot/monitoring/prometheus/optional/infrastructure-targets.yml
    ```
 
    `infrastructure-targets.yml` already declares the canonical jobs
@@ -164,9 +174,11 @@ tree's `infrastructure/monitoring/prometheus/`:
    the canonical name, so history is preserved without double counting. Do
    not run both job names simultaneously.
 
-2. Recreate Prometheus once with the persistent overlay **last**:
+2. Recreate Prometheus once with the persistent overlay **last** (run from
+   `$MATERIALIZED/toolkit/infrastructure/monitoring`):
 
    ```bash
+   cd "$MATERIALIZED/toolkit/infrastructure/monitoring"
    docker compose -f docker-compose.yml -f docker-compose.metrics.yml \
      -f docker-compose.infrastructure.yml -f docker-compose.persistent.yml \
      up -d --wait prometheus
@@ -178,19 +190,16 @@ tree's `infrastructure/monitoring/prometheus/`:
    `prometheus-config.py` — never edit the release checkout or hand-mount
    files.
 
-3. All future configuration changes use the lifecycle tool from the release
-tree:
+3. All future configuration changes use the lifecycle tool from the
+   materialized toolkit:
 
    ```bash
-   python3 infrastructure/monitoring/prometheus-config.py validate \
+   PC="$MATERIALIZED/toolkit/infrastructure/monitoring/prometheus-config.py"
+   python3 "$PC" validate --candidate /path/to/candidate-config-dir
+   python3 "$PC" deploy --config-dir /etc/cloudpilot/monitoring/prometheus \
      --candidate /path/to/candidate-config-dir
-   python3 infrastructure/monitoring/prometheus-config.py deploy \
-     --config-dir /etc/cloudpilot/monitoring/prometheus \
-     --candidate /path/to/candidate-config-dir
-   python3 infrastructure/monitoring/prometheus-config.py verify \
-     --config-dir /etc/cloudpilot/monitoring/prometheus
-   python3 infrastructure/monitoring/prometheus-config.py rollback \
-     --config-dir /etc/cloudpilot/monitoring/prometheus
+   python3 "$PC" verify --config-dir /etc/cloudpilot/monitoring/prometheus
+   python3 "$PC" rollback --config-dir /etc/cloudpilot/monitoring/prometheus
    ```
 
    `deploy` validates with `promtool` (stub credentials), snapshots the live

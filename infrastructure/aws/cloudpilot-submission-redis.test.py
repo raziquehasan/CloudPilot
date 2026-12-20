@@ -168,6 +168,33 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             TOOL["inventory"](call, expected, "fixture_operator")
 
+    def test_administrator_nopass_rejected(self):
+        users = (*USERS, "fixture_metrics")
+        policies = inventory_policies(users, "-@all +info|server")
+        policies["fixture_operator"]["flags"] = ["on", "nopass"]
+        call = fake_inventory(users, policies)
+        expected = TOOL["profiles"]({**BASE, "metrics": "fixture_metrics"}, "sealed")
+        with self.assertRaises(ValueError):
+            TOOL["inventory"](call, expected, "fixture_operator")
+
+    def test_administrator_multiple_passwords_rejected(self):
+        users = (*USERS, "fixture_metrics")
+        policies = inventory_policies(users, "-@all +info|server")
+        policies["fixture_operator"]["passwords"] = ["pw-a", "pw-b"]
+        call = fake_inventory(users, policies)
+        expected = TOOL["profiles"]({**BASE, "metrics": "fixture_metrics"}, "sealed")
+        with self.assertRaises(ValueError):
+            TOOL["inventory"](call, expected, "fixture_operator")
+
+    def test_administrator_shared_password_rejected(self):
+        users = (*USERS, "fixture_metrics")
+        policies = inventory_policies(users, "-@all +info|server")
+        policies["fixture_operator"]["passwords"] = ["pw-cloudpilot-worker"]
+        call = fake_inventory(users, policies)
+        expected = TOOL["profiles"]({**BASE, "metrics": "fixture_metrics"}, "sealed")
+        with self.assertRaises(ValueError):
+            TOOL["inventory"](call, expected, "fixture_operator")
+
 
 class MetricsContractTests(unittest.TestCase):
     VALID = policy(
