@@ -60,6 +60,13 @@ if [[ $mode == PUBLIC ]]; then
   [[ $js_code == 200 && $js_type == *javascript* ]] || {
     echo "NO-GO [console-probe asset-js-live code=$js_code type=$js_type url=$js_url]"; exit 1; }
   echo "console-probe asset-js=$js_url code=$js_code type=$js_type"
+
+  # Platform monitoring must reach the API (401 without a session), not die at
+  # the edge. A 404 here means the signed PUBLIC template lost the route.
+  mon=$(probe '/api/v1/monitoring/platform/overview')
+  [[ $mon == 401 || $mon == 403 ]] || {
+    echo "NO-GO [console-probe platform-monitoring code=$mon]"; exit 1; }
+  echo "console-probe platform-monitoring=$mon"
 else
   [[ $login != 200 && $signup != 200 && $dash != 200 ]] || {
     echo 'NO-GO [console-probe containment-contract]'; exit 1; }
