@@ -28,7 +28,7 @@ RECOVERY_FILES = (
     "cloudpilot-release.sh", "cloudpilot-release-migrate.py", "cloudpilot-release-hosting-schema.json",
     "cloudpilot-release-verify.py", "cloudpilot-release-console-config.py",
     "cloudpilot-release-evidence.py", "cloudpilot-release-phase6.py",
-    "cloudpilot-release-features.py",
+    "cloudpilot-release-features.py", "cloudpilot-console-probe.sh",
 )
 RECOVERY_MANIFEST = "recovery-toolkit.json"
 RECOVERY_SIGNATURE = "recovery-toolkit.sig"
