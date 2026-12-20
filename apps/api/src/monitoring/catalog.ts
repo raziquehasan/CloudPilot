@@ -41,6 +41,11 @@ const selector = (name: string, ...labels: string[]) => {
 export const platformFreshnessLimitSeconds = 45;
 const targetJobs = 'job=~"prometheus|cloudpilot-api|cloudpilot-worker|cloudpilot-containers|cloudpilot-postgres|cloudpilot-redis"';
 const infraJobs = { docker: "cloudpilot-containers", postgres: "cloudpilot-postgres", redis: "cloudpilot-redis" } as const;
+// Historical Docker samples were recorded under the retired
+// "cloudpilot-infra-containers" job. Value queries accept both names so
+// history survives the rename; availability/freshness matchers below stay
+// canonical-only so a dead collector cannot be masked by stale series.
+const containerJobs = 'job=~"cloudpilot-containers|cloudpilot-infra-containers"';
 const infraMatcher = (backend?: string) => backend && Object.hasOwn(infraJobs, backend)
   ? eq("job", infraJobs[backend as keyof typeof infraJobs])
   : 'job=~"cloudpilot-containers|cloudpilot-postgres|cloudpilot-redis"';
@@ -152,23 +157,23 @@ export const queryCatalog: readonly CatalogEntry[] = [
   {
     id: "infra.container_running", scope: "deployment", unit: "count", kinds: ["instant", "range"],
     freshnessMetric: "cloudpilot_container_start_timestamp_seconds",
-    build: (f) => selector("cloudpilot_container_running", eq("slot", f.slot)),
+    build: (f) => selector("cloudpilot_container_running", join([eq("slot", f.slot), containerJobs])),
   },
   {
     id: "infra.container_cpu_ratio", scope: "deployment", unit: "ratio", kinds: ["instant", "range"],
-    build: (f) => selector("cloudpilot_container_cpu_utilization_ratio", eq("slot", f.slot)),
+    build: (f) => selector("cloudpilot_container_cpu_utilization_ratio", join([eq("slot", f.slot), containerJobs])),
   },
   {
     id: "infra.container_memory_bytes", scope: "deployment", unit: "bytes", kinds: ["instant", "range"],
-    build: (f) => selector("cloudpilot_container_memory_usage_bytes", eq("slot", f.slot)),
+    build: (f) => selector("cloudpilot_container_memory_usage_bytes", join([eq("slot", f.slot), containerJobs])),
   },
   {
     id: "infra.container_network_receive_rate", scope: "deployment", unit: "bytes_per_second", kinds: ["instant", "range"],
-    build: (f, w) => join([`rate(cloudpilot_container_network_receive_bytes_total{${eq("slot", f.slot)}}[${window(w)}])`]),
+    build: (f, w) => join([`rate(cloudpilot_container_network_receive_bytes_total{${join([eq("slot", f.slot), containerJobs])}}[${window(w)}])`]),
   },
   {
     id: "infra.container_network_transmit_rate", scope: "deployment", unit: "bytes_per_second", kinds: ["instant", "range"],
-    build: (f, w) => join([`rate(cloudpilot_container_network_transmit_bytes_total{${eq("slot", f.slot)}}[${window(w)}])`]),
+    build: (f, w) => join([`rate(cloudpilot_container_network_transmit_bytes_total{${join([eq("slot", f.slot), containerJobs])}}[${window(w)}])`]),
   },
 
   // ---- Infrastructure: PostgreSQL (platform-global) ----

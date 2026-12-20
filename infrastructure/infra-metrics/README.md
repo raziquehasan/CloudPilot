@@ -69,10 +69,13 @@ API/worker configuration (applied at the coordinated release restart):
 - Token file: root-owned, `cloudpilot-api` group read plus ACL read for
   `cloudpilot-worker`; content is the backend `observation.token`.
 
-Prometheus scraping (optional, for Grafana): add the
-`cloudpilot-infra-containers` job to `application-targets.yml` with
-`/run/secrets/cloudpilot_infra_scrape_token` and mount
-`infra-scrape.token` (backend `scrape.token`) in `docker-compose.host.yml`.
+Prometheus scraping (optional, for Grafana): the canonical job name is
+`cloudpilot-containers` — use `infrastructure/monitoring/prometheus/infrastructure-targets.yml`,
+which already declares it together with `cloudpilot-postgres` and
+`cloudpilot-redis`. It uses `/run/secrets/cloudpilot_infra_scrape_token` and
+mounts `infra-scrape.token` (backend `scrape.token`) in
+`docker-compose.host.yml`. The retired `cloudpilot-infra-containers` job name
+survives only as historical TSDB data; do not scrape under both names.
 
 ## Verification
 
@@ -82,13 +85,13 @@ curl -s -H "Authorization: Bearer $(sudo cat /etc/cloudpilot/infra-metrics/obser
   http://127.0.0.1:9470/internal/docker-observations
 # control plane: same via tunnel
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9470/internal/docker-observations  # 401
-curl -s 'http://127.0.0.1:9090/api/v1/targets?state=active'   # cloudpilot-infra-containers up
+curl -s 'http://127.0.0.1:9090/api/v1/targets?state=active'   # cloudpilot-containers up
 ```
 
 ## Rollback
 
 - Collector: `systemctl disable --now cloudpilot-infra-metrics` on the
-  backend; remove the `cloudpilot-infra-containers` Prometheus job and the
+  backend; remove the `cloudpilot-containers` Prometheus job and the
   metrics tunnel unit; unset `CLOUDPILOT_INFRA_OBSERVATION_TOKEN_FILE`.
 - No database migration, no public listener, no container socket mounts.
 - Deployment metrics then report `unavailable`/`identity_mismatch` — never

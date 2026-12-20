@@ -113,3 +113,12 @@ test("Redis observations accept zeros and omit unsupported and private fields", 
   assert.deepEqual(data, [{ values: { memory_used_bytes: 100, connected_clients: 1, commands_processed_total: 0, uptime_seconds: 3 } }]);
   assert.throws(() => redisObservations("used_memory:100"));
 });
+
+test("Redis maxmemory=0 means unlimited and publishes no limit gauge", () => {
+  const unlimited = redisObservations(
+    "used_memory:100\r\nmaxmemory:0\r\nconnected_clients:1\r\ntotal_commands_processed:0\r\nuptime_in_seconds:3");
+  assert.equal(unlimited[0].values.max_memory_bytes, undefined);
+  const limited = redisObservations(
+    "used_memory:100\r\nmaxmemory:1048576\r\nconnected_clients:1\r\ntotal_commands_processed:0\r\nuptime_in_seconds:3");
+  assert.equal(limited[0].values.max_memory_bytes, 1048576);
+});

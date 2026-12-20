@@ -69,6 +69,9 @@ PHASE6_TOOLKIT = (
     "infrastructure/aws/submission-backend.nginx.conf",
     "infrastructure/aws/submission-ingress.nginx.inc",
     "infrastructure/aws/workload-security/worker-isolated-only.conf",
+    "infrastructure/infra-metrics-control",
+    "infrastructure/monitoring/prometheus-config.py",
+    "infrastructure/monitoring/docker-compose.persistent.yml",
     "docs/ai-assistant.md",
 )
 ARCHIVES = ("application.tar.gz", "toolkit.tar.gz", "landing-assets.tar.gz")
