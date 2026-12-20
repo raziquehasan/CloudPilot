@@ -67,6 +67,12 @@ if [[ $mode == PUBLIC ]]; then
   [[ $mon == 401 || $mon == 403 ]] || {
     echo "NO-GO [console-probe platform-monitoring code=$mon]"; exit 1; }
   echo "console-probe platform-monitoring=$mon"
+
+  # Platform alert scopes must likewise reach the API, not die at the edge.
+  al=$(probe '/api/v1/alerts/platform/overview')
+  [[ $al == 401 || $al == 403 || $al == 503 ]] || {
+    echo "NO-GO [console-probe platform-alerts code=$al]"; exit 1; }
+  echo "console-probe platform-alerts=$al"
 else
   [[ $login != 200 && $signup != 200 && $dash != 200 ]] || {
     echo 'NO-GO [console-probe containment-contract]'; exit 1; }

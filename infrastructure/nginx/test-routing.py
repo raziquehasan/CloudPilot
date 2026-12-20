@@ -56,6 +56,11 @@ class Candidate(BaseHTTPRequestHandler):
             self.send_response(201 if self.path.endswith("register") else 200)
             self.end_headers()
             return
+        if self.server.server_port == 8101 and self.path.startswith("/api/v1/alerts/"):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(self.path.encode("ascii"))
+            return
         assert self.server.server_port == 3101 and self.path in ("/api/persona/public/chat", "/api/persona/public/threads")
         assert self.headers.get("Cookie") == "cloudpilot_public_guest=fixture-guest"
         assert self.headers.get("Authorization") is None
@@ -200,18 +205,25 @@ def main(archive_path):
                         request(workspace_path, 401)
                         request(workspace_path, 200, Cookie="__Host-cloudpilot_session=fixture")
                         for path in ("/api/v1/auth/session", "/api/v1/AUTH/session", "/_cloudpilot_session",
-                                     "/api/v1/alerts/platform/overview",
                                      "/api/v1/internal/metrics", "/api/v1/github/webhook", "/api/v1/projects/a/internal",
                                      "/api/v1/projects/a/deployments/b/admin", "/api/v1/auth/%73ession",
                                      "/api/v1/projects/internal", "/api/v1/alerts/rules/internal",
-                                     "/api/v1/monitoring/platform/unknown", "/api/v1/monitoring/deployment/overview",
-                                     "/api/v1/monitoring/platform"):
+                                     "/api/v1/alerts/platform/unknown", "/api/v1/monitoring/platform/unknown",
+                                     "/api/v1/monitoring/deployment/overview", "/api/v1/monitoring/platform"):
                             request(path, 404)
-                        # Platform monitoring groups proxy to the API, which enforces
-                        # session + operator grant; the edge must not 404 them.
+                        # Platform monitoring groups and platform alert scopes proxy
+                        # to the API, which enforces session + operator grant; the
+                        # edge must not 404 them.
                         for group in ("overview", "api", "workers", "queues", "postgresql", "redis", "health-recovery"):
                             headers, body = request(f"/api/v1/monitoring/platform/{group}?metric=platform.targets_up", 200)
                             assert body == f"/api/v1/monitoring/platform/{group}?metric=platform.targets_up".encode("ascii")
+                        alert_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+                        for path in ("/api/v1/alerts/platform/overview", f"/api/v1/alerts/platform/incidents/{alert_id}",
+                                     f"/api/v1/alerts/platform/incidents/{alert_id}/events",
+                                     f"/api/v1/alerts/platform/rules/{alert_id}", "/api/v1/alerts/platform/rules"):
+                            headers, body = request(path, 200)
+                            assert body == path.encode("ascii")
+                        request(f"/api/v1/alerts/platform/incidents/{alert_id}/acknowledge", 200, method="POST")
                         deployment = "/api/v1/projects/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/deployments/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
                         for path in ("logs", "logs/download", "monitoring/current", "monitoring/history", "health", "recoveries"):
                             request(f"{deployment}/{path}", 200)
