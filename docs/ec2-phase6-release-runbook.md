@@ -4,7 +4,7 @@ Use this procedure for a newly signed Phase 6 release on the production control-
 
 ## Pin the release identity
 
-Fill these once from the merged `main` commit and the independently reviewed run. Every later block verifies them.
+Fill these once from the exact merged `main` commit and reviewed run. The [routine release-approval governance](release-approval-governance.md) permits documented solo-owner risk acceptance for eligible human artifact review while preserving independent cryptographic trust pins and every existing verification and activation gate. Every later block verifies the original pins.
 
 ```bash
 PHASE6_COMMIT=<full 40-hex merged commit>

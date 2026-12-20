@@ -89,6 +89,8 @@ Require zero legacy database sessions. Disable a retired application-only login 
 
 ## Prepare and sign the corrected release
 
+Routine human artifact review may use the documented [solo-owner release approval procedure](release-approval-governance.md) when its eligibility and exact-digest conditions are met. Independent trust pins, cryptographic verification, signer-compromise/trust-rotation approval, credential remediation and every production gate retain their existing requirements. An adopted governance amendment may also establish the review decision for an existing exact signed receipt without rebuilding it.
+
 After required review and CI, pin the full merged commit `COMMIT` from protected `main`. Dispatch **Isolated backend release candidate** on that exact revision and record its run ID and image index from the successful run. Dispatch the existing [encrypted console build](ec2-phase6-release-runbook.md#block-1--signed-artifact-transfer-and-verification-windows-powershell--ec2) for the same commit and verify its independently approved envelope digest.
 
 The backend workflow uses the reviewed Docker Official Images Node index in both stages. The `linux/amd64` manifest is `sha256:ffa7e4953a77541cb9a9fc153ef4a55087b4d2c6af82fe8395b95beff5465f91`. Its four registry layers must be the release image's base-layer prefix. Review Docker Hub's authenticated `library/node` content and the upstream [Docker Node source](https://github.com/nodejs/docker-node/tree/b2c4882ec26580c99b471818debd76e04aac40d7/22/alpine3.25) before signing. The upstream trust anchor is the independently approved digest from the official repository. The upstream index contains a platform-linked attestation manifest, which is distinct from CloudPilot's signature. The backend index contains BuildKit provenance and is the subject of a GitHub Actions Sigstore attestation. Verification pins the repository, protected-main source ref, exact commit, workflow path and GitHub-hosted runner. OCI labels supply cross-checkable metadata. The release trust chain depends on the protected workflow, GitHub/Sigstore verification roots, Docker Hub's official repository and the offline CloudPilot release-signing key. [GitHub attestation verification](https://cli.github.com/manual/gh_attestation_verify) · [Docker build attestations](https://docs.docker.com/build/metadata/attestations/)
@@ -102,12 +104,14 @@ set -euo pipefail
 umask 077
 reviewer="$VERIFIED_CHECKOUT/infrastructure/aws/cloudpilot-backend-release.py"
 python3 -I "$reviewer" review "$COMMIT" "$ATTESTED_IMAGE_REF" > "$PRIVATE_STAGE/backend-image.json"
-# Offline after independent review, using the same approved signer as the application manifest.
+# Offline after documented routine release review, using the same approved signer as the application manifest.
 openssl dgst -sha256 -sign "$OFFLINE_SIGNING_KEY" -out "$PRIVATE_STAGE/backend-image.sig" "$PRIVATE_STAGE/backend-image.json"
 openssl dgst -sha256 -verify "$TRUSTED_SIGNING_PUB" -signature "$PRIVATE_STAGE/backend-image.sig" "$PRIVATE_STAGE/backend-image.json"
 ```
 
 ## Activate the corrected backend while sealed
+
+For a routine receipt approved under the solo-owner procedure, first complete the read-only exact-digest checks and retain the authenticated risk-acceptance record. Continue to the existing commands only with the separately authorized sealed activation and all required verification. Preserve the original signed receipt and signature.
 
 Transfer the receipt, signature and verified toolkit privately. Use the independently trusted public-key digest and exact signed application commit. Verify registry storage is local and writable by the existing backend runtime identity and supports atomic rename and file and directory fsync. The volume must already be provisioned. Preserve the work root, managed-image registry, backend ID, credentials, Docker/BuildKit settings, tenant networks and containers. Use the previously audited backend arguments with the distinct release observer token. Repeat the checksum, single-writer and fence checks above.
 
