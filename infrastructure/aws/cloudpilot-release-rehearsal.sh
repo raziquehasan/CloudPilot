@@ -15,6 +15,9 @@ profile=${5:-tunnel}
 if [[ $scenario =~ ^(stopped-worker|gateway-failure|nginx-failure|trust-rotation|public-console)$ ]]; then [[ $profile == phase6 ]]; fi
 export CLOUDPILOT_REHEARSAL_PROFILE=$profile
 export CLOUDPILOT_REHEARSAL_SCENARIO=$scenario
+# Disposable rehearsal builds are never published to the production CDN, so the
+# console probe's live-asset check does not apply inside the rehearsal VM.
+export CONSOLE_PROBE_ASSETS=skip
 here=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
 old=/home/ubuntu/CloudPilot
 new=/home/ubuntu/cloudpilot-releases/0a4afa1

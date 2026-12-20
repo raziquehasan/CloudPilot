@@ -36,7 +36,9 @@ if [[ $mode == PUBLIC ]]; then
   # Static asset regression: the served HTML must reference published CDN
   # assets and the first stylesheet must answer 200 with a CSS MIME type.
   # Fails closed when a release ships HTML whose hashed assets were never
-  # uploaded (unstyled login/dashboard).
+  # uploaded (unstyled login/dashboard). Rehearsal builds are never published
+  # to the CDN, so the disposable-runner profile explicitly skips this check.
+  if [[ ${CONSOLE_PROBE_ASSETS:-} != skip ]]; then
   asset_url=$(curl -sS --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 15 \
     "https://getcloudpilot.in/login" 2>/dev/null \
     | grep -oE 'https://[^"]+/_next/static/[^"]+\.css' | head -n1 || true)
@@ -60,6 +62,9 @@ if [[ $mode == PUBLIC ]]; then
   [[ $js_code == 200 && $js_type == *javascript* ]] || {
     echo "NO-GO [console-probe asset-js-live code=$js_code type=$js_type url=$js_url]"; exit 1; }
   echo "console-probe asset-js=$js_url code=$js_code type=$js_type"
+  else
+    echo 'console-probe assets=skipped(rehearsal)'
+  fi
 
   # Platform monitoring must reach the API (401 without a session), not die at
   # the edge. A 404 here means the signed PUBLIC template lost the route.
