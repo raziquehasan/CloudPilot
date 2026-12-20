@@ -82,7 +82,7 @@ sudo nginx -t
 
 ## Prepare the signed candidate
 
-Use the full reviewed commit at the head of `main` after the PR is merged by its reviewer. The packaging workflow checks the commit of both the application and toolkit. The offline signer verifies the envelope digest, release output, and trusted signing key separately. Retain the release checksum, artifact, and review reference.
+For a new package, use the full reviewed commit at the head of `main` after the PR is merged through the applicable repository rules. Follow the [routine release-approval governance](release-approval-governance.md) for eligible solo-owner review, recording the exact candidate and artifact digests and explicit owner risk acceptance. The packaging workflow checks the commit of both the application and toolkit. The offline signer verifies the envelope digest, release output, and trusted signing key separately. Retain the release checksum, artifact, and review reference. A later governance amendment may govern an existing unchanged signed candidate without issuing a new package.
 
 ```powershell
 git fetch origin main
