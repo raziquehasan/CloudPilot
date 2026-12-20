@@ -49,6 +49,7 @@ PHASE6_TOOLKIT = (
     "infrastructure/nginx/console-public-limits.conf",
     "infrastructure/nginx/console-rate-limits.conf",
     "infrastructure/aws/cloudpilot-console-access.py",
+    "infrastructure/aws/cloudpilot-console-probe.sh",
     "docs/production-console-access.md",
     "infrastructure/aws/cloudpilot-release-phase6.py",
     "infrastructure/aws/cloudpilot-backend-release.py",
