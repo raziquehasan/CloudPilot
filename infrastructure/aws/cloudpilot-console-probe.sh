@@ -32,6 +32,34 @@ echo "console-probe mode=$mode login=$login signup=$signup dashboard=$dash"
 if [[ $mode == PUBLIC ]]; then
   [[ $login == 200 && $signup == 200 && ( $dash == 301 || $dash == 302 ) ]] || {
     echo 'NO-GO [console-probe public-contract]'; exit 1; }
+
+  # Static asset regression: the served HTML must reference published CDN
+  # assets and the first stylesheet must answer 200 with a CSS MIME type.
+  # Fails closed when a release ships HTML whose hashed assets were never
+  # uploaded (unstyled login/dashboard).
+  asset_url=$(curl -sS --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 15 \
+    "https://getcloudpilot.in/login" 2>/dev/null \
+    | grep -oE 'https://[^"]+/_next/static/[^"]+\.css' | head -n1 || true)
+  [[ -n $asset_url ]] || { echo 'NO-GO [console-probe asset-url]'; exit 1; }
+  asset_head=$(curl -sSI --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 15 \
+    "$asset_url" 2>/dev/null || true)
+  asset_code=$(printf '%s' "$asset_head" | awk 'NR==1{print $2}')
+  asset_type=$(printf '%s' "$asset_head" | tr -d '\r' | awk 'tolower($1)=="content-type:"{print $2}' | head -n1)
+  [[ $asset_code == 200 && $asset_type == text/css* ]] || {
+    echo "NO-GO [console-probe asset-live code=$asset_code type=$asset_type url=$asset_url]"; exit 1; }
+  echo "console-probe asset=$asset_url code=$asset_code type=$asset_type"
+
+  js_url=$(curl -sS --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 15 \
+    "https://getcloudpilot.in/login" 2>/dev/null \
+    | grep -oE 'https://[^"]+/_next/static/[^"]+\.js' | head -n1 || true)
+  [[ -n $js_url ]] || { echo 'NO-GO [console-probe asset-js-url]'; exit 1; }
+  js_head=$(curl -sSI --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 15 \
+    "$js_url" 2>/dev/null || true)
+  js_code=$(printf '%s' "$js_head" | awk 'NR==1{print $2}')
+  js_type=$(printf '%s' "$js_head" | tr -d '\r' | awk 'tolower($1)=="content-type:"{print $2}' | head -n1)
+  [[ $js_code == 200 && $js_type == *javascript* ]] || {
+    echo "NO-GO [console-probe asset-js-live code=$js_code type=$js_type url=$js_url]"; exit 1; }
+  echo "console-probe asset-js=$js_url code=$js_code type=$js_type"
 else
   [[ $login != 200 && $signup != 200 && $dash != 200 ]] || {
     echo 'NO-GO [console-probe containment-contract]'; exit 1; }
