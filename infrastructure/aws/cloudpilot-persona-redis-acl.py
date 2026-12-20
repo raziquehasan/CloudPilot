@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Read-only verification of the dedicated public Persona Redis account."""
+"""Read-only verification of the dedicated public Persona Redis account.
+
+``redis_call`` supports the JSON reply contract emitted by ``redis-cli
+--json``: successful replies parse as JSON and Redis error replies arrive as
+``error:"<message>"``. Bulk-string payloads such as CLIENT LIST are returned
+as opaque JSON strings; callers must treat them as untrusted data and never
+log them. Replies outside this contract are rejected fail-closed.
+"""
 
 import hashlib
 import json
@@ -25,6 +32,13 @@ SETINFO = "+client|setinfo"
 def require(condition):
     if not condition:
         raise ValueError("Redis ACL verification refused")
+
+
+class RedisReplyError(ValueError):
+    """Redis returned an error reply or a response outside the JSON contract."""
+
+
+_ERROR_REPLY = re.compile(r'^error:"(.*)"$', re.DOTALL)
 
 
 def secret(path):
@@ -92,7 +106,16 @@ def redis_call(target, *commands):
     require(len(result.stdout) <= 65536)
     require(not result.stderr)
 
-    return json.loads(result.stdout)
+    output = result.stdout.strip()
+    error = _ERROR_REPLY.match(output)
+    if error:
+        # Error replies are not JSON. Surface only a bounded message; raw
+        # command output never leaves this helper.
+        raise RedisReplyError(error.group(1)[:200])
+    try:
+        return json.loads(output)
+    except json.JSONDecodeError:
+        raise RedisReplyError("malformed Redis reply") from None
 
 
 def supports_setinfo(call):

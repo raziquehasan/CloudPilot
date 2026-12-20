@@ -13,6 +13,11 @@ from pathlib import Path
 ACL = runpy.run_path(str(Path(__file__).with_name("cloudpilot-persona-redis-acl.py")))
 APPS = ("cloudpilot-api", "cloudpilot-worker")
 QUEUES = ("deployment", "build", "runtime", "rollback", "diagnostic")
+REQUIRED_CONFIG = {"admin_url", "observer", "persona", "queue_prefix", "log_prefix"}
+OPTIONAL_CONFIG = REQUIRED_CONFIG | {"metrics"}
+# Approved infrastructure-monitoring identity contract: INFO sections only,
+# no key or channel patterns, no selectors, exactly one distinct password.
+METRICS_COMMANDS = ("+info|server", "+info|clients", "+info|memory", "+info|stats")
 CONNECTION = ("+auth", "+hello", "+ping", "+info", "+select", "+quit",
               "+client|setname")
 APPS_COMMON = (*CONNECTION, "+@read", "-@dangerous", "+info", "+@transaction",
@@ -30,13 +35,15 @@ def require(condition):
 
 def load_config(path):
     config = json.loads(ACL["secret"](path))
-    require(isinstance(config, dict) and set(config) == {
-        "admin_url", "observer", "persona", "queue_prefix", "log_prefix",
-    })
+    require(isinstance(config, dict) and REQUIRED_CONFIG <= set(config) <= OPTIONAL_CONFIG)
     target = ACL["connection"](config["admin_url"])
-    names = (target[2], *APPS, config["observer"], config["persona"])
-    require(all(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) for name in names if name is not None))
-    require(config["observer"] is not None and len(set(names)) == len(names) and "default" not in names)
+    metrics = config.get("metrics")
+    require(metrics is None or isinstance(metrics, str))
+    names = (target[2], *APPS, config["observer"], config["persona"], metrics)
+    present = [name for name in names if name is not None]
+    require(all(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) for name in present))
+    require(config["observer"] is not None and len(set(present)) == len(present)
+            and "default" not in present)
     require(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", config["queue_prefix"]))
     require(re.fullmatch(r"[A-Za-z0-9_:-]{1,128}", config["log_prefix"]))
     return config, target
@@ -63,6 +70,10 @@ def profiles(config, mode, setinfo=False):
         result[config["persona"]] = (*sorted(ACL["ALLOWED"]), ACL["NAMESPACE"])
     if setinfo:
         result = {name: (*rules, ACL["SETINFO"]) for name, rules in result.items()}
+    # The monitoring identity never receives CLIENT SETINFO or any queue,
+    # application, scripting, publish or administrative permission.
+    if config.get("metrics"):
+        result[config["metrics"]] = METRICS_COMMANDS
     return result
 
 
@@ -96,12 +107,33 @@ def set_policy(call, name, rules):
                  "clearselectors", "-@all", *rules) == "OK")
 
 
+def metrics_contract(current):
+    """Exact least-privilege contract for the approved monitoring identity."""
+    flags = set(current["flags"])
+    require("on" in flags and flags <= {"on", "sanitize-payload"})
+    require(current["keys"] == "" and current["channels"] == ""
+            and current["selectors"] == [])
+    commands = current["commands"].split()
+    require("-@all" in commands and len(commands) == len(set(commands))
+            and set(commands) == {"-@all", *METRICS_COMMANDS})
+
+
+def metrics_dryrun(call, name):
+    """Effective permission proof: sectioned INFO only, everything else denied."""
+    for section in ("server", "clients", "memory", "stats"):
+        require(call("ACL", "DRYRUN", name, "INFO", section) == "OK")
+    for command in (("INFO",), ("GET", "probe"), ("SET", "probe", "1"),
+                    ("EVAL", "return 1", "0"), ("FLUSHALL",),
+                    ("CONFIG", "GET", "maxmemory"), ("ACL", "LIST")):
+        require(call("ACL", "DRYRUN", name, *command) != "OK")
+
+
 def inventory(call, expected, administrator):
     require(call("ACL", "WHOAMI") == administrator and call("ROLE")[0] == "master")
     require(set(call("ACL", "USERS")) == {"default", administrator, *expected})
     require("off" in policy(call, "default")["flags"])
     passwords = []
-    for name in (administrator, *expected):
+    for name, rules in expected.items():
         current = policy(call, name)
         require("on" in current["flags"] and "nopass" not in current["flags"] and len(current["passwords"]) == 1)
         passwords.extend(current["passwords"])
@@ -120,7 +152,11 @@ def fingerprint(call, config, mode):
 
 
 def verify(call, config, administrator, mode, receipt):
-    inventory(call, profiles(config, mode), administrator)
+    expected = profiles(config, mode)
+    inventory(call, expected, administrator)
+    if config.get("metrics"):
+        metrics_contract(policy(call, config["metrics"]))
+        metrics_dryrun(call, config["metrics"])
     require(ACL["secret"](receipt) == fingerprint(call, config, mode))
 
 
@@ -135,6 +171,8 @@ def apply(call, config, administrator, mode, receipt):
             key = f"{config['queue_prefix']}:{queue}:wait"
             allowed = call("ACL", "DRYRUN", name, "LPUSH", key, "probe") == "OK"
             require(allowed == (mode == "open" and name in APPS))
+        if rules == METRICS_COMMANDS:
+            metrics_dryrun(call, name)
     digest = fingerprint(call, config, mode)
     require(call("ACL", "SAVE") == "OK")
     # A Redis restart must reload the sealed ACL. Publish the local digest
@@ -145,6 +183,17 @@ def apply(call, config, administrator, mode, receipt):
         os.fsync(file.fileno())
     os.replace(file.name, receipt)
     verify(call, config, administrator, mode, receipt)
+
+
+def guarded_call(target, *commands):
+    """Map only the ACL DRYRUN permission error to False; all else propagates."""
+    try:
+        return ACL["redis_call"](target, *commands)
+    except ACL["RedisReplyError"] as error:
+        if commands[:2] == ("ACL", "DRYRUN") and str(error).startswith(
+                "ERR This user has no permissions"):
+            return False
+        raise
 
 
 def main():
@@ -163,12 +212,7 @@ def main():
     require(args.acl_output is None and not args.without_client_setinfo)
 
     def call(*commands):
-        try:
-            return ACL["redis_call"](target, *commands)
-        except json.JSONDecodeError as error:
-            if commands[:2] == ("ACL", "DRYRUN") and error.doc.startswith('error:"ERR This user has no permissions'):
-                return False
-            raise
+        return guarded_call(target, *commands)
 
     action = apply if args.action == "apply" else verify
     action(call, config, target[2], args.mode, args.config.with_suffix(".sha256"))
