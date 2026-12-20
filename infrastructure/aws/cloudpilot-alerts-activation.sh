@@ -326,6 +326,10 @@ verify_activation_state() {
 if [[ $mode == cutover ]]; then
     step=cutover-preconditions
 
+    # Managed console routing uses its separately signed access approval.
+    # The legacy writer must never replace that independently approved route.
+    [[ ! -e /etc/nginx/cloudpilot/console-access && ! -L /etc/nginx/cloudpilot/console-access ]]
+
     verify_activation_state
     private_file "$state/service-ready"
 
@@ -378,6 +382,8 @@ fi
 
 if [[ $mode == restore ]]; then
     step=restore-preconditions
+
+    [[ ! -e /etc/nginx/cloudpilot/console-access && ! -L /etc/nginx/cloudpilot/console-access ]]
 
     verify_activation_state
     private_file "$state/routing.previous"

@@ -789,6 +789,16 @@ verify_hosting_edge() {
      $(stat -c '%u:%a' /etc/nginx/conf.d/cloudpilot-workloads.conf) == 0:644 ]] || fail
 }
 
+verify_console_access() {
+  if [[ $phase6 == yes && ( -e /etc/nginx/cloudpilot/console-access || -L /etc/nginx/cloudpilot/console-access ||
+                            -e /etc/systemd/system/nginx.service.d/90-cloudpilot-console-access.conf ) ]]; then
+    local access_manager=/usr/local/libexec/cloudpilot/console-access.py
+    step='console-access-integrity'
+    [[ -f $access_manager && ! -L $access_manager && $(stat -c '%u:%a:%h' "$access_manager") == 0:644:1 ]] || fail
+    bounded 60s python3 -I "$access_manager" verify-live >/dev/null || fail
+  fi
+}
+
 verify_hosting_gateway() {
   step=workload-gateway
   local socket=/run/cloudpilot-hosting/edge.sock directory=/run/cloudpilot-hosting code attempt
@@ -1323,6 +1333,10 @@ exec 9</var/lib
 step='transaction-lock'
 flock -n 9 || fail
 
+# The independently approved ingress generation is host state, shared by all
+# application pins. Verify it under the release lock before any transition.
+verify_console_access
+
 # Dedicated Alerts must be deactivated before changing releases.
 step=dedicated-alerts-interlock
 alerts_state=/var/lib/cloudpilot-alerts-activation
@@ -1384,6 +1398,7 @@ elif [[ $mode == recover-migration ]]; then
   verify_migration_recovery_state
   check_evidence release
   check_evidence drain
+  verify_console_access
   step='record-migration-recovery'
   receipt=$(mktemp "$state/.migration-verified.XXXXXXXX")
   recovery_receipt "$toolkit_digest" >"$receipt"
@@ -1536,6 +1551,7 @@ elif [[ $mode != rollback && $mode != resume ]]; then
   for unit in "${units[@]}"; do live_unit "$unit" "$new" || fail; done
   no_jobs || fail
   dependencies_unchanged || fail
+  verify_console_access
   printf 'Staged release verified. Keep the transaction directory for rollback. Reopen submissions only as approved.\n'
 elif [[ $mode == resume ]]; then
   transaction=yes
@@ -1663,6 +1679,7 @@ elif [[ $mode == resume ]]; then
 
   no_jobs || fail
   dependencies_unchanged || fail
+  verify_console_access
   printf 'Resumed release verified. Keep submissions blocked until approved.\n'
 else
   step=rollback-preconditions
@@ -1737,6 +1754,7 @@ else
   done
   no_jobs || fail
   dependencies_unchanged || fail
+  verify_console_access
   step=record-verified-rollback
   touch -- "$state/rollback-verified"
   if [[ $phase6 == yes ]]; then printf 'Previous Worker remains stopped under the sealed barrier.\n'; fi

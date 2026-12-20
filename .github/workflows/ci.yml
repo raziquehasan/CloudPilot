@@ -273,6 +273,7 @@ jobs:
           fi
           python3 -B infrastructure/nginx/test-routing.py "$RUNNER_TEMP/public-release/landing.tar.gz"
           python3 -B infrastructure/nginx/test-workload-routing.py
+          sudo python3 -B infrastructure/aws/cloudpilot-console-access.test.py -v
 
   deployment-regression:
     name: Deployment regression

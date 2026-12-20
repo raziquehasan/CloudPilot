@@ -5,14 +5,14 @@ umask 077
 [[ ( $# == 4 || $# == 5 ) && $EUID == 0 && ${RUNNER_ENVIRONMENT:-} == github-hosted &&
    ${GITHUB_ACTIONS:-} == true && ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ &&
    $(cat /proc/1/comm) == systemd ]]
-[[ $4 =~ ^(cutover|migration-failure|startup-failure|interrupted-cutover|stopped-worker|gateway-failure|nginx-failure|trust-rotation)$ ]]
+[[ $4 =~ ^(cutover|migration-failure|startup-failure|interrupted-cutover|stopped-worker|gateway-failure|nginx-failure|trust-rotation|public-console)$ ]]
 original_input=$(realpath -- "$1")
 target_input=$(realpath -- "$2")
 node_input=$(realpath -- "$3")
 scenario=$4
 profile=${5:-tunnel}
 [[ $profile == tunnel || $profile == console || $profile == phase6 ]]
-if [[ $scenario =~ ^(stopped-worker|gateway-failure|nginx-failure|trust-rotation)$ ]]; then [[ $profile == phase6 ]]; fi
+if [[ $scenario =~ ^(stopped-worker|gateway-failure|nginx-failure|trust-rotation|public-console)$ ]]; then [[ $profile == phase6 ]]; fi
 export CLOUDPILOT_REHEARSAL_PROFILE=$profile
 export CLOUDPILOT_REHEARSAL_SCENARIO=$scenario
 here=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
@@ -193,6 +193,9 @@ redis-cli -p 56379 ACL SETUSER fixture_admin on '>fixture-redis-admin' '~*' '+@a
 redis-cli -p 56379 ACL SETUSER default off >/dev/null
 redis() { REDISCLI_AUTH=fixture-redis-admin redis-cli -p 56379 --user fixture_admin "$@"; }
 redis ACL SETUSER fixture_app on '>fixture-app' '~rehearsal:*' '+@all' >/dev/null
+if [[ $scenario == public-console ]]; then
+  redis ACL SETUSER fixture_app '&cloudpilot:logs:*' '&cloudpilot:logs:deployment:*' >/dev/null
+fi
 redis ACL SETUSER fixture_producer on '>fixture-producer' '~rehearsal:*' '+@all' >/dev/null
 redis ACL SETUSER fixture_observer on '>fixture-observer' '~rehearsal:*' \
   +auth +hello +ping +acl\|whoami +select +role +multi +exec +exists +llen +zcard >/dev/null
@@ -334,6 +337,10 @@ ENV
 if [[ $profile == phase6 ]]; then
   sed -i -e 's/^RUNTIME_ENABLED=false$/RUNTIME_ENABLED=true/' \
     -e 's|^BUILD_TRUSTED_REPOSITORIES=$|BUILD_TRUSTED_REPOSITORIES=owner/pilot|' "$inputs/runtime.env"
+fi
+if [[ $scenario == public-console ]]; then
+  sed -i 's/^DEPLOYMENT_LOGS_ENABLED=false$/DEPLOYMENT_LOGS_ENABLED=true/' "$inputs/runtime.env"
+  printf '%s\n' MONITORING_API_ENABLED=true MONITORING_HISTORY_ENABLED=true >>"$inputs/runtime.env"
 fi
 install -d -m 0700 -o cloudpilot-worker -g cloudpilot-worker /var/lib/cloudpilot-rehearsal-worker
 for role in api web worker; do
@@ -560,6 +567,36 @@ openssl pkey -in "$scratch/key" -pubout >"$inputs/signing.pub"
 sha256sum "$inputs/signing.pub" | cut -d ' ' -f1 >"$inputs/signing.sha256"
 python3 -I "$tool/cloudpilot-release-verify.py" manifest "$new" "$scratch/provenance.json" "${profile_args[@]}" >"$inputs/manifest.json"
 openssl dgst -sha256 -sign "$scratch/key" -out "$inputs/manifest.sig" "$inputs/manifest.json"
+if [[ $scenario == public-console ]]; then
+  access_package="$scratch/console-access-package"
+  install -d -m 0755 "$access_package" /etc/nginx/cloudpilot /etc/letsencrypt/live/getcloudpilot.in /srv/cloudpilot/landing/current
+  for file in cloudpilot-site.conf access-closed.conf access-restricted.conf access-restricted-alerts.conf access-public.conf \
+    console-proxy.conf console-allowlist.conf console-public-proxy.conf console-public-limits.conf \
+    console-rate-limits.conf persona-public-proxy.conf; do
+    install -m 0644 "$here/../nginx/$file" "$access_package/$file"
+  done
+  install -m 0644 "$here/submission-ingress.nginx.inc" "$here/cloudpilot-console-access.py" "$access_package/"
+  install -m 0644 "$here/cloudpilot-console-access.py" /usr/local/libexec/cloudpilot/console-access.py
+  # The canary permits a non-client address only. PUBLIC must work from other real source addresses.
+  printf 'allow 192.0.2.1;\ndeny all;\n' >"$access_package/console-allowlist.conf"
+  python3 -I "$access_package/cloudpilot-console-access.py" manifest "$access_package" "$candidate" PUBLIC disposable-public-console \
+    >"$access_package/console-access.json"
+  openssl dgst -sha256 -sign "$scratch/key" -out "$access_package/console-access.sig" "$access_package/console-access.json"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=getcloudpilot.in' -addext 'subjectAltName=DNS:getcloudpilot.in' \
+    -keyout /etc/letsencrypt/live/getcloudpilot.in/privkey.pem -out /etc/letsencrypt/live/getcloudpilot.in/fullchain.pem 2>/dev/null
+  printf '<html>Disposable landing</html>\n' >/srv/cloudpilot/landing/current/index.html
+  printf '<html>Closed</html>\n' >/srv/cloudpilot/landing/current/access.html
+  install -m 0644 "$here/../nginx/landing-headers.conf" "$here/../nginx/access-closed.conf" /etc/nginx/cloudpilot/
+  site=/etc/nginx/sites-available/cloudpilot-console-fixture.conf
+  install -m 0644 "$here/../nginx/cloudpilot-site.conf" "$site"
+  ln -s "$site" /etc/nginx/sites-enabled/cloudpilot-console-fixture.conf
+  nginx -t
+  systemctl reload nginx
+  python3 -I /usr/local/libexec/cloudpilot/console-access.py activate "$access_package" "$inputs/signing.pub" \
+    "$(cat "$inputs/signing.sha256")" "$(sha256sum "$access_package/console-access.json" | cut -d ' ' -f1)" \
+    --site "$site" --previous-site-sha256 "$(sha256sum "$site" | cut -d ' ' -f1)"
+  readlink /etc/nginx/cloudpilot/console-access/current >"$scratch/public-access-pointer"
+fi
 rm -- "$scratch/key"
 python3 -I "$tool/cloudpilot-release-verify.py" verify "$new" \
   "$inputs/manifest.json" "$inputs/manifest.sig" "$inputs/signing.pub" "$(cat "$inputs/signing.sha256")" \
@@ -739,7 +776,22 @@ if [[ $scenario == nginx-failure ]]; then
   [[ ! -e $production_evidence && ! -L $production_evidence ]]
   exit 0
 fi
-if [[ $scenario == cutover ]]; then release smoke-target; fi
+if [[ $scenario == cutover || $scenario == public-console ]]; then release smoke-target; fi
+if [[ $scenario == public-console ]]; then
+  python3 -I /usr/local/libexec/cloudpilot/console-access.py verify-live
+  cmp "$scratch/public-access-pointer" <(readlink /etc/nginx/cloudpilot/console-access/current)
+  # Only this disposable fixture opens its ingress marker for authentication tests.
+  install -d -m 0755 /var/lib/cloudpilot-submission
+  touch /var/lib/cloudpilot-submission/ingress.open
+  python3 -I "$here/cloudpilot-console-access-rehearsal.py" "$new"
+  rm -- /var/lib/cloudpilot-submission/ingress.open
+  [[ $(curl -q --noproxy '*' --cacert /etc/letsencrypt/live/getcloudpilot.in/fullchain.pem \
+    --resolve getcloudpilot.in:443:127.0.0.1 -s -X POST https://getcloudpilot.in/api/v1/projects -w '%{http_code}') == $'cloudpilot submission ingress sealed\n503' ]]
+  systemctl stop nginx
+  systemctl start nginx
+  python3 -I /usr/local/libexec/cloudpilot/console-access.py verify-live
+  cmp "$scratch/public-access-pointer" <(readlink /etc/nginx/cloudpilot/console-access/current)
+fi
 if [[ $scenario == startup-failure ]]; then rm -- /var/lib/cloudpilot-rehearsal-fail-start; fi
 if [[ $scenario == gateway-failure ]]; then
   systemctl stop cloudpilot-worker.service
@@ -752,6 +804,11 @@ if [[ $profile == phase6 && $scenario =~ ^(startup-failure|interrupted-cutover|s
 fi
 release evidence-rollback
 release "rollback-$scenario"
+if [[ $scenario == public-console ]]; then
+  python3 -I /usr/local/libexec/cloudpilot/console-access.py verify-live
+  cmp "$scratch/public-access-pointer" <(readlink /etc/nginx/cloudpilot/console-access/current)
+  printf '%s\n' 'PASS: approved PUBLIC access persisted across release, cold service start and rollback'
+fi
 if [[ $scenario != migration-failure ]]; then release smoke-original; fi
 [[ ! -e $production_evidence && ! -L $production_evidence ]]
 printf 'Actual release runner scenario passed: %s\n' "$scenario"
