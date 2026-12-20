@@ -2,7 +2,7 @@
 
 **Production NO-GO pending reviewed agent and credential changes.** The read-only Persona API review found two active, project-owned agents. Dashboard production v9 and Public production v4 were both `unlisted`. Both locally configured credentials could read version data and therefore fail the invocation-only requirement. The review made no production chat or configuration changes.
 
-Build one signed CloudPilot release containing the reviewed containment change, PR #57, and both Persona integrations. Follow the existing two-EC2 procedure for role transition, drain, fresh evidence, isolated backend activation, application activation, and publication of the exact signed CDN assets. Keep both candidate Persona receipts absent during startup. Stage Persona after CDN verification and before admission reopening. [Submission containment rollout](production-submission-containment.md)
+Build one signed CloudPilot release containing the reviewed containment change, PR #57, and both Persona integrations. Follow the existing two-EC2 procedure for role transition, drain, fresh evidence, isolated backend activation, application activation, and publication of the exact signed CDN assets. Keep both candidate Persona receipts absent during startup. Stage Persona after CDN verification and before admission reopening; the Phase 6 runbook makes this policy gate mandatory for every release because approvals are bound to the candidate `releaseId` and `manifestSha256`. [Submission containment rollout](production-submission-containment.md) · [Runbook gate](ec2-phase6-release-runbook.md#block-5--staged-feature-activation-and-live-canary)
 
 ## Persona evidence required before signing
 
