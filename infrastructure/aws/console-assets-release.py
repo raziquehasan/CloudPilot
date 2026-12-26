@@ -188,8 +188,18 @@ def oidc_credentials(release, account, role):
             os.environ.get("GITHUB_REPOSITORY") == "raziquehasan/CloudPilot" and
             os.environ.get("PUBLISH_PERMISSIONS_VERIFIED") == "true",
             "Publication disabled")
-    require(os.environ.get("GITHUB_SHA") == release_commit(release) and
-            bool(role), "Publication run mismatch")
+    # The release commit must match either the workflow head commit
+    # (normal build-and-publish flow) or the checked-out worktree HEAD
+    # (exact-artifact republication of an already-signed candidate,
+    # where main has since advanced). The OIDC environment, role and
+    # immutable-object constraints are unchanged either way.
+    try:
+        head = command("git", "rev-parse", "HEAD")
+    except (OSError, subprocess.CalledProcessError):
+        head = ""
+    require((os.environ.get("GITHUB_SHA") == release_commit(release)
+             or head == release_commit(release)) and bool(role),
+            "Publication run mismatch")
     require(role == f"arn:aws:iam::{account}:role/CloudPilotPublicPublisher",
             "Publisher role or bucket owner is missing or invalid")
     try:
