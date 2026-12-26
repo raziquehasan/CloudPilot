@@ -1,0 +1,91 @@
+name: Console CDN asset publication
+
+# Publishes the versioned console static assets for an already-signed
+# release candidate. The release ID is supplied explicitly so the
+# immutable S3 prefix assets/<release>/_next/static/... always matches
+# the signed candidate — this workflow never mints a new release ID.
+#
+# Provenance is enforced fail-closed: the manifest generated from the
+# rebuilt console must hash to the operator-supplied signed manifest
+# digest before any byte is uploaded. Publication uses only the
+# approved CloudPilotPublicPublisher OIDC role, which is restricted to
+# immutable PutObject (s3:if-none-match) on the versioned prefixes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: Exact signed release ID (<commit>-<run>-<attempt>)
+        required: true
+        type: string
+      expected_manifest_sha256:
+        description: SHA-256 of the signed console-assets.json manifest
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: >-
+      vars.CLOUDPILOT_PUBLISH_PERMISSIONS_VERIFIED == 'true' &&
+      github.repository == 'raziquehasan/CloudPilot' &&
+      github.ref == 'refs/heads/main' && github.ref_protected
+    environment: cloudpilot-production-publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: cloudpilot-production-publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RELEASE_ID: ${{ inputs.release_id }}
+      EXPECTED_MANIFEST_SHA256: ${{ inputs.expected_manifest_sha256 }}
+      S3_OWNER_ACCOUNT: ${{ vars.CLOUDPILOT_S3_OWNER_ACCOUNT }}
+      PUBLISH_PERMISSIONS_VERIFIED: ${{ vars.CLOUDPILOT_PUBLISH_PERMISSIONS_VERIFIED }}
+      PUBLISH_ROLE_ARN: ${{ vars.CLOUDPILOT_AWS_ROLE_ARN }}
+      NEXT_PUBLIC_EDGE: 'true'
+      NEXT_PUBLIC_API_URL: https://getcloudpilot.in
+      NEXT_TELEMETRY_DISABLED: '1'
+      DATABASE_URL: postgresql://fixture:fixture@127.0.0.1:1/cloudpilot_build
+      AWS_EC2_METADATA_DISABLED: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Validate publication inputs
+        run: |
+          [[ "$RELEASE_ID" =~ ^[a-f0-9]{40}-[1-9][0-9]*-[1-9][0-9]*$ ]]
+          [[ "$RELEASE_ID" == "$GITHUB_SHA"-* ]]
+          [[ "$EXPECTED_MANIFEST_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          test "$PUBLISH_ROLE_ARN" = "arn:aws:iam::$S3_OWNER_ACCOUNT:role/CloudPilotPublicPublisher"
+      - name: Build the exact pinned console
+        run: |
+          npm ci
+          CLOUDPILOT_RELEASE_ID="$RELEASE_ID" npm run build
+      - name: Verify manifest provenance before publishing
+        run: |
+          python3 -B infrastructure/aws/console-assets-release.py manifest \
+            "$RELEASE_ID" apps/web/.next > console-assets.json
+          actual="$(sha256sum console-assets.json | cut -d ' ' -f1)"
+          if [[ "$actual" != "$EXPECTED_MANIFEST_SHA256" ]]; then
+            echo "Manifest digest $actual does not match signed $EXPECTED_MANIFEST_SHA256" >&2
+            exit 1
+          fi
+      - name: Publish immutable console assets
+        run: |
+          python3 -B infrastructure/aws/console-assets-release.py publish \
+            apps/web/.next "$RELEASE_ID" \
+            --account "$S3_OWNER_ACCOUNT" \
+            --role "$PUBLISH_ROLE_ARN"
+      - name: Verify every asset through CloudFront
+        run: |
+          python3 -B infrastructure/aws/console-assets-release.py verify-live \
+            "$RELEASE_ID" console-assets.json
