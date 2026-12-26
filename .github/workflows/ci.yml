@@ -234,6 +234,9 @@ jobs:
           agent-browser install --with-deps
           node --test apps/web/test/application-hosting.browser.mjs
 
+      - name: Verify live log recovery in Chromium
+        run: node --test apps/web/test/log-terminal.browser.mjs
+
       - name: Lint frontend
         run: npm run lint -w web
 

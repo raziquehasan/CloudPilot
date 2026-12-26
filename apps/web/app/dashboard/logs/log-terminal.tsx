@@ -27,7 +27,7 @@ import {
 
 import { DashboardPageShell } from "@/components/dashboard/page-shell";
 import { useDashboard } from "@/components/dashboard/dashboard-provider";
-import { API_ORIGIN, LOG_SOCKET_PATH, apiFetch } from "@/lib/api";
+import { API_ORIGIN, LOG_SOCKET_PATH, ApiError, apiFetch } from "@/lib/api";
 
 // ==================================================
 // Types — mirror deployment log contracts
@@ -126,6 +126,37 @@ const SOCKET_TIMEOUT_MS = 10_000;
 const RECONNECT_DELAY_MS = 1_000;
 
 const MAX_RECONNECT_DELAY_MS = 15_000;
+
+const MAX_RECONNECT_ATTEMPTS = 5;
+
+const MAX_RECOVERY_ATTEMPTS = 3;
+
+const ACCESS_ERROR_CODES = new Set([
+  "FORBIDDEN", "UNAUTHORIZED", "ACCESS_DENIED", "PERMISSION",
+  "AUTH_REQUIRED", "ACCESS_REVOKED",
+]);
+
+const LOG_ERROR_CODES = new Set([
+  ...ACCESS_ERROR_CODES,
+  "CONNECTION_LIMIT", "DEPENDENCY_NOT_READY", "INVALID_CURSOR",
+  "INVALID_SUBSCRIPTION", "OPERATION_LIMIT", "RATE_LIMITED", "SUBSCRIPTION_LIMIT",
+]);
+
+function logErrorCode(value: unknown): string {
+  return typeof value === "string" && LOG_ERROR_CODES.has(value) ? value : "";
+}
+
+function waitForRetry(delay: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    function finish() {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    }
+    const timer = setTimeout(finish, delay);
+    signal.addEventListener("abort", finish, { once: true });
+  });
+}
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -941,20 +972,23 @@ function ScopedLogTerminal({
   useEffect(() => {
     const generation = ++generationRef.current;
 
-    let cancelled = false;
-
-    let recovering = false;
+    const controller = new AbortController();
 
     let initialized = false;
 
     let recoveryRequired = false;
+    let cursorResetRequired = false;
+    let recoveryBlocked = false;
+    let recoveryAttempts = 0;
+    let furthestCursor = cursorRef.current ?? "0";
+    let subscribed = false;
 
     let recoveryTask: Promise<void> | null = null;
 
     let socket: Socket | null = null;
 
     const isCurrent = () =>
-      !cancelled &&
+      !controller.signal.aborted &&
       generation === generationRef.current &&
       !accessDeniedRef.current;
 
@@ -964,15 +998,16 @@ function ScopedLogTerminal({
 
     async function loadHistory(
       initial: boolean,
-    ): Promise<boolean> {
+      resetCursor = false,
+    ): Promise<"loaded" | "retry" | "stopped"> {
       if (!isCurrent()) {
-        return false;
+        return "stopped";
       }
 
-      setLoading(true);
+      if (initial) setLoading(true);
 
       try {
-        let after = initial
+        let after = initial || resetCursor
           ? null
           : cursorRef.current;
 
@@ -982,7 +1017,7 @@ function ScopedLogTerminal({
           page += 1
         ) {
           if (!isCurrent()) {
-            return false;
+            return "stopped";
           }
 
           const params = new URLSearchParams({
@@ -995,10 +1030,11 @@ function ScopedLogTerminal({
 
           const raw = await apiFetch<unknown>(
             `${historyPath}?${params.toString()}`,
+            { signal: controller.signal },
           );
 
           if (!isCurrent()) {
-            return false;
+            return "stopped";
           }
 
           if (!validateHistory(raw, scope)) {
@@ -1031,14 +1067,25 @@ function ScopedLogTerminal({
             );
           }
 
-          if (raw.retentionTruncated) {
-            setRetentionTruncated(true);
-          }
-
-          mergeEntries(ordered);
-
           const last =
             ordered[ordered.length - 1];
+
+          // A cursor beyond the allocator belongs to stale local state.
+          // Replace it only after obtaining a valid, authorized REST page.
+          if (resetCursor) {
+            const replacement = mergeLogBuffer(createEmptyBuffer(), ordered).buffer;
+            bufferRef.current = replacement;
+            cursorRef.current = last?.sequence ?? null;
+            clearCursorRef.current = null;
+            pendingCountRef.current = pausedRef.current ? replacement.entries.length : 0;
+            setPendingCount(pendingCountRef.current);
+            if (!pausedRef.current) setDisplay(replacement);
+            setRetentionTruncated(raw.retentionTruncated);
+            return "loaded";
+          }
+
+          if (raw.retentionTruncated) setRetentionTruncated(true);
+          mergeEntries(ordered);
 
           if (last) {
             advanceCursor(last.sequence);
@@ -1049,13 +1096,11 @@ function ScopedLogTerminal({
           if (initial) {
             setError("");
 
-            return true;
+            return "loaded";
           }
 
           if (!raw.hasMore) {
-            setError("");
-
-            return true;
+            return "loaded";
           }
 
           const next = raw.nextCursor;
@@ -1089,18 +1134,23 @@ function ScopedLogTerminal({
           );
         }
 
-        return false;
-      } catch {
-        if (isCurrent()) {
-          setError(
-            "Could not load deployment logs. " +
-            "Check your connection and access permissions.",
-          );
+        return "stopped";
+      } catch (cause) {
+        if (!isCurrent()) return "stopped";
+
+        if (cause instanceof ApiError &&
+          (cause.status === 401 || cause.status === 403 || cause.status === 404)) {
+          denyAccess();
+          return "stopped";
         }
 
-        return false;
+        setError("Could not load deployment logs. Check your connection and access permissions.");
+        return cause instanceof TypeError ||
+          (cause instanceof ApiError && (cause.status === 429 || cause.status >= 500))
+          ? "retry"
+          : "stopped";
       } finally {
-        if (isCurrent()) {
+        if (initial && isCurrent()) {
           setLoading(false);
         }
       }
@@ -1114,14 +1164,16 @@ function ScopedLogTerminal({
       if (
         !isCurrent() ||
         !socket?.connected ||
-        recovering
+        subscribed ||
+        recoveryRequired ||
+        recoveryBlocked
       ) {
         return;
       }
 
       const lastCursor = cursorRef.current;
 
-      setConnection("connecting");
+      subscribed = true;
 
       socket.emit(
         "deployment:logs:subscribe",
@@ -1140,22 +1192,29 @@ function ScopedLogTerminal({
     // Serialized history recovery
     // ==================================================
 
-    function recoverHistory(): Promise<void> {
-      if (!isCurrent()) {
-        return Promise.resolve();
+    function recordCursorProgress() {
+      const cursor = cursorRef.current;
+      if (cursor !== null && compareCursor(cursor, furthestCursor) > 0) {
+        furthestCursor = cursor;
+        recoveryAttempts = 0;
       }
+    }
 
-      if (recoveryTask) {
-        return recoveryTask;
+    function recoverHistory({ resetCursor = false, manual = false } = {}): Promise<void> {
+      if (!isCurrent()) return Promise.resolve();
+      if (recoveryTask) return recoveryTask;
+
+      if (manual) {
+        recoveryBlocked = false;
+        recoveryAttempts = 0;
+        furthestCursor = cursorRef.current ?? "0";
       }
+      if (recoveryBlocked) return Promise.resolve();
 
-      recovering = true;
-
+      cursorResetRequired ||= resetCursor;
       recoveryRequired = true;
 
-      setConnection("reconnecting");
-
-      if (socket?.connected) {
+      if (subscribed && socket?.connected) {
         socket.emit(
           "deployment:logs:unsubscribe",
           {
@@ -1165,35 +1224,51 @@ function ScopedLogTerminal({
         );
       }
 
+      subscribed = false;
+
       const task = Promise.resolve()
         .then(async () => {
-          const recovered = await loadHistory(false);
+          if (recoveryAttempts < MAX_RECOVERY_ATTEMPTS) setConnection("reconnecting");
 
-          if (!isCurrent()) {
-            return;
+          while (isCurrent() && !recoveryBlocked && recoveryAttempts < MAX_RECOVERY_ATTEMPTS) {
+            const attempt = recoveryAttempts++;
+            if (attempt > 0) {
+              await waitForRetry(RECONNECT_DELAY_MS * 2 ** (attempt - 1), controller.signal);
+            }
+            if (!isCurrent() || recoveryBlocked) return;
+
+            const result = await loadHistory(false, cursorResetRequired);
+            if (!isCurrent() || recoveryBlocked) return;
+
+            if (result === "loaded") {
+              cursorResetRequired = false;
+              recoveryRequired = false;
+              recordCursorProgress();
+              return;
+            }
+
+            if (result === "stopped") {
+              recoveryBlocked = true;
+              return;
+            }
           }
 
-          recoveryRequired = !recovered;
-
-          if (recovered) {
-            setGapDetected(false);
-          } else {
-            setConnection("disconnected");
+          if (isCurrent() && !recoveryBlocked) {
+            recoveryBlocked = true;
+            setError((previous) => previous
+              ? `${previous} Refresh retained logs to try again.`
+              : "Live log recovery made no progress. Refresh retained logs to try again.");
           }
         })
         .finally(() => {
-          recovering = false;
+          recoveryTask = null;
 
-          if (recoveryTask === task) {
-            recoveryTask = null;
-          }
-
-          if (
-            isCurrent() &&
-            !recoveryRequired &&
-            socket?.connected
-          ) {
-            subscribe();
+          if (!isCurrent()) return;
+          if (recoveryBlocked) {
+            setConnection("disconnected");
+          } else if (!recoveryRequired) {
+            if (socket?.connected) subscribe();
+            else socket?.connect();
           }
         });
 
@@ -1206,8 +1281,9 @@ function ScopedLogTerminal({
     // Clear data when server reports access denial
     // ==================================================
 
-    function denyAccess() {
+    function denyAccess(code = "") {
       accessDeniedRef.current = true;
+      controller.abort();
 
       bufferRef.current = createEmptyBuffer();
 
@@ -1246,7 +1322,9 @@ function ScopedLogTerminal({
       setConnection("disconnected");
 
       setError(
-        "Access to deployment logs is no longer available.",
+        code
+          ? `Access to deployment logs is no longer available (${code}).`
+          : "Access to deployment logs is no longer available.",
       );
 
       socket?.disconnect();
@@ -1261,16 +1339,7 @@ function ScopedLogTerminal({
         return;
       }
 
-      await recoverHistory();
-
-      if (
-        isCurrent() &&
-        socket &&
-        !socket.connected &&
-        !recoveryRequired
-      ) {
-        socket.connect();
-      }
+      await recoverHistory({ manual: true });
     };
 
     // ==================================================
@@ -1292,7 +1361,8 @@ function ScopedLogTerminal({
         return;
       }
 
-      recoveryRequired = !loaded;
+      recoveryRequired = loaded !== "loaded";
+      recordCursorProgress();
 
       const client = io(API_ORIGIN, {
         path: LOG_SOCKET_PATH,
@@ -1303,6 +1373,7 @@ function ScopedLogTerminal({
         autoConnect: false,
 
         reconnection: true,
+        reconnectionAttempts: MAX_RECONNECT_ATTEMPTS,
 
         reconnectionDelay: RECONNECT_DELAY_MS,
 
@@ -1331,7 +1402,7 @@ function ScopedLogTerminal({
           return;
         }
 
-        if (recovering) {
+        if (recoveryTask || recoveryBlocked) {
           return;
         }
 
@@ -1349,34 +1420,44 @@ function ScopedLogTerminal({
           return;
         }
 
-        setConnection("disconnected");
+        subscribed = false;
+        if (!recoveryTask) {
+          setConnection(client.active && !recoveryBlocked ? "reconnecting" : "disconnected");
+        }
       });
 
-      client.on("connect_error", () => {
+      client.on("connect_error", (cause) => {
         if (!isCurrent()) {
           return;
         }
 
-        setConnection(
-          client.active
-            ? "reconnecting"
-            : "disconnected",
-        );
+        const code = logErrorCode(cause.message);
+        if (ACCESS_ERROR_CODES.has(code)) {
+          denyAccess(code);
+          return;
+        }
+        if (recoveryBlocked) return;
 
         setError(
-          "Live log connection unavailable. " +
-          "Previously loaded logs remain visible.",
+          code ? `Live log connection unavailable (${code}).` : "Live log connection unavailable.",
         );
+
+        if (code === "DEPENDENCY_NOT_READY" || code === "CONNECTION_LIMIT") {
+          void recoverHistory();
+          return;
+        }
+
+        setConnection(client.active ? "reconnecting" : "disconnected");
       });
 
       client.io.on("reconnect_attempt", () => {
-        if (isCurrent()) {
+        if (isCurrent() && !recoveryBlocked) {
           setConnection("reconnecting");
         }
       });
 
       client.io.on("reconnect_failed", () => {
-        if (isCurrent()) {
+        if (isCurrent() && !recoveryTask) {
           setConnection("disconnected");
         }
       });
@@ -1390,7 +1471,7 @@ function ScopedLogTerminal({
         (payload: unknown) => {
           if (
             !isCurrent() ||
-            recovering ||
+            !subscribed ||
             recoveryRequired
           ) {
             return;
@@ -1421,32 +1502,21 @@ function ScopedLogTerminal({
                     ) > 0,
                 );
 
-          let sequenceGap = false;
-
-          if (
-            current !== null &&
-            fresh.length > 0
-          ) {
-            let expected =
-              BigInt(current) + BigInt(1);
-
-            for (const entry of fresh) {
-              if (
-                BigInt(entry.sequence) !== expected
-              ) {
-                sequenceGap = true;
-
-                break;
-              }
-
-              expected += BigInt(1);
-            }
+          let contiguous = BigInt(current ?? "0");
+          for (const entry of fresh) {
+            const sequence = BigInt(entry.sequence);
+            if (sequence !== contiguous + BigInt(1)) break;
+            contiguous = sequence;
           }
 
-          if (
-            payload.gapDetected ||
-            sequenceGap
-          ) {
+          const last = fresh[fresh.length - 1];
+          const receivedThrough = last?.sequence ?? current ?? "0";
+          // Older gateways also set the flag for historical retention.
+          // A caught-up batch (including an empty one) cannot have a gap.
+          const sequenceGap = contiguous !== BigInt(receivedThrough) ||
+            (payload.gapDetected && compareCursor(payload.highWatermark, receivedThrough) > 0);
+
+          if (sequenceGap) {
             setGapDetected(true);
 
             void recoverHistory();
@@ -1456,14 +1526,15 @@ function ScopedLogTerminal({
 
           mergeEntries(fresh);
 
-          const last =
-            fresh[fresh.length - 1];
-
           if (last) {
             advanceCursor(last.sequence);
+            furthestCursor = last.sequence;
+            recoveryAttempts = 0;
           }
 
           setConnection("live");
+
+          setGapDetected(false);
 
           setError("");
         },
@@ -1496,29 +1567,29 @@ function ScopedLogTerminal({
             return;
           }
 
-          const code =
-            typeof payload.code === "string" &&
-            payload.code.length <= 64
-              ? payload.code
-              : "";
-
-          const permissionError =
-            /FORBIDDEN|UNAUTHORIZED|ACCESS_DENIED|PERMISSION|AUTH_REQUIRED|ACCESS_REVOKED/.test(
-              code,
-            );
-
-          if (permissionError) {
-            denyAccess();
+          const code = logErrorCode(payload.code);
+          if (ACCESS_ERROR_CODES.has(code)) {
+            denyAccess(code);
 
             return;
           }
 
           setError(
-            "The live log subscription encountered an error.",
+            code
+              ? `The live log subscription encountered an error (${code}).`
+              : "The live log subscription encountered an error.",
           );
 
-          recoveryRequired = true;
+          if (code === "DEPENDENCY_NOT_READY") {
+            subscribed = false;
+            void recoverHistory();
+            client.disconnect();
+            return;
+          }
 
+          recoveryBlocked = true;
+          recoveryRequired = true;
+          client.disconnect();
           setConnection("disconnected");
         },
       );
@@ -1532,19 +1603,22 @@ function ScopedLogTerminal({
         (payload: unknown) => {
           if (
             !isCurrent() ||
+            !subscribed ||
             !isObject(payload) ||
             !isUuid(payload.deploymentId) ||
             !sameUuid(
               payload.deploymentId,
               deploymentId,
-            )
+            ) ||
+            !isNullableCursor(payload.highWatermark) ||
+            (payload.reason !== "CURSOR_AHEAD" && payload.reason !== "HISTORY_CHANGED")
           ) {
             return;
           }
 
-          setGapDetected(true);
+          if (payload.reason === "HISTORY_CHANGED") setGapDetected(true);
 
-          void recoverHistory();
+          void recoverHistory({ resetCursor: payload.reason === "CURSOR_AHEAD" });
         },
       );
 
@@ -1566,7 +1640,7 @@ function ScopedLogTerminal({
     // ==================================================
 
     return () => {
-      cancelled = true;
+      controller.abort();
 
       generationRef.current += 1;
 
