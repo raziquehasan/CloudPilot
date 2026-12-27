@@ -293,10 +293,13 @@ class TestUploadIdempotent(unittest.TestCase):
                 key = args[args.index("--key") + 1]
                 if key in stored:
                     return stored[key] + "\n"
+                # Real IAM model: the publisher role has GetObject
+                # but NOT ListBucket, so S3 answers 403 — not 404 —
+                # for keys that do not exist.
                 raise module.subprocess.CalledProcessError(
                     1, args,
-                    stderr="An error occurred (404) when calling the "
-                           "HeadObject operation: Not Found")
+                    stderr="An error occurred (AccessDenied) when "
+                           "calling the HeadObject operation")
             raise AssertionError(f"unexpected command {args[:3]}")
         return fake
 
@@ -362,8 +365,8 @@ class TestUploadIdempotent(unittest.TestCase):
                                 for arg in puts[0]))
 
     def test_upload_fails_on_head_permission_denied(self):
-        """A HeadObject AccessDenied must fail closed — never fall
-        through to an unverified PUT."""
+        """A denied HeadObject AND denied PutObject must fail
+        closed — AccessDenied is never treated as verification."""
         with tempfile.TemporaryDirectory() as tmp:
             build = make_build(Path(tmp))
             content = module.manifest_for(build, RELEASE)
@@ -377,6 +380,60 @@ class TestUploadIdempotent(unittest.TestCase):
             with mock.patch.object(module, "command", denied):
                 with self.assertRaises(ValueError):
                     module.upload(build, content, "123456789012", {})
+
+    def test_fresh_publish_succeeds_under_real_iam_model(self):
+        """Regression: without s3:ListBucket, HeadObject on a missing
+        key returns 403 AccessDenied. The publisher must fall back to
+        the conditional PUT (authoritative probe) and succeed — this
+        is the fresh-publication path that pure head-first broke."""
+        with tempfile.TemporaryDirectory() as tmp:
+            build = make_build(Path(tmp))
+            content = module.manifest_for(build, RELEASE)
+            stored = {}
+
+            def fake(*args, **kwargs):
+                if "head-object" in args:
+                    key = args[args.index("--key") + 1]
+                    if key in stored:
+                        return stored[key] + "\n"
+                    raise module.subprocess.CalledProcessError(
+                        1, args,
+                        stderr="An error occurred (AccessDenied) when "
+                               "calling the HeadObject operation")
+                if "put-object" in args:
+                    key = args[args.index("--key") + 1]
+                    expected = args[args.index("--checksum-sha256") + 1]
+                    stored[key] = expected
+                    return json.dumps({"ChecksumSHA256": expected})
+                raise AssertionError(f"unexpected command {args[:3]}")
+
+            with mock.patch.object(module, "command", fake):
+                module.upload(build, content, "123456789012", {},
+                              workers=4)
+            self.assertEqual(len(stored), len(content["files"]) + 1)
+
+    def test_post_412_unreadable_object_fails_closed(self):
+        """PUT rejected (412) but the winner's object still cannot
+        be read (persistent 403): fail closed, never accept."""
+        with tempfile.TemporaryDirectory() as tmp:
+            build = make_build(Path(tmp))
+            content = module.manifest_for(build, RELEASE)
+
+            def fake(*args, **kwargs):
+                if "head-object" in args:
+                    raise module.subprocess.CalledProcessError(
+                        1, args,
+                        stderr="An error occurred (AccessDenied) when "
+                               "calling the HeadObject operation")
+                if "put-object" in args:
+                    raise module.subprocess.CalledProcessError(
+                        1, args, stderr="PreconditionFailed")
+                raise AssertionError(f"unexpected command {args[:3]}")
+
+            with mock.patch.object(module, "command", fake):
+                with self.assertRaises(ValueError):
+                    module.upload(build, content, "123456789012", {},
+                                  workers=1)
 
     def test_upload_retries_transient_put_failure(self):
         with tempfile.TemporaryDirectory() as tmp:

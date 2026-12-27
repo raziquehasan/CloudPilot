@@ -177,9 +177,13 @@ def object_state(bucket, key, account, credentials):
 
     Returns ``("present", checksum_b64)`` when the object exists —
     ``checksum_b64`` may be None if S3 holds no SHA-256 — or
-    ``("absent", None)`` on a definitive 404/NoSuchKey. Every other
-    failure (AccessDenied, throttling, timeout, network) raises so
-    publication fails closed rather than guessing."""
+    ``("absent", None)`` on a definitive 404/NoSuchKey. Returns
+    ``("unknown", None)`` on AccessDenied: without ``s3:ListBucket``
+    S3 answers 403 (not 404) for missing keys, so a denied HEAD is
+    ambiguous and MUST NOT be treated as either absent or verified —
+    the caller falls back to the conditional PUT, which is the
+    authoritative existence probe. Every other failure (throttling,
+    timeout, network) raises so publication fails closed."""
     try:
         value = command(
             "aws", "s3api", "head-object", "--region", REGION,
@@ -193,6 +197,8 @@ def object_state(bucket, key, account, credentials):
         if ("404" in text or "NotFound" in text or "NoSuchKey" in text
                 or "Not Found" in text):
             return "absent", None
+        if "AccessDenied" in text or "403" in text or "Forbidden" in text:
+            return "unknown", None
         raise
     value = (value or "").strip()
     return "present", (None if value in ("", "None") else value)
@@ -215,19 +221,34 @@ def publish_object(path, bucket, key, hex_digest, content_type, cache,
                    account, credentials):
     """Publish one object immutably, head-first.
 
-    - Object present with matching SHA-256: skip the PUT entirely
-      (common retry case — one API call instead of two).
-    - Object present with any other content: fail closed.
-    - Object absent: conditional PUT (``--if-none-match *``). A 412
-      means a concurrent publisher won the race — re-read and verify
-      the stored checksum before accepting.
+    - ``present`` + matching SHA-256: skip the PUT entirely (common
+      retry case — one API call instead of two).
+    - ``present`` + any other content: fail closed.
+    - ``absent`` or ``unknown`` (403 without ListBucket is ambiguous):
+      issue the conditional PUT (``--if-none-match *``), which is the
+      authoritative probe — success means the object was genuinely
+      absent; 412 means a concurrent or prior publisher created it,
+      so re-read and verify the stored checksum; AccessDenied means
+      a real permission failure and fails closed. AccessDenied is
+      NEVER treated as verification.
     - Transient failures (throttling/5xx/timeout) retry with bounded
-      backoff; permission and checksum failures never retry.
+      backoff around the whole probe; permission and checksum
+      failures never retry.
 
     Returns ``"uploaded"`` or ``"verified"`` (already published)."""
     expected = base64.b64encode(bytes.fromhex(hex_digest)).decode("ascii")
     for attempt in range(PUT_ATTEMPTS):
-        state, stored = object_state(bucket, key, account, credentials)
+        try:
+            state, stored = object_state(bucket, key, account,
+                                         credentials)
+        except subprocess.CalledProcessError as exc:
+            if is_transient(exc) and attempt + 1 < PUT_ATTEMPTS:
+                time.sleep(PUT_BACKOFF_SECONDS[
+                    min(attempt, len(PUT_BACKOFF_SECONDS) - 1)])
+                continue
+            raise ValueError(
+                f"HeadObject failed for {key}: "
+                f"{error_text(exc).strip()[:200]}") from exc
         if state == "present":
             require(stored == expected,
                     f"Existing object checksum mismatch for {key}")
@@ -238,12 +259,12 @@ def publish_object(path, bucket, key, hex_digest, content_type, cache,
             return "uploaded"
         except subprocess.CalledProcessError as exc:
             if is_precondition_failed(exc):
-                # Lost a create race: the winner's bytes must match.
+                # Object exists (prior or concurrent publisher): the
+                # stored bytes must match before accepting.
                 state, stored = object_state(bucket, key, account,
                                              credentials)
                 require(state == "present" and stored == expected,
-                        f"Object appeared during publish with "
-                        f"unexpected content: {key}")
+                        f"Object exists with unexpected content: {key}")
                 return "verified"
             if is_transient(exc) and attempt + 1 < PUT_ATTEMPTS:
                 time.sleep(PUT_BACKOFF_SECONDS[
@@ -252,7 +273,7 @@ def publish_object(path, bucket, key, hex_digest, content_type, cache,
             raise ValueError(
                 f"PutObject failed for {key}: "
                 f"{error_text(exc).strip()[:200]}") from exc
-    raise ValueError(f"PutObject retries exhausted for {key}")
+    raise ValueError(f"Publish retries exhausted for {key}")
 
 
 def upload(build_dir, content, account, credentials, workers=8):
