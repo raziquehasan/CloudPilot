@@ -108,7 +108,7 @@ jobs:
       - name: Publish immutable console assets
         run: |
           python3 -B /tmp/console-assets-release.py publish \
-            apps/web/.next "$RELEASE_ID" \
+            "$RELEASE_ID" apps/web/.next \
             --account "$S3_OWNER_ACCOUNT" \
             --role "$PUBLISH_ROLE_ARN"
       - name: Verify every asset through CloudFront
