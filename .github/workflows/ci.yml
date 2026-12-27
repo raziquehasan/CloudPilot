@@ -462,6 +462,9 @@ jobs:
           env CLOUDPILOT_DISPOSABLE_FIXTURE=yes FIXTURE_POSTGRES_PORT="$FIXTURE_POSTGRES_PORT" \
             FIXTURE_REDIS_PORT="$FIXTURE_REDIS_PORT" python3 -B infrastructure/aws/cloudpilot-durable-dispatch.test.py -v
 
+      - name: Test disposable-acceptance cleanup verification fail-closed behavior
+        run: bash infrastructure/terraform/disposable-acceptance/scripts/test-verify-clean.sh
+
   submission-containment:
     name: Submission containment PG ${{ matrix.postgres }} Redis ${{ matrix.redis }}
     runs-on: ubuntu-24.04
