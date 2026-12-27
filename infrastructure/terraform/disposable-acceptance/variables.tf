@@ -57,3 +57,9 @@ variable "ssh_public_key" {
   type        = string
   default     = ""
 }
+
+variable "ubuntu_ami_id" {
+  description = "Optional pinned Ubuntu 24.04 AMI ID. When empty, the newest matching Canonical AMI is resolved at plan time and recorded in outputs for review."
+  type        = string
+  default     = ""
+}

@@ -80,6 +80,75 @@ resource "aws_route_table_association" "exec" {
 }
 
 # ==================================================
+# Network ACLs — defense-in-depth ON TOP of security
+# groups and the route table. SGs and routes already
+# prevent RFC1918 reachability (no peering exists), but
+# a NACL makes that isolation survive a future mistake:
+# even if a route/peering were added later, disposable
+# hosts still cannot emit packets toward private ranges.
+# This is SG+route+NACL layered isolation — NOT a
+# substitute for application-layer credential isolation
+# (public endpoints remain reachable; synthetic tenants
+# carry no production credentials, documented in README).
+# ==================================================
+
+resource "aws_network_acl" "this" {
+  vpc_id     = aws_vpc.this.id
+  subnet_ids = [aws_subnet.control.id, aws_subnet.exec.id]
+
+  # Ingress: allow all — security groups do the real
+  # inbound filtering; NACL is egress-focused here.
+  ingress {
+    rule_no    = 100
+    action     = "allow"
+    protocol   = "-1"
+    cidr_block = "0.0.0.0/0"
+    from_port  = 0
+    to_port    = 0
+  }
+
+  # Egress: deny RFC1918 FIRST (lowest rule numbers win),
+  # then allow the rest for package registries/images.
+  egress {
+    rule_no    = 100
+    action     = "deny"
+    protocol   = "-1"
+    cidr_block = "10.0.0.0/8"
+    from_port  = 0
+    to_port    = 0
+  }
+
+  egress {
+    rule_no    = 110
+    action     = "deny"
+    protocol   = "-1"
+    cidr_block = "172.16.0.0/12"
+    from_port  = 0
+    to_port    = 0
+  }
+
+  egress {
+    rule_no    = 120
+    action     = "deny"
+    protocol   = "-1"
+    cidr_block = "192.168.0.0/16"
+    from_port  = 0
+    to_port    = 0
+  }
+
+  egress {
+    rule_no    = 200
+    action     = "allow"
+    protocol   = "-1"
+    cidr_block = "0.0.0.0/0"
+    from_port  = 0
+    to_port    = 0
+  }
+
+  tags = { Name = local.name }
+}
+
+# ==================================================
 # Security groups — deny-by-default; only explicit flows.
 # ==================================================
 
@@ -233,6 +302,7 @@ resource "aws_iam_instance_profile" "exec" {
 # ==================================================
 
 data "aws_ami" "ubuntu2404" {
+  count       = var.ubuntu_ami_id == "" ? 1 : 0
   most_recent = true
   owners      = ["099720109477"] # Canonical
 
@@ -247,8 +317,12 @@ data "aws_ami" "ubuntu2404" {
   }
 }
 
+locals {
+  ami_id = var.ubuntu_ami_id != "" ? var.ubuntu_ami_id : data.aws_ami.ubuntu2404[0].id
+}
+
 resource "aws_instance" "control" {
-  ami                    = data.aws_ami.ubuntu2404.id
+  ami                    = local.ami_id
   instance_type          = var.control_instance_type
   subnet_id              = aws_subnet.control.id
   vpc_security_group_ids = [aws_security_group.control.id]
@@ -272,7 +346,7 @@ resource "aws_instance" "control" {
 }
 
 resource "aws_instance" "exec" {
-  ami                    = data.aws_ami.ubuntu2404.id
+  ami                    = local.ami_id
   instance_type          = var.exec_instance_type
   subnet_id              = aws_subnet.exec.id
   vpc_security_group_ids = [aws_security_group.exec.id]
@@ -296,10 +370,26 @@ resource "aws_instance" "exec" {
 }
 
 # ==================================================
-# Scheduled cleanup — EventBridge hourly rule triggers
-# a Lambda that terminates every instance tagged with
+# Emergency compute terminator — EventBridge hourly rule
+# triggers a Lambda that TERMINATES instances tagged with
 # this run's ExpiresAt once the deadline passes.
-# Scoped strictly to Project=CloudPilotDisposable.
+#
+# SCOPE AND LIMITS — read carefully:
+# - This is an EMERGENCY BRAKE against runaway compute
+#   spend, NOT complete infrastructure destruction.
+# - After termination, delete_on_termination removes the
+#   EBS volumes and public IPs are released, so residual
+#   billable cost drops to ~zero (VPC/IAM/SG/Lambda/
+#   EventBridge are free-tier resources; Lambda+EventBridge
+#   invocations cost <$0.01).
+# - It does NOT delete the VPC, subnets, security groups,
+#   IAM roles/profiles, the Lambda itself, or the
+#   EventBridge rule. Complete destruction REQUIRES
+#   `terraform destroy` via scripts/teardown.sh followed
+#   by scripts/verify-clean.sh residual verification.
+# - IAM permits ec2:TerminateInstances ONLY on instances
+#   tagged Project=CloudPilotDisposable — production
+#   instances cannot be matched.
 # ==================================================
 
 data "archive_file" "cleanup" {

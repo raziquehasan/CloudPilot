@@ -22,6 +22,15 @@ output "expires_at" {
   value = var.expires_at
 }
 
+output "resolved_ami_id" {
+  description = "AMI both hosts launched from — pinned input or plan-time resolution, recorded for review."
+  value       = local.ami_id
+}
+
+output "acceptance_ready" {
+  value = "After instances report running, run scripts/acceptance-ready.sh via SSM on EACH host — cloud-init completion is NOT acceptance-ready."
+}
+
 output "teardown_command" {
   value = "terraform destroy -var run_id=${var.run_id} -var admin_ipv4_cidr=${var.admin_ipv4_cidr} -var expires_at=${var.expires_at}"
 }

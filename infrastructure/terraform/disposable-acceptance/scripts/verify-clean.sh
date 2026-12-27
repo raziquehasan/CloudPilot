@@ -1,57 +1,134 @@
 #!/usr/bin/env bash
 # Residual-resource verification for a disposable acceptance run.
-# Reports ANY AWS resource still carrying the run's tags or name
-# prefix. Exit 1 if residue found. Read-only — deletes nothing.
+# FAIL-CLOSED: any AWS CLI error, unparseable response, or nonzero
+# residual count is reported as residue and exits 1.
 #
 # Usage: ./verify-clean.sh <run_id>
+# Test hook: AWS_CLI=/path/to/stub aws calls are routed through it.
 set -euo pipefail
 
 RUN_ID="${1:?usage: verify-clean.sh <run_id>}"
 REGION="${AWS_REGION:-ap-southeast-2}"
+AWS="${AWS_CLI:-aws}"
 FILTER="Name=tag:AcceptanceRun,Values=${RUN_ID}"
 NAME="cp-acceptance-${RUN_ID}"
 found=0
+errors=0
 
-check() { # check <label> <aws-cli args...>
-  local label="$1"; shift
+# jq is required for fail-closed JSON evaluation — no silent
+# fallback that could mask a malformed response.
+if ! command -v jq >/dev/null 2>&1; then
+  echo "ERROR: jq is required (install jq or run on the control host)." >&2
+  exit 2
+fi
+
+# count_json <jq-filter> — reads stdin JSON, prints count; fails
+# closed on empty/invalid input.
+count_json() {
+  local filter="$1"
   local out
-  out="$(aws "$@" --region "$REGION" --output json 2>/dev/null || true)"
-  if [ -n "$out" ] && [ "$out" != "[]" ] && [ "$out" != "{}" ] \
-     && ! echo "$out" | grep -q '"Instances": \[\]\|"Volumes": \[\]\|"Addresses": \[\]'; then
-    echo "RESIDUE [$label]:"
-    echo "$out" | head -40
+  if ! out="$(jq -r "$filter" 2>/dev/null)"; then
+    echo "ERROR: unparseable JSON response"
+    return 2
+  fi
+  case "$out" in
+    ''|null) echo 0 ;;
+    *) echo "$out" ;;
+  esac
+}
+
+# check_count <label> <expected-zero-count-jq> <aws args...>
+# Runs the AWS call; CLI failure or count>0 => residue.
+check_count() {
+  local label="$1" filter="$2"; shift 2
+  local raw count
+  if ! raw="$("$AWS" "$@" --region "$REGION" --output json 2>&1)"; then
+    echo "RESIDUE/ERROR [$label]: aws cli failed: $(echo "$raw" | head -3)"
+    found=1; errors=$((errors+1)); return
+  fi
+  if ! count="$(echo "$raw" | count_json "$filter")"; then
+    echo "RESIDUE/ERROR [$label]: could not evaluate response"
+    found=1; errors=$((errors+1)); return
+  fi
+  if [ "$count" != "0" ]; then
+    echo "RESIDUE [$label]: count=$count"
+    echo "$raw" | head -30
     found=1
   else
     echo "clean: $label"
   fi
 }
 
-echo "== Residual check for run '${RUN_ID}' =="
+echo "== Residual check for run '${RUN_ID}' (region ${REGION}) =="
 
-check "EC2 instances" ec2 describe-instances \
-  --filters "$FILTER" "Name=instance-state-name,Values=pending,running,stopping,stopped"
-check "EBS volumes" ec2 describe-volumes --filters "$FILTER"
-check "Snapshots" ec2 describe-snapshots --filters "$FILTER" --owner-ids self
-check "Elastic IPs" ec2 describe-addresses --filters "$FILTER"
-check "ENIs" ec2 describe-network-interfaces --filters "$FILTER"
-check "VPCs" ec2 describe-vpcs --filters "$FILTER"
-check "Security groups" ec2 describe-security-groups --filters "$FILTER"
-check "IAM instance profiles" iam list-instance-profiles \
-  --query "InstanceProfiles[?contains(InstanceProfileName,'${NAME}')].InstanceProfileName"
-check "IAM roles" iam list-roles \
-  --query "Roles[?starts_with(RoleName,'${NAME}')].RoleName"
-check "Lambda" lambda list-functions \
-  --query "Functions[?starts_with(FunctionName,'${NAME}')].FunctionName"
-check "EventBridge rules" events list-rules \
-  --query "Rules[?starts_with(Name,'${NAME}')].Name"
-check "CloudWatch alarms" cloudwatch describe-alarms \
-  --alarm-name-prefix "$NAME"
-check "Log groups" logs describe-log-groups \
-  --log-group-name-prefix "/aws/lambda/${NAME}"
+check_count "EC2 instances (non-terminated)" \
+  '[.Reservations[].Instances[] | select(.State.Name != "terminated")] | length' \
+  ec2 describe-instances --filters "$FILTER" \
+    "Name=instance-state-name,Values=pending,running,stopping,stopped"
 
-if [ "$found" -eq 0 ]; then
-  echo "== NO RESIDUE — environment fully cleaned =="
-else
-  echo "== RESIDUE FOUND — inspect and remove manually =="
+check_count "EBS volumes" \
+  '.Volumes | length' \
+  ec2 describe-volumes --filters "$FILTER"
+
+check_count "Snapshots" \
+  '.Snapshots | length' \
+  ec2 describe-snapshots --filters "$FILTER" --owner-ids self
+
+check_count "Elastic IPs" \
+  '.Addresses | length' \
+  ec2 describe-addresses --filters "$FILTER"
+
+check_count "ENIs" \
+  '.NetworkInterfaces | length' \
+  ec2 describe-network-interfaces --filters "$FILTER"
+
+check_count "VPCs" \
+  '.Vpcs | length' \
+  ec2 describe-vpcs --filters "$FILTER"
+
+check_count "Security groups" \
+  '.SecurityGroups | length' \
+  ec2 describe-security-groups --filters "$FILTER"
+
+check_count "Internet gateways" \
+  '[.InternetGateways[]?] | length' \
+  ec2 describe-internet-gateways --filters "$FILTER"
+
+check_count "Route tables" \
+  '.RouteTables | length' \
+  ec2 describe-route-tables --filters "$FILTER"
+
+check_count "NAT gateways" \
+  '.NatGateways | length' \
+  ec2 describe-nat-gateways --filter "Name=tag:AcceptanceRun,Values=${RUN_ID}"
+
+check_count "IAM instance profiles" \
+  '[.InstanceProfiles[]? | select(contains(.InstanceProfileName, "'"${NAME}"'"))] | length' \
+  iam list-instance-profiles
+
+check_count "IAM roles" \
+  '[.Roles[]? | select(startswith(.RoleName, "'"${NAME}"'"))] | length' \
+  iam list-roles
+
+check_count "Lambda functions" \
+  '[.Functions[]? | select(startswith(.FunctionName, "'"${NAME}"'"))] | length' \
+  lambda list-functions
+
+check_count "EventBridge rules" \
+  '[.Rules[]? | select(startswith(.Name, "'"${NAME}"'"))] | length' \
+  events list-rules
+
+check_count "CloudWatch alarms" \
+  '.MetricAlarms | length' \
+  cloudwatch describe-alarms --alarm-name-prefix "$NAME"
+
+check_count "Log groups" \
+  '.logGroups | length' \
+  logs describe-log-groups --log-group-name-prefix "/aws/lambda/${NAME}"
+
+echo "== summary: errors=${errors} residue_found=${found} =="
+if [ "$found" -ne 0 ] || [ "$errors" -ne 0 ]; then
+  echo "== FAIL: residue or query errors — environment NOT verified clean =="
   exit 1
 fi
+echo "== PASS: zero residual billable resources for run '${RUN_ID}' =="

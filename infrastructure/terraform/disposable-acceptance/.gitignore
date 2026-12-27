@@ -1,3 +1,8 @@
 .terraform/
-.terraform.lock.hcl
-*.zip
+*.tfstate
+*.tfstate.*
+.terraform.lock.hcl.tmp
+terraform.tfvars
+*.auto.tfvars
+.acceptance-vars.env
+.terraform/expiry_cleanup.zip
