@@ -261,8 +261,20 @@ def publish_object(path, bucket, key, hex_digest, content_type, cache,
             if is_precondition_failed(exc):
                 # Object exists (prior or concurrent publisher): the
                 # stored bytes must match before accepting.
-                state, stored = object_state(bucket, key, account,
-                                             credentials)
+                try:
+                    state, stored = object_state(bucket, key, account,
+                                                 credentials)
+                except subprocess.CalledProcessError as head_exc:
+                    if (is_transient(head_exc)
+                            and attempt + 1 < PUT_ATTEMPTS):
+                        time.sleep(PUT_BACKOFF_SECONDS[
+                            min(attempt,
+                                len(PUT_BACKOFF_SECONDS) - 1)])
+                        continue
+                    raise ValueError(
+                        f"HeadObject after 412 failed for {key}: "
+                        f"{error_text(head_exc).strip()[:200]}"
+                    ) from head_exc
                 require(state == "present" and stored == expected,
                         f"Object exists with unexpected content: {key}")
                 return "verified"
