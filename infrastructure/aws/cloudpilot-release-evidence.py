@@ -1264,6 +1264,10 @@ def console_effective_flags(mode, scope):
     try:
         features = runpy.run_path(str(Path(__file__).with_name("cloudpilot-release-features.py")))
         approved_features = features["activations"](CONSOLE_INPUTS, NEW)
+        previous_features = approved_features
+        if PHASE6:
+            previous_inputs = CONSOLE_INPUTS.parent / f"release-phase6-{OLD}"
+            previous_features = features["previous_activations"](previous_inputs, OLD)
     except (OSError, ValueError, KeyError):
         raise Refusal("unapproved-feature-activation") from None
     approved_database = secure_json(CONSOLE_INPUTS / "migration.json") if PHASE6 else None
@@ -1314,7 +1318,8 @@ def console_effective_flags(mode, scope):
             # the recorded full unit fingerprints before starting rollback units.
             snapshot.append((unit, root, state, invocation, pid))
             continue
-        role_features = approved_features.get(role, {})
+        effective_policy = previous_features if root == OLD_ROOT else approved_features
+        role_features = effective_policy.get(role, {})
         require(all(values.get(flag, "false" if flag == "INFRASTRUCTURE_BOOT_RECOVERY_ENABLED" else None) == role_features.get(flag, "false") for flag in disabled),
                 "unsafe-effective-feature-policy")
         if role != "web":

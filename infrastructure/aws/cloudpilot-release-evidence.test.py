@@ -457,7 +457,7 @@ class EvidenceTests(unittest.TestCase):
               patch.object(collector, "unit_environment_files", return_value=env_files),
               patch.object(Path, "read_bytes", environ_bytes)):
             runpy_module.run_path.side_effect = lambda path: (
-                {"activations": lambda *_: {}} if "cloudpilot-release-features.py" in str(path) else policy)
+                {"activations": lambda *_: {}, "previous_activations": lambda *_: {}} if "cloudpilot-release-features.py" in str(path) else policy)
             collector.console_effective_flags("resume", scope)
             environ["4321"]["WORKLOAD_AUTO_PUBLISH_SINCE"] = "release-value"
             with self.assertRaisesRegex(collector.Refusal,
@@ -515,7 +515,10 @@ class EvidenceTests(unittest.TestCase):
 
         def run_path(path):
             if "cloudpilot-release-features.py" in str(path):
-                return {"activations": lambda *_: approved}
+                return {
+                    "activations": lambda *_: approved,
+                    "previous_activations": lambda *_: approved,
+                }
             return policy
 
         with (patch.object(collector, "PHASE6", True),
@@ -539,6 +542,122 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(collector.Refusal,
                                         "^unsafe-effective-feature-policy$"):
                 collector.console_effective_flags("resume", scope)
+
+
+    def test_console_effective_flags_boot_recovery_transition(self):
+        new_root = "/home/ubuntu/cloudpilot-releases/new"
+        policy = {
+            "validate": lambda *_: ({}, {}),
+            "worker_values": lambda _directory: {},
+            "approved_unit_overlays": lambda *_: [],
+            "unit_overlay_assignments": lambda *_: {},
+        }
+        approved = {"api": {"MANUAL_RECOVERY_ENABLED": "true"},
+                    "worker": {"MANUAL_RECOVERY_ENABLED": "true",
+                               "HEALTH_MONITORING_ENABLED": "true",
+                               "INFRASTRUCTURE_BOOT_RECOVERY_ENABLED": "true"}}
+        units = {
+            "cloudpilot-api.service": {
+                "ActiveState": "active", "WorkingDirectory": new_root, "MainPID": "4321",
+                "InvocationID": "a" * 32, "NeedDaemonReload": "no"},
+            "cloudpilot-worker.service": {
+                "ActiveState": "active", "WorkingDirectory": new_root, "MainPID": "4322",
+                "InvocationID": "b" * 32, "NeedDaemonReload": "no"},
+            "cloudpilot-web.service": {
+                "ActiveState": "inactive", "WorkingDirectory": new_root, "MainPID": "0",
+                "InvocationID": "c" * 32, "NeedDaemonReload": "no"},
+        }
+        base = {
+            "AWS_INVENTORY_ENABLED": "false", "AUTO_RECOVERY_ENABLED": "false",
+            "MANUAL_RECOVERY_ENABLED": "true", "HEALTH_MONITORING_ENABLED": "false",
+            "RUNTIME_TRUSTED_LOCAL_ONLY": "true", "BUILD_TRUSTED_LOCAL_ONLY": "true",
+            "BUILD_TRUSTED_REPOSITORIES": "owner/pilot", "QUEUE_PREFIX": "fixture",
+            "REDIS_URL": "redis://reader:secret@127.0.0.1:6379/0",
+            "DATABASE_URL": "postgresql://api_role:pw@127.0.0.1:5432/fixture",
+        }
+        environ = {
+            "4321": dict(base),
+            "4322": {**base, "HEALTH_MONITORING_ENABLED": "true",
+                     "DATABASE_URL": "postgresql://worker_role:pw@127.0.0.1:5432/fixture"},
+        }
+        scope = {"approved_repositories": ["owner/pilot"], "redis_port": 6379,
+                 "redis_db": 0, "redis_prefix": "fixture"}
+        pg = {"port": "5432", "dbname": "fixture"}
+        database = {"api_db_role": "api_role", "worker_db_role": "worker_role"}
+        original = Path.read_bytes
+
+        def environ_bytes(self):
+            text = str(self).replace("\\", "/")
+            if "/proc/" in text and text.endswith("/environ"):
+                pid = text.split("/")[2]
+                return b"".join(f"{key}={value}\x00".encode()
+                                for key, value in environ[pid].items())
+            return original(self)
+
+        def run_path(path):
+            if "cloudpilot-release-features.py" in str(path):
+                return {
+                    "activations": lambda *_: approved,
+                    "previous_activations": lambda *_: {
+                        role: {
+                            flag: value for flag, value in flags.items()
+                            if flag != "INFRASTRUCTURE_BOOT_RECOVERY_ENABLED"
+                        }
+                        for role, flags in approved.items()
+                    },
+                }
+            return policy
+
+        with (patch.object(collector, "PHASE6", True),
+              patch.object(collector, "NEW_ROOT", new_root),
+              patch.object(collector, "OLD_ROOT", "/home/ubuntu/CloudPilot"),
+              patch.object(collector, "runpy") as runpy_module,
+              patch.object(collector, "secure_json", return_value=database),
+              patch.object(collector, "postgres_target", return_value=pg),
+              patch.object(collector, "unit_property",
+                           side_effect=lambda unit, name: units[unit][name]),
+              patch.object(collector, "unit_environment_files", return_value=[]),
+              patch.object(Path, "read_bytes", environ_bytes)):
+            runpy_module.run_path.side_effect = run_path
+            environ["4322"]["INFRASTRUCTURE_BOOT_RECOVERY_ENABLED"] = "true"
+            collector.console_effective_flags("resume", scope)
+
+            units["cloudpilot-worker.service"]["WorkingDirectory"] = "/home/ubuntu/CloudPilot"
+            environ["4322"].pop("INFRASTRUCTURE_BOOT_RECOVERY_ENABLED")
+
+            with self.assertRaisesRegex(
+                collector.Refusal, "^unapproved-unit-configuration$"
+            ):
+                collector.console_effective_flags("resume", scope)
+
+            collector.console_effective_flags("rollback", scope)
+
+            environ["4322"]["INFRASTRUCTURE_BOOT_RECOVERY_ENABLED"] = "true"
+            with self.assertRaisesRegex(
+                collector.Refusal, "^unsafe-effective-feature-policy$"
+            ):
+                collector.console_effective_flags("rollback", scope)
+
+            environ["4322"].pop("INFRASTRUCTURE_BOOT_RECOVERY_ENABLED")
+            for unit in units.values():
+                unit["WorkingDirectory"] = "/home/ubuntu/CloudPilot"
+
+            units["cloudpilot-web.service"]["ActiveState"] = "active"
+            units["cloudpilot-web.service"]["MainPID"] = "4323"
+            environ["4323"] = {
+                "PERSONA_ASSISTANT_READ_ONLY": "false",
+            }
+
+            collector.console_effective_flags("preflight", scope)
+            collector.console_effective_flags("deploy", scope)
+
+            environ["4322"]["INFRASTRUCTURE_BOOT_RECOVERY_ENABLED"] = "true"
+            for mode in ("preflight", "deploy"):
+                with self.assertRaisesRegex(
+                    collector.Refusal, "^unsafe-effective-feature-policy$"
+                ):
+                    collector.console_effective_flags(mode, scope)
+
 
     @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "Linux root required")
     def test_atomic_write_conflicts_and_unsafe_targets(self):

@@ -10,6 +10,7 @@ It approves effective flag values only; it never authorizes maintenance-time
 recovery mutations, which remain gated by durable admission, fence state,
 service authorization and workload eligibility.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -134,3 +135,70 @@ def activations(directory, commit):
     if document is None:
         return {}
     return validate(document, commit)
+
+
+def previous_activations(directory, commit, state_root="/var/lib"):
+    """Read the previous transaction-bound feature policy."""
+    if not COMMIT.fullmatch(commit):
+        raise ValueError("invalid previous release commit")
+
+    directory = Path(directory)
+    state = Path(state_root) / f"cloudpilot-release-phase6-{commit}"
+    policy = directory / POLICY_NAME
+
+    def private_directory(path):
+        info = path.lstat()
+        if not (stat.S_ISDIR(info.st_mode)
+                and info.st_uid == 0
+                and stat.S_IMODE(info.st_mode) == 0o700):
+            raise ValueError("unsafe previous release directory")
+
+    def private_bytes(path, limit):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not (stat.S_ISREG(info.st_mode)
+                    and info.st_uid == 0
+                    and stat.S_IMODE(info.st_mode) == 0o600
+                    and info.st_nlink == 1):
+                raise ValueError("unsafe previous release input")
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError("oversized previous release input")
+        return raw
+
+    # A legacy release without Phase 6 inputs or transaction
+    # cannot carry approved Phase 6 feature activations.
+    if not os.path.lexists(directory) and not os.path.lexists(state):
+        return {}
+
+    private_directory(directory)
+    private_directory(state)
+
+    private_bytes(state / "migration-verified", 1024)
+
+    fingerprints = private_bytes(
+        state / "inputs.sha256", 1024 * 1024
+    ).decode("utf-8")
+
+    suffix = "  " + str(policy)
+    entries = [
+        line for line in fingerprints.splitlines()
+        if line.endswith(suffix)
+    ]
+
+    try:
+        raw = private_bytes(policy, POLICY_MAX)
+    except FileNotFoundError:
+        if entries:
+            raise ValueError("previous feature policy missing")
+        return {}
+
+    expected = hashlib.sha256(raw).hexdigest() + suffix
+    if entries != [expected]:
+        raise ValueError("previous feature policy fingerprint mismatch")
+
+    return validate(
+        json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object),
+        commit,
+    )
