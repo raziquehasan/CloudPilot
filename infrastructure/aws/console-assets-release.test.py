@@ -353,6 +353,30 @@ class TestPublisherPermissions(unittest.TestCase):
             "arn:aws:s3:::cloudpilot-prod-static-assets/"
             "assets/*/_next/static/*", resources)
 
+    def test_permissions_grant_checksum_read_for_idempotent_retry(self):
+        """put_object_idempotent verifies stored SHA-256 via
+        head-object on conditional-put rejection, which requires
+        s3:GetObject on the same objects the publisher writes."""
+        doc = json.loads((Path(__file__).with_name(
+            "public-publisher-permissions.json")).read_text())
+        reads = [s for s in doc["Statement"]
+                 if s["Action"] == "s3:GetObject"]
+        self.assertEqual(len(reads), 1)
+        read_resources = reads[0]["Resource"]
+        if not isinstance(read_resources, list):
+            read_resources = [read_resources]
+        self.assertIn(
+            "arn:aws:s3:::cloudpilot-prod-build-artifacts/"
+            f"candidates/*/{module.MARKER_NAME}", read_resources)
+        self.assertIn(
+            "arn:aws:s3:::cloudpilot-prod-static-assets/"
+            "assets/*/_next/static/*", read_resources)
+        # Read statements must not carry the write-only
+        # s3:if-none-match condition or every GetObject denies.
+        for statement in reads:
+            self.assertNotIn("if-none-match",
+                             json.dumps(statement.get("Condition", {})))
+
 
 if __name__ == "__main__":
     unittest.main()

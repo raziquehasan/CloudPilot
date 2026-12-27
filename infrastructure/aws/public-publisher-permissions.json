@@ -16,6 +16,19 @@
         "Bool": { "aws:SecureTransport": "true" },
         "StringEquals": { "s3:if-none-match": "*", "aws:RequestedRegion": "ap-southeast-2" }
       }
+    },
+    {
+      "Sid": "VerifyVersionedAssetsAndCandidates",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": [
+        "arn:aws:s3:::cloudpilot-prod-static-assets/assets/*/_next/static/*",
+        "arn:aws:s3:::cloudpilot-prod-build-artifacts/candidates/*/console-assets-publication.json"
+      ],
+      "Condition": {
+        "Bool": { "aws:SecureTransport": "true" },
+        "StringEquals": { "aws:RequestedRegion": "ap-southeast-2" }
+      }
     }
   ]
 }
