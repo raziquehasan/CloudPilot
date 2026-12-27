@@ -107,6 +107,21 @@ resource "aws_network_acl" "this" {
     to_port    = 0
   }
 
+  # Egress: intra-VPC traffic MUST be allowed explicitly BEFORE
+  # the RFC1918 denies — 10.240.0.0/16 is inside 10.0.0.0/8, so
+  # without rule 90 the deny at rule 100 would also block
+  # control<->exec flows (and their stateless return legs).
+  # AmazonProvidedDNS traffic is exempt from NACL filtering per
+  # AWS docs, so name resolution is unaffected either way.
+  egress {
+    rule_no    = 90
+    action     = "allow"
+    protocol   = "-1"
+    cidr_block = "10.240.0.0/16"
+    from_port  = 0
+    to_port    = 0
+  }
+
   # Egress: deny RFC1918 FIRST (lowest rule numbers win),
   # then allow the rest for package registries/images.
   egress {
@@ -333,8 +348,13 @@ locals {
 }
 
 resource "aws_instance" "control" {
-  ami                    = local.ami_id
-  instance_type          = var.control_instance_type
+  ami           = local.ami_id
+  instance_type = var.control_instance_type
+  # Explicit: T3 Unlimited — surplus vCPU-hours bill at $0.05/vCPU-hr.
+  # Worst-case 24h surplus for both hosts: $4.80 (see README).
+  credit_specification {
+    cpu_credits = "unlimited"
+  }
   subnet_id              = aws_subnet.control.id
   vpc_security_group_ids = [aws_security_group.control.id]
   iam_instance_profile   = aws_iam_instance_profile.control.name
@@ -357,8 +377,12 @@ resource "aws_instance" "control" {
 }
 
 resource "aws_instance" "exec" {
-  ami                    = local.ami_id
-  instance_type          = var.exec_instance_type
+  ami           = local.ami_id
+  instance_type = var.exec_instance_type
+  # Explicit: T3 Unlimited — surplus vCPU-hours bill at $0.05/vCPU-hr.
+  credit_specification {
+    cpu_credits = "unlimited"
+  }
   subnet_id              = aws_subnet.exec.id
   vpc_security_group_ids = [aws_security_group.exec.id]
   iam_instance_profile   = aws_iam_instance_profile.exec.name

@@ -86,6 +86,10 @@ check_count "VPCs" \
   '.Vpcs | length' \
   ec2 describe-vpcs --filters "$FILTER"
 
+check_count "Network ACLs" \
+  '.NetworkAcls | length' \
+  ec2 describe-network-acls --filters "$FILTER"
+
 check_count "Security groups" \
   '.SecurityGroups | length' \
   ec2 describe-security-groups --filters "$FILTER"

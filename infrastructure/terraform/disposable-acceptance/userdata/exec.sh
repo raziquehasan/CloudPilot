@@ -7,7 +7,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
 apt-get install -y --no-install-recommends \
   docker.io docker-compose-v2 \
-  ca-certificates curl jq unzip iptables \
+  ca-certificates curl jq unzip iptables gnupg \
   awscli
 
 systemctl enable --now docker

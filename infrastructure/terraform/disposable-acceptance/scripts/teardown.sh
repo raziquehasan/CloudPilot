@@ -21,11 +21,24 @@ fi
 . "$VARS_FILE"
 : "${SAVED_RUN_ID:?corrupt $VARS_FILE}" "${SAVED_ADMIN_CIDR:?}" "${SAVED_EXPIRES_AT:?}"
 
+# Extended-expiry runs (>24h window, approved at plan time) still
+# need extended_expiry_approved=true for Terraform validation to
+# accept the saved expires_at during destroy. Derive it from the
+# saved timestamp — never from a fresh env var.
+EXTENDED_APPROVED="false"
+expiry_epoch="$(date -u -d "$SAVED_EXPIRES_AT" +%s 2>/dev/null \
+  || date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$SAVED_EXPIRES_AT" +%s)"
+now_epoch="$(date -u +%s)"
+if [ $((expiry_epoch - now_epoch)) -gt 86400 ]; then
+  EXTENDED_APPROVED="true"
+fi
+
 MODE="${1:-verify}"
 VARS=(
   -var "run_id=${SAVED_RUN_ID}"
   -var "admin_ipv4_cidr=${SAVED_ADMIN_CIDR}"
   -var "expires_at=${SAVED_EXPIRES_AT}"
+  -var "extended_expiry_approved=${EXTENDED_APPROVED}"
 )
 
 case "$MODE" in

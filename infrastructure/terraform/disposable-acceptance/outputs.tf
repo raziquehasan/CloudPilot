@@ -32,5 +32,5 @@ output "acceptance_ready" {
 }
 
 output "teardown_command" {
-  value = "terraform destroy -var run_id=${var.run_id} -var admin_ipv4_cidr=${var.admin_ipv4_cidr} -var expires_at=${var.expires_at}"
+  value = "terraform destroy -var run_id=${var.run_id} -var admin_ipv4_cidr=${var.admin_ipv4_cidr} -var expires_at=${var.expires_at} -var extended_expiry_approved=${var.extended_expiry_approved}"
 }

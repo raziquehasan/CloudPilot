@@ -15,13 +15,29 @@ variable "run_id" {
 }
 
 variable "expires_at" {
-  description = "RFC3339 UTC timestamp after which the scheduled cleanup Lambda terminates every tagged disposable resource. Compute at provisioning time, e.g. date -u -d '+24 hours' +%FT%TZ."
+  description = "RFC3339 UTC timestamp after which the scheduled cleanup Lambda terminates every tagged disposable resource. Compute at provisioning time. Must be within 24h of plan time, or 72h when extended_expiry_approved=true."
   type        = string
 
   validation {
     condition     = can(regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$", var.expires_at))
     error_message = "expires_at must be RFC3339 UTC (YYYY-MM-DDTHH:MM:SSZ)."
   }
+
+  # Upper bound only — no lower bound, because teardown re-uses a
+  # saved expires_at that is legitimately in the past at destroy.
+  validation {
+    condition = timecmp(
+      var.expires_at,
+      timeadd(plantimestamp(), var.extended_expiry_approved ? "72h" : "24h")
+    ) <= 0
+    error_message = "expires_at exceeds the allowed window: 24h by default, 72h only when extended_expiry_approved=true (requires separate owner approval)."
+  }
+}
+
+variable "extended_expiry_approved" {
+  description = "Set true ONLY with separate owner approval to allow expires_at up to 72h out. provision.sh sets this from EXTENDED_EXPIRY_APPROVED=1."
+  type        = bool
+  default     = false
 }
 
 variable "admin_ipv4_cidr" {

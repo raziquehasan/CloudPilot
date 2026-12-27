@@ -25,13 +25,13 @@ case "$svc" in
       garbage) echo "not-json{{{" ; exit 0 ;;
       residue)
         case "$svc" in
-          ec2) echo '{"Reservations":[{"Instances":[{"State":{"Name":"running"}}]}],"Volumes":[{"VolumeId":"vol-1"}],"Snapshots":[],"Addresses":[],"NetworkInterfaces":[],"Vpcs":[],"SecurityGroups":[],"InternetGateways":[],"RouteTables":[],"NatGateways":[]}' ;;
+          ec2) echo '{"Reservations":[{"Instances":[{"State":{"Name":"running"}}]}],"Volumes":[{"VolumeId":"vol-1"}],"Snapshots":[],"Addresses":[],"NetworkInterfaces":[],"Vpcs":[],"SecurityGroups":[],"InternetGateways":[],"RouteTables":[],"NatGateways":[],"NetworkAcls":[{"NetworkAclId":"acl-1"}]}' ;;
           iam) echo '{"InstanceProfiles":[{"InstanceProfileName":"cp-acceptance-x-control"}],"Roles":[]}' ;;
           *)    echo '{"Functions":[],"Rules":[],"MetricAlarms":[],"logGroups":[]}' ;;
         esac ;;
       *) # empty — valid zero-count responses per service
         case "$svc" in
-          ec2) echo '{"Reservations":[],"Volumes":[],"Snapshots":[],"Addresses":[],"NetworkInterfaces":[],"Vpcs":[],"SecurityGroups":[],"InternetGateways":[],"RouteTables":[],"NatGateways":[]}' ;;
+          ec2) echo '{"Reservations":[],"Volumes":[],"Snapshots":[],"Addresses":[],"NetworkInterfaces":[],"Vpcs":[],"SecurityGroups":[],"InternetGateways":[],"RouteTables":[],"NatGateways":[],"NetworkAcls":[]}' ;;
           iam) echo '{"InstanceProfiles":[],"Roles":[]}' ;;
           lambda) echo '{"Functions":[]}' ;;
           events) echo '{"Rules":[]}' ;;
