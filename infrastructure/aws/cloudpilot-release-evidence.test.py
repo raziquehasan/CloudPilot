@@ -642,6 +642,12 @@ class EvidenceTests(unittest.TestCase):
             for unit in units.values():
                 unit["WorkingDirectory"] = "/home/ubuntu/CloudPilot"
 
+            units["cloudpilot-web.service"]["ActiveState"] = "active"
+            units["cloudpilot-web.service"]["MainPID"] = "4323"
+            environ["4323"] = {
+                "PERSONA_ASSISTANT_READ_ONLY": "false",
+            }
+
             collector.console_effective_flags("preflight", scope)
             collector.console_effective_flags("deploy", scope)
 
