@@ -10,6 +10,7 @@ import { logger } from "../config/logger.js";
 import { deploymentOutboxRuntime } from "./deployment-outbox-runtime.js";
 import { queueEnv, queueManager, redisProducerConnection } from "./queue-producer.js";
 import { deriveMonitoringReport } from "./monitoring-observability.js";
+import { publicGitDeploymentAllowed } from "./public-git.service.js";
 import {
   authorizeRepositoryAccess,
   isTrustedLocalEligible,
@@ -40,7 +41,7 @@ function workerSummary(workers: WorkerHeartbeat[]) {
   };
 }
 
-export async function hasAvailableDeploymentWorker(): Promise<boolean> {
+export async function hasAvailableDeploymentWorker(publicGit = false): Promise<boolean> {
   try {
     const redis = await checkRedisHealth(redisProducerConnection);
     if (!redis.healthy) return false;
@@ -48,7 +49,8 @@ export async function hasAvailableDeploymentWorker(): Promise<boolean> {
       prefix: queueEnv.QUEUE_PREFIX,
       ttlSeconds: queueEnv.WORKER_HEARTBEAT_TTL_SECONDS,
     }, "deployment", { cleanupExpired: false });
-    return workers.some((worker) => worker.available && !worker.draining && worker.capabilities.deploymentQueue);
+    return workers.some((worker) => worker.available && !worker.draining && worker.capabilities.deploymentQueue &&
+      (!publicGit || worker.capabilities.publicGitSource === true));
   } catch {
     return false;
   }
@@ -90,7 +92,8 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
   }
 
   let project: {
-    repository: { fullName: string | null; selectedBranch: string | null; installation: { status: string } | null; id: string } | null;
+    repository: { fullName: string | null; selectedBranch: string | null; installation: { status: string } | null;
+      id: string; sourceType: string; externalId: string; isArchived: boolean } | null;
     buildConfiguration: { framework: string | null; runtime: string | null; buildCommand: string | null; dockerfilePath: string | null } | null;
   } | null = null;
   let outboxStats: Array<{ status: string; _count: { _all: number } }> = [];
@@ -102,6 +105,9 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
           repository: {
             select: {
               fullName: true,
+              sourceType: true,
+              externalId: true,
+              isArchived: true,
               selectedBranch: true,
               installation: { select: { status: true } },
               id: true,
@@ -130,10 +136,16 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
     }
   }
 
+  const publicRepository = project?.repository?.sourceType === "PUBLIC_GIT" ? project.repository : null;
+  const publicGitAllowed = publicRepository ? publicGitDeploymentAllowed({
+    fullName: publicRepository.fullName, id: publicRepository.externalId, archived: publicRepository.isArchived,
+  }) : undefined;
+  const publicGitWorkerAvailable = Boolean(publicRepository && deploymentWorkers.some(({ available, draining, capabilities }) =>
+    available && !draining && capabilities.deploymentQueue && capabilities.publicGitSource === true && capabilities.workspaceStorage));
   const repositoryConnected = Boolean(
     project?.repository?.fullName
       && project.repository.selectedBranch
-      && project.repository.installation?.status === "ACTIVE",
+      && (publicRepository || project.repository.installation?.status === "ACTIVE"),
   );
   const repositoryFullName = project?.repository?.fullName?.toLowerCase();
 
@@ -144,7 +156,11 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
   let repositoryAuthorized = false;
   let repositoryAuthorizationBlocker: RepositoryAuthorizationBlocker | null = null;
 
-  if (repositoryConnected && userId && project?.repository?.id) {
+  if (repositoryConnected && userId && publicRepository) {
+    // Readiness can be polled. Public visibility and the stable repository ID
+    // are verified on manual admission and worker execution.
+    repositoryAuthorized = true;
+  } else if (repositoryConnected && userId && project?.repository?.id) {
     try {
       const authResult = await authorizeRepositoryAccess({
         workspaceId,
@@ -256,7 +272,7 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
   const outboxPublisherAvailable = outboxRuntime.running
     && Boolean(outboxRuntime.lastSuccessfulRunAt)
     && Date.now() - new Date(outboxRuntime.lastSuccessfulRunAt!).getTime() < queueEnv.DEPLOYMENT_OUTBOX_PUBLISH_INTERVAL_MS * 3;
-  const executionCapabilitiesAvailable = deploymentWorkers.some(({ available, draining, capabilities }) =>
+  const executionCapabilitiesAvailable = publicRepository ? publicGitWorkerAvailable : deploymentWorkers.some(({ available, draining, capabilities }) =>
     available && !draining && capabilities.deploymentQueue && capabilities.sourceRetrieval
     && capabilities.workspaceStorage && capabilities.dockerBuild && capabilities.containerRuntime,
   );
@@ -273,7 +289,7 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
 
   const workspaceStorageAvailable = deploymentWorker.capabilities.workspaceStorage;
 
-  const sourceRetrievalAvailable = deploymentWorker.capabilities.sourceRetrieval;
+  const sourceRetrievalAvailable = publicRepository ? publicGitWorkerAvailable : deploymentWorker.capabilities.sourceRetrieval;
   const dockerBuildAvailable = deploymentWorker.capabilities.dockerBuild;
   const containerExecutionAvailable = deploymentWorker.capabilities.containerExecution;
   const containerRuntimeAvailable = deploymentWorker.capabilities.containerRuntime;
@@ -293,7 +309,7 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
   // execution (all three capabilities); trusted-allowlist
   // repositories require either the trusted-remote grade
   // or a worker still running the local Docker path.
-  const executionPathEligible = trustedLocalEligible
+  const executionPathEligible = publicRepository ? publicGitAllowed === true && publicGitWorkerAvailable : trustedLocalEligible
     ? trustedIsolatedEligible || !isolatedExecutionConfigured
     : isolatedExecutionEligible;
 
@@ -309,6 +325,7 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
 
   return {
     postgres: { available: database.healthy },
+    ...(publicGitAllowed === undefined ? {} : { publicGitDeploymentAllowed: publicGitAllowed }),
     redis: { available: redis.healthy },
     deploymentQueue: { available: queueAvailable },
     outboxPublisher: {

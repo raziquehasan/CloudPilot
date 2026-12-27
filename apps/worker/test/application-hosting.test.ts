@@ -341,3 +341,23 @@ test("hostingProjectEligible gates API status and publication consistently", () 
   assert.equal(hostingProjectEligible(pilot, project()), false);
   assert.equal(hostingProjectEligible(pilot, project({ approved: true })), true);
 });
+
+test("public HTTPS routing requires explicit project and repository approval on an isolated runtime", () => {
+  const config = readHostingConfig({ ...env, WORKLOAD_MULTI_TENANT_ENABLED: "true",
+    WORKLOAD_APPROVED_PROJECTS: `${mtProjectId}:tenant/app:4242`, PUBLIC_GIT_TRUSTED_EXECUTION_ENABLED: "true",
+  })!;
+  const runtime = fakeRuntime({ installationStatus: null });
+  const repo = runtime.deployment.project.repository!;
+  repo.sourceType = "PUBLIC_GIT";
+  repo.isArchived = false;
+  const project = { id: runtime.projectId, repository: repo };
+  assert.equal(hostingProjectEligible(config, project), true);
+  assert.equal(approvedHostingRuntime(config, runtime), true);
+  assert.equal(approvedHostingRuntime({ ...config, publicGitTrustedExecutionEnabled: false }, runtime), false);
+  assert.equal(approvedHostingRuntime({ ...config, approvals: new Map() }, runtime), false);
+  assert.equal(approvedHostingRuntime(config, { ...runtime, hostBindingAddress: "127.0.0.1" }), false);
+  assert.equal(approvedHostingRuntime(config, { ...runtime, hostBindingAddress: "10.99.99.999" }), false);
+  repo.externalId = "4243";
+  assert.equal(hostingProjectEligible(config, project), false);
+  assert.equal(approvedHostingRuntime(config, runtime), false);
+});

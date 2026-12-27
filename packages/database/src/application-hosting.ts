@@ -30,6 +30,7 @@ export interface HostingConfig {
    * publish; static approvals remain honored.
    */
   multiTenant: boolean;
+  publicGitTrustedExecutionEnabled?: boolean;
 }
 
 export function isPublicEdgeIPv4(value: string): boolean {
@@ -86,7 +87,9 @@ export function readHostingConfig(env: NodeJS.ProcessEnv): HostingConfig | null 
   if ((!multiTenant && !approvals.size) || approvals.size > 16) {
     throw new Error("The owner pilot requires one to sixteen approved projects");
   }
-  return { domain, edgeIp, autoPublishSince, healthPath, healthStatus, approvals, multiTenant };
+  return { domain, edgeIp, autoPublishSince, healthPath, healthStatus, approvals, multiTenant,
+    ...(env.PUBLIC_GIT_TRUSTED_EXECUTION_ENABLED === "true" ? { publicGitTrustedExecutionEnabled: true } : {}),
+  };
 }
 
 export function hostingHostname(domain: string, slug: string, projectId: string, deploymentId?: string): string {
@@ -116,7 +119,7 @@ export const hostingRuntimeInclude = {
           slug: true,
           repository: {
             select: {
-              provider: true, fullName: true, externalId: true,
+              provider: true, fullName: true, externalId: true, sourceType: true, isArchived: true,
               installation: { select: { status: true } },
             },
           },
@@ -179,7 +182,7 @@ export function hostingRuntimeSnapshotWhere(runtime: HostingRuntime, now = new D
  * qualify; anything else fails closed.
  */
 export function isIsolatedExecutionBindHost(address: string | null | undefined): boolean {
-  if (typeof address !== "string") return false;
+  if (typeof address !== "string" || !isIPv4(address)) return false;
   const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u.exec(address);
   if (!match) return false;
   const [a, b] = [Number(match[1]), Number(match[2])];
@@ -223,6 +226,9 @@ function multiTenantHostingRuntime(config: HostingConfig, runtime: HostingRuntim
 export function approvedHostingRuntime(config: HostingConfig, runtime: HostingRuntime): boolean {
   const approval = config.approvals.get(runtime.projectId);
   const { project, sourcePreparation, commitSha } = runtime.deployment;
+  if (project.repository?.sourceType === "PUBLIC_GIT" &&
+      (!hostingProjectEligible(config, { id: runtime.projectId, repository: project.repository }) ||
+       !isIsolatedExecutionBindHost(runtime.hostBindingAddress))) return false;
   if (approval) {
     return project.repository?.provider.toLowerCase() === "github" &&
       project.repository.fullName?.toLowerCase() === approval.repository && project.repository.externalId === approval.repositoryId &&
@@ -252,9 +258,19 @@ export function hostingProjectEligible(
       provider: string;
       fullName: string | null;
       installation: { status: string } | null;
+      sourceType?: string;
+      externalId?: string;
+      isArchived?: boolean;
     } | null;
   },
 ): boolean {
+  const source = project.repository;
+  if (source?.sourceType === "PUBLIC_GIT") {
+    const approval = config.approvals.get(project.id);
+    return config.publicGitTrustedExecutionEnabled === true && !!approval &&
+      source.provider.toLowerCase() === "github" && source.installation === null && source.isArchived === false &&
+      source.fullName?.toLowerCase() === approval.repository && source.externalId === approval.repositoryId;
+  }
   if (config.approvals.has(project.id)) return true;
   if (!config.multiTenant) return false;
   return project.repository?.provider.toLowerCase() === "github" &&

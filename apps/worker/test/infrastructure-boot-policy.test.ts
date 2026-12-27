@@ -3,6 +3,47 @@ import test from "node:test";
 import { interruptedByInfrastructure } from "../src/runtime/infrastructure-boot-policy.js";
 import { reconcileRuntimeState, type RuntimeCandidate, type ReconciliationStore } from "../src/runtime/runtime-reconciliation.js";
 import type { ContainerInspection, InfrastructureBootEvidence } from "../src/runtime/runtime-executor.js";
+import type { Prisma } from "@cloudpilot/database";
+
+test("boot eligibility applies the public source gate without changing GitHub App evidence requirements", async () => {
+  process.env.DATABASE_URL ??= "postgresql://fixture:fixture@127.0.0.1:1/fixture";
+  process.env.REDIS_URL ??= "redis://127.0.0.1:1";
+  const trustedFixture = process.env.CLOUDPILOT_PUBLIC_GIT_TEST_EXECUTION === "true";
+  if (trustedFixture) Object.assign(process.env, {
+    PUBLIC_GIT_TRUSTED_EXECUTION_ENABLED: "true", ISOLATED_TRUSTED_EXECUTION_ENABLED: "true",
+    BUILD_EXECUTOR: "isolated", RUNTIME_EXECUTOR: "isolated", BUILD_TRUSTED_REPOSITORIES: "fixture/demo",
+    PUBLIC_GIT_TRUSTED_REPOSITORY_IDS: "551", ISOLATED_BACKEND_ID: "fixture-backend",
+    ISOLATED_BUILD_BACKEND_URL: "http://127.0.0.1:1", ISOLATED_RUNTIME_BACKEND_URL: "http://127.0.0.1:1",
+    ISOLATED_BUILD_BACKEND_TOKEN: "fixture-build-token", ISOLATED_RUNTIME_BACKEND_TOKEN: "fixture-runtime-token",
+    ISOLATED_RUNTIME_HOST: "10.1.2.3",
+  });
+  const { bootRuntimeEligible } = await import("../src/runtime/infrastructure-boot-store.js");
+  const commitSha = "a".repeat(40);
+  const repository = { provider: "GITHUB", fullName: "fixture/demo", isArchived: false,
+    sourceType: "GITHUB_APP", externalId: "551", installation: { status: "ACTIVE" } as { status: string } | null };
+  const record = {
+    desiredState: "RUNNING", containerId: "container", imageId: "image", networkName: "network",
+    containerPort: 4000, hostPort: 32000, build: { status: "SUCCEEDED", resolvedCommitSha: commitSha, imageId: "image" },
+    deployment: { status: "RUNNING", commitSha, environment: "DEVELOPMENT", createdAt: new Date(),
+      project: { repository }, sourcePreparation: { status: "READY", repositoryFullName: repository.fullName, resolvedCommitSha: commitSha } },
+  };
+  const tx = {
+    deploymentRuntimeInstance: { findFirst: async ({ include }: { include?: unknown }) => include ? record : null },
+    runtimeLifecycleIntent: { findFirst: async () => null }, deployment: { findFirst: async () => null },
+  } as unknown as Prisma.TransactionClient;
+  const scope = { workspaceId: "workspace", projectId: "project", deploymentId: "deployment", runtimeInstanceId: "runtime" };
+  assert.ok(await bootRuntimeEligible(tx, scope));
+  repository.sourceType = "PUBLIC_GIT";
+  repository.installation = null;
+  assert.equal(Boolean(await bootRuntimeEligible(tx, scope)), trustedFixture);
+  repository.externalId = "552";
+  assert.equal(await bootRuntimeEligible(tx, scope), null);
+  repository.sourceType = "GITHUB_APP";
+  assert.equal(await bootRuntimeEligible(tx, scope), null);
+  repository.installation = { status: "ACTIVE" };
+  record.desiredState = "STOPPED";
+  assert.equal(await bootRuntimeEligible(tx, scope), null);
+});
 
 const source = "2026-12-18T10:00:00.123456789Z";
 const generation = "old-host:daemon";

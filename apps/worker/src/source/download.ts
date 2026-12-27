@@ -76,9 +76,7 @@ const SHA_PATTERN =
 // Public contracts
 // ==================================================
 
-export interface DownloadOptions {
-  token: string;
-
+interface ArchiveDownloadOptions {
   owner: string;
 
   repo: string;
@@ -99,6 +97,10 @@ export interface DownloadOptions {
 
   sleep?: (ms: number) => Promise<void>;
 }
+
+export type DownloadOptions = ArchiveDownloadOptions & (
+  { token: string; publicSource?: never } | { publicSource: true; token?: never }
+);
 
 export interface DownloadResult {
   downloadedBytes: number;
@@ -180,13 +182,13 @@ function validateOptions(
     options.sha,
   );
 
-  if (
+  if (!options.publicSource && (
     typeof options.token !== "string" ||
     options.token.length === 0 ||
     /[\s\u0000-\u001f\u007f]/u.test(
       options.token,
     )
-  ) {
+  )) {
     throw new SourcePreparationError(
       "INSTALLATION_UNAVAILABLE",
       "Invalid GitHub installation token.",
@@ -764,9 +766,7 @@ async function downloadOnce(
       // even when redirected back to api.github.com.
 
       if (
-        redirects === 0 &&
-        currentUrl.origin ===
-          "https://api.github.com"
+        !options.publicSource && redirects === 0 && currentUrl.origin === "https://api.github.com"
       ) {
         headers.Authorization =
           `Bearer ${options.token}`;
@@ -833,11 +833,15 @@ async function downloadOnce(
           );
         }
 
-        currentUrl = isApprovedTarget(
-          location,
-          currentUrl.toString(),
-        );
-
+        currentUrl = isApprovedTarget(location, currentUrl.toString());
+        if (options.publicSource) {
+          const expected = `/${options.owner}/${options.repo}`.toLowerCase();
+          const path = currentUrl.pathname.toLowerCase();
+          if (redirects !== 0 || currentUrl.origin !== "https://codeload.github.com" || currentUrl.search ||
+              ![`${expected}/legacy.tar.gz/${options.sha}`, `${expected}/tar.gz/${options.sha}`].includes(path)) {
+            throw new SourcePreparationError("UNSAFE_ARCHIVE", "Public archive redirect does not match the approved repository and commit.");
+          }
+        }
         redirects++;
 
         continue;

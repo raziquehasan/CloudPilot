@@ -31,6 +31,7 @@ import {
 import {
   extractTarGzSafely,
 } from "../src/source/extract.ts";
+import { prepareSource } from "../src/source/prepare.ts";
 
 // --------------------------------------------------
 // Shared test configuration
@@ -50,6 +51,72 @@ const downloadDefaults = {
   maxRetries: 0,
   sleep: async () => undefined,
 };
+
+test("public checkout uses anonymous immutable GitHub archives and allows only the matching codeload redirect", async () => {
+  await withTempDir("cp-public-source-", async (root) => {
+    const destinationPath = join(root, "archive.tar.gz");
+    const validUrl = `https://codeload.github.com/o/r/legacy.tar.gz/${sha}`;
+    const makeDownload = (location: string) => {
+      const calls: string[] = [];
+      const fetchImpl: typeof fetch = async (input, init) => {
+        calls.push(String(input));
+        assert.equal(new Headers(init?.headers).has("Authorization"), false);
+        assert.equal(init?.redirect, "manual");
+        return calls.length === 1
+          ? new Response(null, { status: 302, headers: { location } })
+          : response(Buffer.from("fixture archive"));
+      };
+      const { token: _token, ...defaults } = downloadDefaults;
+      return { calls, download: downloadGitHubArchive({ ...defaults, publicSource: true, destinationPath, fetchImpl }) };
+    };
+    for (const target of [
+      `https://codeload.github.com/other/r/legacy.tar.gz/${sha}`,
+      `https://codeload.github.com/o/r/legacy.tar.gz/${"b".repeat(40)}`,
+      `https://codeload.github.com/o/r/legacy.tar.gz/${sha}?unapproved=1`,
+      `https://codeload.github.com.example.invalid/o/r/legacy.tar.gz/${sha}`,
+    ]) {
+      const { calls, download } = makeDownload(target);
+      await assert.rejects(download, expectSourceFailure("UNSAFE_ARCHIVE"));
+      assert.equal(calls.length, 1);
+    }
+    const { calls, download } = makeDownload(validUrl);
+    await download;
+    assert.deepEqual(calls, [`https://api.github.com/repos/o/r/tarball/${sha}`, validUrl]);
+    assert.equal(await readFile(destinationPath, "utf8"), "fixture archive");
+  });
+});
+
+test("public checkout revalidates the repository around retrieval and hands the pinned workspace to the build stage", async () => {
+  await withTempDir("cp-public-checkout-", async (root) => {
+    const workspace = new WorkspaceManager({ root, ttlSeconds: 3600, minFreeBytes: 0 });
+    const deploymentId = "11111111-1111-4111-8111-111111111111";
+    const archive = gzipSync(buildLargeTar(Buffer.from("source fixture")));
+    const sequence: string[] = [];
+    const source = await prepareSource({
+      deploymentId, repositoryFullName: "o/r", requestedBranch: "main", resolvedCommitSha: sha, workspace,
+      verifyPublicSource: async () => { sequence.push("identity"); },
+      limits: { maxArchiveBytes: 1024, maxExtractedBytes: 1024, maxFileBytes: 1024, maxFileCount: 10,
+        timeoutMs: 5_000, maxRetries: 0 },
+      signal: new AbortController().signal,
+      shouldCancel: () => false,
+      fetchImpl: async (input, init) => {
+        assert.equal(String(input), `https://api.github.com/repos/o/r/tarball/${sha}`);
+        assert.equal(new Headers(init?.headers).has("authorization"), false);
+        sequence.push("archive");
+        return response(archive);
+      },
+    });
+    try {
+      assert.deepEqual(sequence, ["identity", "archive", "identity"]);
+      assert.equal(await readFile(join(source.sourceDir, "big.bin"), "utf8"), "source fixture");
+      const metadata = await workspace.readMetadata(deploymentId, source.attemptId);
+      assert.equal(metadata?.status, "READY");
+      assert.equal(metadata?.resolvedCommitSha, sha);
+    } finally {
+      workspace.release(source.attemptId);
+    }
+  });
+});
 
 // --------------------------------------------------
 // Test helpers

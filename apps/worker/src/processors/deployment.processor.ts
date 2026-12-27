@@ -25,6 +25,7 @@ import { workerLogger } from "../config/logger.js";
 import { WorkerGitHubAuth } from "../source/github-auth.js";
 import { WorkspaceManager } from "../source/workspace.js";
 import { prepareSource } from "../source/prepare.js";
+import { verifyWorkerPublicGitSource } from "../authorization/public-git-authorization.js";
 
 // ==================================================
 // Constants
@@ -1480,7 +1481,9 @@ export async function processDeploymentJob(
               repository: {
                 select: {
                   fullName: true,
-
+                  externalId: true,
+                  sourceType: true,
+                  isArchived: true,
                   installation: {
                     select: {
                       installationId: true,
@@ -1530,30 +1533,14 @@ export async function processDeploymentJob(
       resolvedCommitSha: commitSha,
     };
 
-    if (!repository.installation) {
-      throw new SourcePreparationError(
-        "INSTALLATION_UNAVAILABLE",
-
-        "Repository installation is unavailable.",
-      );
+    const publicSource = repository.sourceType === "PUBLIC_GIT";
+    const installation = repository.installation;
+    const auth = options.auth;
+    if (publicSource && installation) {
+      throw new SourcePreparationError("REPOSITORY_ACCESS_DENIED", "The public repository authorization is invalid.");
     }
-
-    if (
-      repository.installation.status !== "ACTIVE"
-    ) {
-      throw new SourcePreparationError(
-        "INSTALLATION_UNAVAILABLE",
-
-        "Repository installation is not active.",
-      );
-    }
-
-    if (!options.auth) {
-      throw new SourcePreparationError(
-        "INSTALLATION_UNAVAILABLE",
-
-        "Source retrieval is not configured.",
-      );
+    if (!publicSource && (!installation || installation.status !== "ACTIVE" || !auth)) {
+      throw new SourcePreparationError("INSTALLATION_UNAVAILABLE", "An active GitHub App installation is required to retrieve this source.");
     }
 
     if (monitor.signal.aborted) {
@@ -1595,10 +1582,11 @@ export async function processDeploymentJob(
       resolvedCommitSha:
         identity.resolvedCommitSha,
 
-      installationId:
-        repository.installation.installationId,
-
-      auth: options.auth,
+      ...(publicSource
+        ? { verifyPublicSource: () => verifyWorkerPublicGitSource(repository, {
+          signal: monitor.signal, ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        }) }
+        : { installationId: installation!.installationId, auth: auth! }),
 
       workspace: options.workspace,
 

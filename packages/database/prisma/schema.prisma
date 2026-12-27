@@ -283,11 +283,19 @@ model Project {
   @@map("projects")
 }
 
+enum RepositorySourceType {
+  GITHUB_APP
+  PUBLIC_GIT
+}
+
 model Repository {
   id                      String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   workspaceId             String              @db.Uuid
   projectId               String              @unique @db.Uuid
   provider                String
+  sourceType              RepositorySourceType @default(GITHUB_APP)
+  canonicalUrl            String?
+  importedCommitSha       String?             @db.VarChar(40)
   externalId              String
   installationId          String?             @db.Uuid
   installationWorkspaceId String?             @db.Uuid

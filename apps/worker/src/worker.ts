@@ -1,3 +1,5 @@
+import { publicGitWorkerConfigured } from "./authorization/public-git-authorization.js";
+
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -1390,8 +1392,10 @@ async function publishHeartbeat(
             isDeploymentWorker,
 
           sourceRetrieval:
-            isDeploymentWorker &&
-            sourceRetrievalConfigured,
+            isDeploymentWorker && sourceRetrievalConfigured,
+          ...(isDeploymentWorker && publicGitWorkerConfigured() && workspaceStorageAvailable &&
+            isBuildAvailable() && isRuntimeAvailable() && (isolatedBuild || isolatedTrustedBuild) &&
+            (isolatedRuntime || isolatedTrustedRuntime) ? { publicGitSource: true } : {}),
 
           workspaceStorage:
             isDeploymentWorker &&
