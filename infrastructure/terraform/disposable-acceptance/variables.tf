@@ -1,0 +1,59 @@
+variable "aws_profile" {
+  description = "AWS CLI profile with permission to create disposable acceptance resources. Must NOT be the production deploy profile."
+  type        = string
+  default     = "default"
+}
+
+variable "run_id" {
+  description = "Short unique acceptance run identifier (lowercase alnum + dash, <=16 chars). Used in names and tags."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9-]{0,15}$", var.run_id))
+    error_message = "run_id must be 1-16 chars of lowercase alnum/dash."
+  }
+}
+
+variable "expires_at" {
+  description = "RFC3339 UTC timestamp after which the scheduled cleanup Lambda terminates every tagged disposable resource. Compute at provisioning time, e.g. date -u -d '+24 hours' +%FT%TZ."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$", var.expires_at))
+    error_message = "expires_at must be RFC3339 UTC (YYYY-MM-DDTHH:MM:SSZ)."
+  }
+}
+
+variable "admin_ipv4_cidr" {
+  description = "Trusted administrator public IPv4 /32 allowed to reach SSH/HTTP/S for evidence collection."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[0-9]{1,3}(\\.[0-9]{1,3}){3}/32$", var.admin_ipv4_cidr))
+    error_message = "admin_ipv4_cidr must be a single IPv4 /32."
+  }
+}
+
+variable "control_instance_type" {
+  description = "Control-plane host type (API/web/worker/nginx + postgres/redis containers)."
+  type        = string
+  default     = "t3.medium"
+}
+
+variable "exec_instance_type" {
+  description = "Execution host type (isolated backend + buildkit + gVisor). t3.large preferred over c7i.large: 8 GiB RAM vs 4 GiB at lower ap-southeast-2 price."
+  type        = string
+  default     = "t3.large"
+}
+
+variable "enable_scheduled_cleanup" {
+  description = "Create the EventBridge + Lambda expiry enforcer. Strongly recommended; disable only for debugging."
+  type        = bool
+  default     = true
+}
+
+variable "ssh_public_key" {
+  description = "Optional SSH public key for break-glass access. Primary access is SSM Session Manager (no SSH ingress by default)."
+  type        = string
+  default     = ""
+}
