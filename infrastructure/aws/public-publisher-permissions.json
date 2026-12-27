@@ -9,7 +9,8 @@
         "arn:aws:s3:::cloudpilot-prod-static-assets/assets/*/_next/static/*",
         "arn:aws:s3:::cloudpilot-prod-build-artifacts/candidates/*/landing.tar.gz",
         "arn:aws:s3:::cloudpilot-prod-build-artifacts/candidates/*/candidate.tar.gz",
-        "arn:aws:s3:::cloudpilot-prod-build-artifacts/candidates/*/publication.json"
+        "arn:aws:s3:::cloudpilot-prod-build-artifacts/candidates/*/publication.json",
+        "arn:aws:s3:::cloudpilot-prod-build-artifacts/candidates/*/console-assets-publication.json"
       ],
       "Condition": {
         "Bool": { "aws:SecureTransport": "true" },
