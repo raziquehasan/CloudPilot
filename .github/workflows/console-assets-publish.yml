@@ -1,0 +1,117 @@
+name: Console CDN asset publication
+
+# Republishes the versioned console static assets for an already-signed
+# release candidate after main has advanced. The release ID and release
+# commit are supplied explicitly; the job checks out the exact release
+# commit, rebuilds the console with that release ID, and fails closed
+# unless the regenerated manifest's canonical digest matches the
+# operator-supplied digest of the signed manifest. No byte is uploaded
+# on mismatch.
+#
+# Provenance: actions/checkout pins the worktree to inputs.release_commit
+# (the commit embedded in the signed release ID). The publisher script is
+# taken from the dispatched ref (main) so it carries the post-merge
+# oidc_credentials change that accepts the checked-out HEAD as commit
+# proof when GITHUB_SHA has advanced past the release commit. OIDC
+# environment restrictions, the CloudPilotPublicPublisher role, and
+# immutable PutObject (s3:if-none-match) constraints are unchanged.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_commit:
+        description: Signed release commit (40-hex, prefix of release_id)
+        required: true
+        type: string
+      release_id:
+        description: Exact signed release ID (<commit>-<run>-<attempt>)
+        required: true
+        type: string
+      expected_manifest_sha256:
+        description: >-
+          Canonical SHA-256 of the signed console-assets.json manifest
+          content (sha256 of json.dumps(manifest, sort_keys=True))
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: >-
+      vars.CLOUDPILOT_PUBLISH_PERMISSIONS_VERIFIED == 'true' &&
+      github.repository == 'raziquehasan/CloudPilot' &&
+      github.ref == 'refs/heads/main' && github.ref_protected
+    environment: cloudpilot-production-publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: cloudpilot-production-publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RELEASE_COMMIT: ${{ inputs.release_commit }}
+      RELEASE_ID: ${{ inputs.release_id }}
+      EXPECTED_MANIFEST_SHA256: ${{ inputs.expected_manifest_sha256 }}
+      S3_OWNER_ACCOUNT: ${{ vars.CLOUDPILOT_S3_OWNER_ACCOUNT }}
+      PUBLISH_PERMISSIONS_VERIFIED: ${{ vars.CLOUDPILOT_PUBLISH_PERMISSIONS_VERIFIED }}
+      PUBLISH_ROLE_ARN: ${{ vars.CLOUDPILOT_AWS_ROLE_ARN }}
+      NEXT_PUBLIC_EDGE: 'true'
+      NEXT_PUBLIC_API_URL: https://getcloudpilot.in
+      NEXT_TELEMETRY_DISABLED: '1'
+      DATABASE_URL: postgresql://fixture:fixture@127.0.0.1:1/cloudpilot_build
+      AWS_EC2_METADATA_DISABLED: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release_commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Extract publisher script from dispatched ref
+        run: |
+          git show origin/main:infrastructure/aws/console-assets-release.py \
+            > /tmp/console-assets-release.py
+      - name: Validate publication inputs
+        run: |
+          [[ "$RELEASE_COMMIT" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$RELEASE_ID" =~ ^[a-f0-9]{40}-[1-9][0-9]*-[1-9][0-9]*$ ]]
+          [[ "$RELEASE_ID" == "$RELEASE_COMMIT"-* ]]
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_COMMIT" ]]
+          [[ "$EXPECTED_MANIFEST_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          test "$PUBLISH_ROLE_ARN" = "arn:aws:iam::$S3_OWNER_ACCOUNT:role/CloudPilotPublicPublisher"
+      - name: Build the exact pinned console
+        run: |
+          npm ci
+          CLOUDPILOT_RELEASE_ID="$RELEASE_ID" npm run build
+      - name: Verify manifest provenance before publishing
+        run: |
+          python3 -B /tmp/console-assets-release.py manifest \
+            "$RELEASE_ID" apps/web/.next > console-assets.json
+          actual="$(python3 - <<'PY'
+          import hashlib, json, sys
+          manifest = json.load(open("console-assets.json"))
+          print(hashlib.sha256(
+              json.dumps(manifest, sort_keys=True).encode()).hexdigest())
+          PY
+          )"
+          if [[ "$actual" != "$EXPECTED_MANIFEST_SHA256" ]]; then
+            echo "Manifest canonical digest $actual does not match signed $EXPECTED_MANIFEST_SHA256" >&2
+            exit 1
+          fi
+      - name: Publish immutable console assets
+        run: |
+          python3 -B /tmp/console-assets-release.py publish \
+            "$RELEASE_ID" apps/web/.next \
+            --account "$S3_OWNER_ACCOUNT" \
+            --role "$PUBLISH_ROLE_ARN"
+      - name: Verify every asset through CloudFront
+        run: |
+          python3 -B /tmp/console-assets-release.py verify-live \
+            "$RELEASE_ID" console-assets.json
