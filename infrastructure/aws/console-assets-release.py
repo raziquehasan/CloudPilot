@@ -31,7 +31,7 @@ OIDC exchange or an explicitly approved operator profile.
 """
 import argparse
 import base64
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
@@ -40,6 +40,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -58,6 +59,9 @@ MIME_TYPES = {
 MANIFEST_NAME = "console-assets.json"
 MARKER_NAME = "console-assets-publication.json"
 MIN_ASSETS = 50  # a real console build has hundreds; refuse near-empty trees
+AWS_CALL_TIMEOUT = 120  # seconds per aws CLI invocation
+PUT_ATTEMPTS = 3  # bounded retries for transient S3 failures
+PUT_BACKOFF_SECONDS = (1, 3)
 
 
 def require(condition, message):
@@ -71,7 +75,24 @@ def digest(path):
 
 
 def command(*args, **options):
-    return subprocess.check_output(args, text=True, **options).strip()
+    # Capture stderr so callers can classify S3 errors (404 vs 403 vs
+    # 412 vs throttling) instead of leaking CLI noise into logs, and
+    # bound every AWS call so a hung request cannot stall publication.
+    options.setdefault("stderr", subprocess.PIPE)
+    options.setdefault("timeout", AWS_CALL_TIMEOUT)
+    try:
+        return subprocess.check_output(args, text=True, **options).strip()
+    except subprocess.TimeoutExpired as exc:
+        raise subprocess.CalledProcessError(
+            124, args, stderr="aws cli timeout") from exc
+
+
+def error_text(exc):
+    """Best-effort stderr text from a failed aws CLI call."""
+    text = getattr(exc, "stderr", None) or ""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    return text
 
 
 def release_commit(release):
@@ -151,9 +172,14 @@ def put_object(path, bucket, key, hex_digest, content_type, cache,
             f"S3 did not confirm checksum for {key}")
 
 
-def object_checksum(bucket, key, account, credentials):
-    """Return the stored SHA-256 (base64) for an existing object, or
-    None when the object does not exist."""
+def object_state(bucket, key, account, credentials):
+    """Classify an object's publication state.
+
+    Returns ``("present", checksum_b64)`` when the object exists —
+    ``checksum_b64`` may be None if S3 holds no SHA-256 — or
+    ``("absent", None)`` on a definitive 404/NoSuchKey. Every other
+    failure (AccessDenied, throttling, timeout, network) raises so
+    publication fails closed rather than guessing."""
     try:
         value = command(
             "aws", "s3api", "head-object", "--region", REGION,
@@ -161,41 +187,108 @@ def object_checksum(bucket, key, account, credentials):
             "--bucket", bucket, "--key", key,
             "--checksum-mode", "ENABLED",
             "--query", "ChecksumSHA256", "--output", "text",
-            env=credentials).strip()
-    except (subprocess.CalledProcessError, OSError):
-        return None
-    return value if value and value != "None" else None
+            env=credentials)
+    except subprocess.CalledProcessError as exc:
+        text = error_text(exc)
+        if ("404" in text or "NotFound" in text or "NoSuchKey" in text
+                or "Not Found" in text):
+            return "absent", None
+        raise
+    value = (value or "").strip()
+    return "present", (None if value in ("", "None") else value)
 
 
-def put_object_idempotent(path, bucket, key, hex_digest, content_type,
-                          cache, account, credentials):
-    """Immutable put that tolerates an already-published identical
-    object. A retry after a partial publication must not fail on the
-    first existing asset nor overwrite anything: when the conditional
-    put is rejected, the stored object is re-verified byte-for-byte
-    via its SHA-256 checksum before being treated as published."""
+def is_precondition_failed(exc):
+    text = error_text(exc)
+    return "PreconditionFailed" in text or "412" in text
+
+
+def is_transient(exc):
+    text = error_text(exc)
+    return any(token in text for token in (
+        "Throttl", "SlowDown", "RequestTimeout", "InternalError",
+        "ServiceUnavailable", "RequestLimitExceeded", "Timeout",
+        "500", "502", "503", "504"))
+
+
+def publish_object(path, bucket, key, hex_digest, content_type, cache,
+                   account, credentials):
+    """Publish one object immutably, head-first.
+
+    - Object present with matching SHA-256: skip the PUT entirely
+      (common retry case — one API call instead of two).
+    - Object present with any other content: fail closed.
+    - Object absent: conditional PUT (``--if-none-match *``). A 412
+      means a concurrent publisher won the race — re-read and verify
+      the stored checksum before accepting.
+    - Transient failures (throttling/5xx/timeout) retry with bounded
+      backoff; permission and checksum failures never retry.
+
+    Returns ``"uploaded"`` or ``"verified"`` (already published)."""
     expected = base64.b64encode(bytes.fromhex(hex_digest)).decode("ascii")
-    try:
-        put_object(path, bucket, key, hex_digest, content_type, cache,
-                   account, credentials)
-        return
-    except subprocess.CalledProcessError:
-        pass
-    require(object_checksum(bucket, key, account, credentials) == expected,
-            f"Existing object checksum mismatch or object missing for {key}")
+    for attempt in range(PUT_ATTEMPTS):
+        state, stored = object_state(bucket, key, account, credentials)
+        if state == "present":
+            require(stored == expected,
+                    f"Existing object checksum mismatch for {key}")
+            return "verified"
+        try:
+            put_object(path, bucket, key, hex_digest, content_type,
+                       cache, account, credentials)
+            return "uploaded"
+        except subprocess.CalledProcessError as exc:
+            if is_precondition_failed(exc):
+                # Lost a create race: the winner's bytes must match.
+                state, stored = object_state(bucket, key, account,
+                                             credentials)
+                require(state == "present" and stored == expected,
+                        f"Object appeared during publish with "
+                        f"unexpected content: {key}")
+                return "verified"
+            if is_transient(exc) and attempt + 1 < PUT_ATTEMPTS:
+                time.sleep(PUT_BACKOFF_SECONDS[
+                    min(attempt, len(PUT_BACKOFF_SECONDS) - 1)])
+                continue
+            raise ValueError(
+                f"PutObject failed for {key}: "
+                f"{error_text(exc).strip()[:200]}") from exc
+    raise ValueError(f"PutObject retries exhausted for {key}")
 
 
-def upload(build_dir, content, account, credentials):
+def upload(build_dir, content, account, credentials, workers=8):
     release = content["release"]
     static = Path(build_dir) / "static"
+    require(isinstance(workers, int) and 1 <= workers <= 32,
+            "workers must be an integer between 1 and 32")
+    jobs = []
     for item in content["files"]:
         path = static / item["path"]
         key = f"assets/{release}/_next/static/{item['path']}"
         suffix = Path(item["path"]).suffix
-        put_object_idempotent(path, STATIC_BUCKET, key, item["sha256"],
-                              MIME_TYPES[suffix],
-                              "public,max-age=31536000,immutable",
-                              account, credentials)
+        jobs.append((path, STATIC_BUCKET, key, item["sha256"],
+                     MIME_TYPES[suffix],
+                     "public,max-age=31536000,immutable"))
+    total = len(jobs)
+    done = uploaded = verified = 0
+    failures = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(publish_object, *job, account, credentials)
+                   for job in jobs]
+        for future in as_completed(futures):
+            done += 1
+            try:
+                if future.result() == "uploaded":
+                    uploaded += 1
+                else:
+                    verified += 1
+            except Exception as exc:  # noqa: BLE001 - collect all failures
+                failures.append(f"{type(exc).__name__}: {exc}")
+            if done % 25 == 0 or done == total:
+                print(f"assets {done}/{total} "
+                      f"(uploaded={uploaded} verified={verified})")
+    require(not failures,
+            f"Publication failed for {len(failures)}/{total} assets: "
+            + "; ".join(failures[:5]))
     # Private marker: proof that THIS release's full asset set
     # was published. The activation gate requires it.
     marker = {"format": 1, "release": release,
@@ -206,13 +299,15 @@ def upload(build_dir, content, account, credentials):
         json.dump(marker, tmp)
         marker_path = tmp.name
     try:
-        put_object_idempotent(Path(marker_path), PRIVATE_BUCKET,
-                              f"candidates/{release}/{MARKER_NAME}",
-                              digest(Path(marker_path)).hex(),
-                              "application/json", "no-store",
-                              account, credentials)
+        outcome = publish_object(
+            Path(marker_path), PRIVATE_BUCKET,
+            f"candidates/{release}/{MARKER_NAME}",
+            digest(Path(marker_path)).hex(),
+            "application/json", "no-store", account, credentials)
     finally:
         os.unlink(marker_path)
+    print(f"marker {outcome}: {len(content['files'])} assets "
+          f"({uploaded} uploaded, {verified} already verified)")
 
 
 def oidc_credentials(release, account, role):
@@ -274,7 +369,7 @@ def oidc_credentials(release, account, role):
     return creds
 
 
-def publish(build_dir, release, account, role):
+def publish(build_dir, release, account, role, workers=8):
     """CI path: OIDC publisher role, verified bucket owner."""
     content = manifest_for(Path(build_dir), release)
     credentials = oidc_credentials(release, account, role)
@@ -284,13 +379,13 @@ def publish(build_dir, release, account, role):
                          "--output", "text", env=credentials)
         require(actual == account,
                 "Publisher account does not match verified bucket owner")
-        upload(build_dir, content, account, credentials)
+        upload(build_dir, content, account, credentials, workers)
     except (subprocess.CalledProcessError, OSError, ValueError):
         raise SystemExit("Console asset publication failed") from None
     print(f"Published {len(content['files'])} console assets for {release}")
 
 
-def publish_operator(build_dir, release, profile, account):
+def publish_operator(build_dir, release, profile, account, workers=8):
     """Owner-run path with an approved temporary profile."""
     require(bool(profile) and re.fullmatch(r"[0-9]{12}", account or ""),
             "Use an approved temporary profile and the verified bucket owner")
@@ -304,7 +399,7 @@ def publish_operator(build_dir, release, profile, account):
                      "--output", "text", env=credentials)
     require(actual == account,
             "Temporary profile account does not match the verified bucket owner")
-    upload(build_dir, content, account, credentials)
+    upload(build_dir, content, account, credentials, workers)
     print(f"Published {len(content['files'])} console assets for {release}")
 
 
@@ -414,6 +509,8 @@ def main():
     parser.add_argument("--account")
     parser.add_argument("--role")
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--workers", type=int, default=8,
+                        help="bounded publish concurrency (1-32, default 8)")
     args = parser.parse_args()
     release_commit(args.release)
 
@@ -429,10 +526,12 @@ def main():
     elif args.operation == "publish":
         require(args.path and args.account and args.role,
                 "publish requires build dir, --account and --role")
-        publish(args.path, args.release, args.account, args.role)
+        publish(args.path, args.release, args.account, args.role,
+                args.workers)
     elif args.operation == "publish-operator":
         require(args.path, "publish-operator requires build dir")
-        publish_operator(args.path, args.release, args.profile, args.account)
+        publish_operator(args.path, args.release, args.profile,
+                         args.account, args.workers)
     elif args.operation == "verify-live":
         if args.path and args.path.suffix == ".json":
             verify_live(args.release, manifest_path=args.path, limit=args.limit)

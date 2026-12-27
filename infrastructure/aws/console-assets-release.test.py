@@ -293,7 +293,10 @@ class TestUploadIdempotent(unittest.TestCase):
                 key = args[args.index("--key") + 1]
                 if key in stored:
                     return stored[key] + "\n"
-                raise module.subprocess.CalledProcessError(1, args)
+                raise module.subprocess.CalledProcessError(
+                    1, args,
+                    stderr="An error occurred (404) when calling the "
+                           "HeadObject operation: Not Found")
             raise AssertionError(f"unexpected command {args[:3]}")
         return fake
 
@@ -305,6 +308,111 @@ class TestUploadIdempotent(unittest.TestCase):
                     module, "command",
                     self._existing_objects_command(fail_put=True)):
                 module.upload(build, content, "123456789012", {})
+
+    def test_upload_succeeds_when_put_writes_new_objects(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build = make_build(Path(tmp))
+            content = module.manifest_for(build, RELEASE)
+            with mock.patch.object(
+                    module, "command",
+                    self._existing_objects_command(fail_put=False)):
+                module.upload(build, content, "123456789012", {},
+                              workers=4)
+
+    def test_upload_skips_put_when_stored_checksum_matches(self):
+        """Head-first fast path: an already-published object is
+        verified by HeadObject alone — zero PutObject calls."""
+        with tempfile.TemporaryDirectory() as tmp:
+            build = make_build(Path(tmp))
+            content = module.manifest_for(build, RELEASE)
+            static = build / "static"
+            stored = {}
+            for item in content["files"]:
+                body = (static / item["path"]).read_bytes()
+                stored[f"assets/{RELEASE}/_next/static/{item['path']}"] = \
+                    module.base64.b64encode(
+                        hashlib.sha256(body).digest()).decode("ascii")
+            puts = []
+
+            def fake(*args, **kwargs):
+                if "put-object" in args:
+                    puts.append(args)
+                    key = args[args.index("--key") + 1]
+                    body = Path(args[args.index("--body") + 1])
+                    stored[key] = module.base64.b64encode(
+                        hashlib.sha256(body.read_bytes()).digest()
+                    ).decode("ascii")
+                    expected = args[args.index("--checksum-sha256") + 1]
+                    return json.dumps({"ChecksumSHA256": expected})
+                if "head-object" in args:
+                    key = args[args.index("--key") + 1]
+                    if key in stored:
+                        return stored[key] + "\n"
+                    raise module.subprocess.CalledProcessError(
+                        1, args, stderr="404 Not Found")
+                raise AssertionError(f"unexpected command {args[:3]}")
+
+            with mock.patch.object(module, "command", fake):
+                module.upload(build, content, "123456789012", {},
+                              workers=4)
+            # Only the private marker was PUT; every static asset
+            # was verified by HeadObject without a write attempt.
+            self.assertEqual(len(puts), 1)
+            self.assertTrue(any(module.MARKER_NAME in arg
+                                for arg in puts[0]))
+
+    def test_upload_fails_on_head_permission_denied(self):
+        """A HeadObject AccessDenied must fail closed — never fall
+        through to an unverified PUT."""
+        with tempfile.TemporaryDirectory() as tmp:
+            build = make_build(Path(tmp))
+            content = module.manifest_for(build, RELEASE)
+
+            def denied(*args, **kwargs):
+                raise module.subprocess.CalledProcessError(
+                    1, args,
+                    stderr="An error occurred (AccessDenied) when "
+                           "calling the HeadObject operation")
+
+            with mock.patch.object(module, "command", denied):
+                with self.assertRaises(ValueError):
+                    module.upload(build, content, "123456789012", {})
+
+    def test_upload_retries_transient_put_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build = make_build(Path(tmp))
+            content = module.manifest_for(build, RELEASE)
+            attempts = {"count": 0}
+
+            def flaky(*args, **kwargs):
+                if "put-object" in args:
+                    attempts["count"] += 1
+                    if attempts["count"] == 1:
+                        raise module.subprocess.CalledProcessError(
+                            1, args, stderr="SlowDown: reduce rate")
+                    expected = args[args.index("--checksum-sha256") + 1]
+                    return json.dumps({"ChecksumSHA256": expected})
+                if "head-object" in args:
+                    raise module.subprocess.CalledProcessError(
+                        1, args, stderr="404 Not Found")
+                raise AssertionError(f"unexpected command {args[:3]}")
+
+            with mock.patch.object(module, "command", flaky), \
+                    mock.patch.object(module.time, "sleep"):
+                module.upload(build, content, "123456789012", {},
+                              workers=1)
+            self.assertGreater(attempts["count"], 60)
+
+    def test_upload_rejects_invalid_worker_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build = make_build(Path(tmp))
+            content = module.manifest_for(build, RELEASE)
+            with self.assertRaises(ValueError):
+                module.upload(build, content, "123456789012", {},
+                              workers=0)
+            with self.assertRaises(ValueError):
+                module.upload(build, content, "123456789012", {},
+                              workers=33)
 
     def test_upload_fails_on_existing_object_checksum_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
