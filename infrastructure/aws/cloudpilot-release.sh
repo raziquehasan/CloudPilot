@@ -796,6 +796,11 @@ verify_console_access() {
     step='console-access-integrity'
     [[ -f $access_manager && ! -L $access_manager && $(stat -c '%u:%a:%h' "$access_manager") == 0:644:1 ]] || fail
     bounded 60s python3 -I "$access_manager" verify-live >/dev/null || fail
+    local access_probe="$toolkit/cloudpilot-console-probe.sh"
+    step='console-access-reachability'
+    [[ -f $access_probe && ! -L $access_probe && $(stat -c '%u' "$access_probe") == 0 &&
+       $(stat -c '%a' "$access_probe") =~ ^64[04]$|^755$ ]] || fail
+    bounded 60s bash "$access_probe" || fail
   fi
 }
 

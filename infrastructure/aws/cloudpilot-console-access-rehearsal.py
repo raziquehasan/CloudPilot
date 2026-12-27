@@ -70,9 +70,14 @@ def main(application):
     assert request("/dashboard/projects", 302)[0]["Location"].endswith("/login")
     for path in ("/api/v1/projects", "/api/v1/workspaces", "/api/v1/alerts/overview"):
         request(path, 401)
-    for path in ("/api/v1/auth/session", "/api/v1/health/ready", "/metrics", "/health", "/api/v1/monitoring/platform/overview",
-                 "/api/v1/alerts/platform/overview", "/api/v1/internal", "/_cloudpilot_session"):
+    for path in ("/api/v1/auth/session", "/api/v1/health/ready", "/metrics", "/health", "/api/v1/internal",
+                 "/_cloudpilot_session", "/api/v1/monitoring/platform/bogus", "/api/v1/alerts/platform/bogus"):
         request(path, 404)
+    # Platform monitoring and platform alert scopes reach the API: unauthenticated
+    # requests get 401 and authenticated non-operators get 403, never metrics.
+    for path in ("/api/v1/monitoring/platform/overview", "/api/v1/monitoring/platform/workers",
+                 "/api/v1/alerts/platform/overview", "/api/v1/alerts/platform/rules"):
+        request(path, 401)
     headers, _ = request("/api/v1/auth/github/start", 302)
     redirect = urlsplit(headers["Location"])
     assert redirect.netloc == "github.com" and redirect.scheme == "https"
@@ -83,6 +88,10 @@ def main(application):
     other_cookie, other_csrf = account("127.0.0.3")
     request("/dashboard/projects", 200, cookie=cookie, source="127.0.0.3")
     request("/api/v1/auth/me", 200, cookie=cookie, source="127.0.0.3")
+    # Monitoring and alerts are not enabled in the rehearsal profile, so an
+    # authenticated request proves routing plus the auth/session gate via 503.
+    for path in ("/api/v1/monitoring/platform/overview", "/api/v1/alerts/platform/overview"):
+        request(path, 503, cookie=cookie, source="127.0.0.3")
     request("/api/v1/projects", 403, method="POST", cookie=cookie, body={"name": "Missing CSRF"})
     request("/api/v1/projects", 403, method="POST", cookie=cookie, csrf=csrf,
             origin="https://foreign.example.test", body={"name": "Wrong origin"})
