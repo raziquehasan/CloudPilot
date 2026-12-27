@@ -301,6 +301,10 @@ jobs:
       - name: Test feature activation policy validation
         if: success() || failure()
         run: sudo python3 -B infrastructure/aws/cloudpilot-release-features.test.py -v
+
+      - name: Test previous release feature policy integrity
+        if: success() || failure()
+        run: sudo python3 -B infrastructure/aws/cloudpilot-release-previous-policy.test.py -v
       - name: Test target migration and rollback gates
         if: success() || failure()
         run: python3 -B infrastructure/aws/cloudpilot-release-migrate.test.py -v
