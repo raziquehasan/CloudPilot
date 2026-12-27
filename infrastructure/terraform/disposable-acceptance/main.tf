@@ -319,6 +319,17 @@ data "aws_ami" "ubuntu2404" {
 
 locals {
   ami_id = var.ubuntu_ami_id != "" ? var.ubuntu_ami_id : data.aws_ami.ubuntu2404[0].id
+
+  # Break-glass SSH key material appended to user-data when provided.
+  # Validation in variables.tf restricts this to a single-line
+  # OpenSSH public key, so shell interpolation is safe.
+  ssh_key_setup = var.ssh_public_key == "" ? "" : <<-EOT
+    mkdir -p /home/ubuntu/.ssh
+    echo '${var.ssh_public_key}' >> /home/ubuntu/.ssh/authorized_keys
+    chmod 700 /home/ubuntu/.ssh
+    chmod 600 /home/ubuntu/.ssh/authorized_keys
+    chown -R ubuntu:ubuntu /home/ubuntu/.ssh
+  EOT
 }
 
 resource "aws_instance" "control" {
@@ -327,7 +338,7 @@ resource "aws_instance" "control" {
   subnet_id              = aws_subnet.control.id
   vpc_security_group_ids = [aws_security_group.control.id]
   iam_instance_profile   = aws_iam_instance_profile.control.name
-  user_data              = file("${path.module}/userdata/control.sh")
+  user_data              = "${file("${path.module}/userdata/control.sh")}\n${local.ssh_key_setup}"
 
   metadata_options {
     http_tokens                 = "required"
@@ -351,7 +362,7 @@ resource "aws_instance" "exec" {
   subnet_id              = aws_subnet.exec.id
   vpc_security_group_ids = [aws_security_group.exec.id]
   iam_instance_profile   = aws_iam_instance_profile.exec.name
-  user_data              = file("${path.module}/userdata/exec.sh")
+  user_data              = "${file("${path.module}/userdata/exec.sh")}\n${local.ssh_key_setup}"
 
   metadata_options {
     http_tokens                 = "required"

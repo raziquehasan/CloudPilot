@@ -35,12 +35,16 @@ echo "control=$CONTROL_ID exec=$EXEC_ID"
 # Dispatches, polls to terminal state, verifies exit code, writes
 # stdout+stderr to <out>/<label>.txt. Returns nonzero on any
 # collection failure so the caller can abort before archiving.
+# The remote command is base64-encoded before being embedded in
+# the SSM parameters JSON — embedded quotes/newlines in the
+# script cannot corrupt parameter serialization.
 ssm_run() {
   local id="$1" label="$2" cmd="$3"
-  local cmd_id status elapsed=0 rc stdout stderr
+  local cmd_id status elapsed=0 rc stdout stderr b64
+  b64="$(printf '%s' "$cmd" | base64 | tr -d '\n')"
   cmd_id="$(aws ssm send-command --region "$REGION" \
     --instance-ids "$id" --document-name "AWS-RunShellScript" \
-    --parameters "commands=[\"$cmd\"]" \
+    --parameters "commands=[\"echo ${b64} | base64 -d | bash\"]" \
     --query 'Command.CommandId' --output text)"
   [ -n "$cmd_id" ] && [ "$cmd_id" != "None" ] || {
     echo "FAIL: send-command returned no id for $label"; return 1; }

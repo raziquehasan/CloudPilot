@@ -53,9 +53,14 @@ variable "enable_scheduled_cleanup" {
 }
 
 variable "ssh_public_key" {
-  description = "Optional SSH public key for break-glass access. Primary access is SSM Session Manager (no SSH ingress by default)."
+  description = "Optional SSH public key for break-glass access, installed for the ubuntu user. Primary access is SSM Session Manager. Must be empty or a valid single-line OpenSSH public key."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.ssh_public_key == "" || can(regex("^(ssh-rsa|ssh-ed25519|ecdsa-sha2-nistp(256|384|521)) [A-Za-z0-9+/=]+( .*)?$", var.ssh_public_key))
+    error_message = "ssh_public_key must be empty or a valid single-line OpenSSH public key."
+  }
 }
 
 variable "ubuntu_ami_id" {
