@@ -799,7 +799,8 @@ async function createDeployment(
       res,
       503,
       "DEPLOYMENT_WORKER_UNAVAILABLE",
-      "Deployment creation is disabled because no compatible deployment worker is registered.",
+      isPublicGit ? "Public repository deployment requires a compatible worker pool." :
+        "Deployment creation is disabled because no compatible deployment worker is registered.",
     );
 
     return;
@@ -2057,6 +2058,10 @@ async function runtimeLifecycle(
       if (action !== "stop" && readiness.publicGitDeploymentAllowed === false) {
         const error = publicGitDeploymentDisabled();
         sendError(res, error.status, error.code, error.message);
+        return;
+      }
+      if (action !== "stop" && readiness.publicGitDeploymentAllowed === true && !readiness.execution.capabilitiesAvailable) {
+        sendError(res, 503, "DEPLOYMENT_WORKER_UNAVAILABLE", "Starting this public repository requires a compatible worker pool.");
         return;
       }
       if (!readiness.runtime.available) {

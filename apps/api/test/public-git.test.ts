@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getPublicGitRepository, parsePublicGitUrl, publicGitBranch, publicGitTrustedExecutionAllowed } from "@cloudpilot/queue";
+import { getPublicGitRepository, parsePublicGitUrl, publicGitBranch, publicGitTrustPolicyId, publicGitTrustedExecutionAllowed } from "@cloudpilot/queue";
 
 const main = "a".repeat(40);
 const older = "b".repeat(40);
@@ -65,6 +65,10 @@ test("public execution requires the disabled-by-default gate, repository name, a
     { ...config, enabled: false }, { ...config, trustedRepositories: [] }, { ...config, trustedRepositoryIds: ["818"] },
   ]) assert.equal(publicGitTrustedExecutionAllowed(source, denied), false);
   assert.equal(publicGitTrustedExecutionAllowed({ ...source, archived: true }, config), false);
+  assert.equal(publicGitTrustPolicyId(config), publicGitTrustPolicyId({
+    trustedRepositories: ["FIXTURE-ORG/Examples", "fixture-org/examples"], trustedRepositoryIds: ["817", "817"],
+  }));
+  assert.notEqual(publicGitTrustPolicyId(config), publicGitTrustPolicyId({ ...config, trustedRepositoryIds: ["818"] }));
 });
 
 test("public preview and deployment resolve branches and commits with shared framework detection", async (t) => {

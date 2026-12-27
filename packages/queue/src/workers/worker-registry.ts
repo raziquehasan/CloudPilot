@@ -86,6 +86,7 @@ const workerCapabilitiesSchema = z
 
     sourceRetrieval: z.boolean(),
     publicGitSource: z.boolean().optional(),
+    publicGitPolicyId: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
 
     workspaceStorage: z.boolean(),
 

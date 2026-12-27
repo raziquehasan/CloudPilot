@@ -1,5 +1,11 @@
-import { getPublicGitRepository, publicGitTrustedExecutionAllowed, PublicGitError, SourcePreparationError } from "@cloudpilot/queue";
+import { getPublicGitRepository, publicGitTrustPolicyId, publicGitTrustedExecutionAllowed, PublicGitError, SourcePreparationError } from "@cloudpilot/queue";
 import { workerEnv } from "../config/env.js";
+
+const trustPolicy = {
+  trustedRepositories: workerEnv.BUILD_TRUSTED_REPOSITORIES,
+  trustedRepositoryIds: workerEnv.PUBLIC_GIT_TRUSTED_REPOSITORY_IDS,
+};
+export const workerPublicGitPolicyId = publicGitTrustPolicyId(trustPolicy);
 
 export function publicGitWorkerConfigured(): boolean {
   return workerEnv.PUBLIC_GIT_TRUSTED_EXECUTION_ENABLED && workerEnv.ISOLATED_TRUSTED_EXECUTION_ENABLED &&
@@ -12,8 +18,7 @@ type PublicGitSource = { fullName: string | null; externalId: string; isArchived
 export function publicGitWorkerAllowed(source: PublicGitSource): boolean {
   return publicGitTrustedExecutionAllowed({ fullName: source.fullName, id: source.externalId, archived: source.isArchived }, {
     enabled: publicGitWorkerConfigured(),
-    trustedRepositories: workerEnv.BUILD_TRUSTED_REPOSITORIES,
-    trustedRepositoryIds: workerEnv.PUBLIC_GIT_TRUSTED_REPOSITORY_IDS,
+    ...trustPolicy,
   });
 }
 

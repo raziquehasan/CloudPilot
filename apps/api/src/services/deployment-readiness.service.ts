@@ -2,6 +2,7 @@ import { checkDatabaseHealth } from "@cloudpilot/database";
 import {
   checkRedisHealth,
   listWorkerHeartbeats,
+  publicGitTrustPolicyId,
   type WorkerHeartbeat,
 } from "@cloudpilot/queue";
 import { prisma } from "@cloudpilot/database";
@@ -16,6 +17,19 @@ import {
   isTrustedLocalEligible,
   type RepositoryAuthorizationBlocker,
 } from "./repository-authorization.service.js";
+
+const publicGitPolicyId = publicGitTrustPolicyId({
+  trustedRepositories: env.BUILD_TRUSTED_REPOSITORIES,
+  trustedRepositoryIds: env.PUBLIC_GIT_TRUSTED_REPOSITORY_IDS,
+});
+
+function publicGitWorkerPoolAvailable(workers: WorkerHeartbeat[]): boolean {
+  // BullMQ distributes source, build and runtime jobs across the shared worker pool.
+  const consumers = workers.filter(({ draining, capabilities }) => !draining && capabilities.deploymentQueue);
+  return consumers.some(({ available }) => available) && consumers.every(({ capabilities }) =>
+    capabilities.publicGitSource === true && capabilities.publicGitPolicyId === publicGitPolicyId,
+  );
+}
 
 function workerSummary(workers: WorkerHeartbeat[]) {
   const availableWorkers = workers.filter((worker) => worker.available && !worker.draining);
@@ -49,8 +63,8 @@ export async function hasAvailableDeploymentWorker(publicGit = false): Promise<b
       prefix: queueEnv.QUEUE_PREFIX,
       ttlSeconds: queueEnv.WORKER_HEARTBEAT_TTL_SECONDS,
     }, "deployment", { cleanupExpired: false });
-    return workers.some((worker) => worker.available && !worker.draining && worker.capabilities.deploymentQueue &&
-      (!publicGit || worker.capabilities.publicGitSource === true));
+    return publicGit ? publicGitWorkerPoolAvailable(workers) :
+      workers.some((worker) => worker.available && !worker.draining && worker.capabilities.deploymentQueue);
   } catch {
     return false;
   }
@@ -140,8 +154,7 @@ export async function getDeploymentReadiness(workspaceId: string, projectId: str
   const publicGitAllowed = publicRepository ? publicGitDeploymentAllowed({
     fullName: publicRepository.fullName, id: publicRepository.externalId, archived: publicRepository.isArchived,
   }) : undefined;
-  const publicGitWorkerAvailable = Boolean(publicRepository && deploymentWorkers.some(({ available, draining, capabilities }) =>
-    available && !draining && capabilities.deploymentQueue && capabilities.publicGitSource === true && capabilities.workspaceStorage));
+  const publicGitWorkerAvailable = Boolean(publicRepository && publicGitWorkerPoolAvailable(deploymentWorkers));
   const repositoryConnected = Boolean(
     project?.repository?.fullName
       && project.repository.selectedBranch

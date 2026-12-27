@@ -25,6 +25,7 @@ test("public import and manual deployment enforce the active workspace and publi
   });
   const { prisma, disconnectDatabase } = await import("@cloudpilot/database");
   const { createApp } = await import("../src/app.js");
+  const { publicGitTrustPolicyId } = await import("@cloudpilot/queue");
   const { hashSecret } = await import("../src/services/session.service.js");
   const { redisProducerConnection, queueEnv, queueManager, disconnectQueueProducer } = await import("../src/services/queue-producer.js");
   const { DeploymentOutboxPublisher } = await import("../src/services/deployment-outbox.service.js");
@@ -57,7 +58,11 @@ test("public import and manual deployment enforce the active workspace and publi
     const nativeFetch = globalThis.fetch;
     let githubRequests = 0;
     let githubId = stableRepositoryId;
-    let publicGitSource = false;
+    const trustedPolicy = publicGitTrustPolicyId({ trustedRepositories: ["fixture-org/fixture-repo"],
+      trustedRepositoryIds: [String(stableRepositoryId)] });
+    const primaryWorker: { id: string; policyId?: string } = { id: "public-git-fixture" };
+    const otherWorker: { id: string; policyId?: string } = { id: "other-worker" };
+    const workers = [primaryWorker];
     t.mock.method(globalThis, "fetch", async (input: string, options: RequestInit) => {
       githubRequests++;
       const url = new URL(input);
@@ -80,14 +85,19 @@ test("public import and manual deployment enforce the active workspace and publi
     });
     t.mock.method(redisProducerConnection, "ping", async () => "PONG");
     t.mock.method(redisProducerConnection, "sscan", async (key: string) => ["0", key.endsWith(":deployment")
-      ? [`${queueEnv.QUEUE_PREFIX}:worker-heartbeat:deployment:public-git-fixture`] : []]);
-    t.mock.method(redisProducerConnection, "mget", async () => [JSON.stringify({
-      role: "deployment", workerId: "public-git-fixture", version: "0.1.0",
-      startupAt: new Date().toISOString(), lastHeartbeatAt: new Date().toISOString(),
-      available: true, draining: false, concurrency: 1,
-      capabilities: { diagnostic: false, deploymentQueue: true, sourceRetrieval: false, publicGitSource,
-        workspaceStorage: true, dockerBuild: true, containerExecution: true, containerRuntime: true },
-    })]);
+      ? workers.map(({ id }) => `${queueEnv.QUEUE_PREFIX}:worker-heartbeat:deployment:${id}`) : []]);
+    t.mock.method(redisProducerConnection, "mget", async (...keys: string[]) => keys.map((key) => {
+      const worker = workers.find(({ id }) => key.endsWith(`:${id}`));
+      if (!worker) return null;
+      return JSON.stringify({
+        role: "deployment", workerId: worker.id, version: "0.1.0",
+        startupAt: new Date().toISOString(), lastHeartbeatAt: new Date().toISOString(),
+        available: true, draining: false, concurrency: 1,
+        capabilities: { diagnostic: false, deploymentQueue: true, sourceRetrieval: false,
+          ...(worker.policyId ? { publicGitSource: true, publicGitPolicyId: worker.policyId } : {}),
+          workspaceStorage: true, dockerBuild: true, containerExecution: true, containerRuntime: true },
+      });
+    }));
     t.mock.method(queueManager, "getQueue", () => ({ getJobCounts: async () => ({}) }));
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
@@ -143,7 +153,15 @@ test("public import and manual deployment enforce the active workspace and publi
       return;
     }
     assert.equal((await call(deploy, deployHeaders, request)).status, 503);
-    publicGitSource = true;
+    const requestsBeforePoolChecks = githubRequests;
+    primaryWorker.policyId = trustedPolicy;
+    workers.push(otherWorker);
+    assert.equal((await call(deploy, deployHeaders, request)).status, 503);
+    otherWorker.policyId = "f".repeat(64);
+    assert.equal((await call(deploy, deployHeaders, request)).status, 503);
+    assert.equal(githubRequests, requestsBeforePoolChecks);
+    assert.equal(await prisma.deployment.count({ where: { workspaceId, projectId } }), 0);
+    otherWorker.policyId = trustedPolicy;
     githubId++;
     assert.equal((await call(deploy, deployHeaders, request)).status, 409);
     githubId = stableRepositoryId;
@@ -183,6 +201,11 @@ test("public import and manual deployment enforce the active workspace and publi
       prisma.runtimeLifecycleIntent.update({ where: { id: stopped.data.intentId }, data: { state: "SUCCEEDED" } }),
       prisma.deploymentRuntimeInstance.update({ where: { id: runtime.id }, data: { status: "STOPPED" } }),
     ]);
+    delete otherWorker.policyId;
+    const unmatchedStart = await call(`${runtimePath}/start`, { ...owner, "Idempotency-Key": randomUUID() }, {});
+    assert.equal(unmatchedStart.status, 503);
+    assert.equal((await unmatchedStart.json()).error.code, "DEPLOYMENT_WORKER_UNAVAILABLE");
+    otherWorker.policyId = trustedPolicy;
     const start = await call(`${runtimePath}/start`, { ...owner, "Idempotency-Key": randomUUID() }, {});
     assert.equal(start.status, 202, JSON.stringify(await start.json()));
     assert.equal((await prisma.deploymentRuntimeInstance.findUniqueOrThrow({ where: { id: runtime.id } })).desiredState, "RUNNING");

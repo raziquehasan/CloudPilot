@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 
 const ownerPattern = "[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?";
@@ -142,11 +143,20 @@ export async function getPublicGitRepository(fullName: string, options: {
   };
 }
 
-export function publicGitTrustedExecutionAllowed(repository: { fullName: string | null; id: string; archived: boolean }, config: {
-  enabled: boolean;
+type PublicGitTrustPolicy = {
   trustedRepositories: readonly string[];
   trustedRepositoryIds: readonly string[];
-}): boolean {
+};
+
+export function publicGitTrustPolicyId(policy: PublicGitTrustPolicy): string {
+  const names = [...new Set(policy.trustedRepositories.map((entry) => entry.trim().toLowerCase()))].sort();
+  const ids = [...new Set(policy.trustedRepositoryIds)].sort();
+  return createHash("sha256").update(JSON.stringify([names, ids])).digest("hex");
+}
+
+export function publicGitTrustedExecutionAllowed(repository: { fullName: string | null; id: string; archived: boolean },
+  config: PublicGitTrustPolicy & { enabled: boolean },
+): boolean {
   const fullName = repository.fullName?.toLowerCase();
   return config.enabled && !repository.archived && !!fullName &&
     config.trustedRepositoryIds.includes(repository.id) &&
