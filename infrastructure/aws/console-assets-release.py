@@ -151,6 +151,40 @@ def put_object(path, bucket, key, hex_digest, content_type, cache,
             f"S3 did not confirm checksum for {key}")
 
 
+def object_checksum(bucket, key, account, credentials):
+    """Return the stored SHA-256 (base64) for an existing object, or
+    None when the object does not exist."""
+    try:
+        value = command(
+            "aws", "s3api", "head-object", "--region", REGION,
+            "--expected-bucket-owner", account,
+            "--bucket", bucket, "--key", key,
+            "--checksum-mode", "ENABLED",
+            "--query", "ChecksumSHA256", "--output", "text",
+            env=credentials).strip()
+    except (subprocess.CalledProcessError, OSError):
+        return None
+    return value if value and value != "None" else None
+
+
+def put_object_idempotent(path, bucket, key, hex_digest, content_type,
+                          cache, account, credentials):
+    """Immutable put that tolerates an already-published identical
+    object. A retry after a partial publication must not fail on the
+    first existing asset nor overwrite anything: when the conditional
+    put is rejected, the stored object is re-verified byte-for-byte
+    via its SHA-256 checksum before being treated as published."""
+    expected = base64.b64encode(bytes.fromhex(hex_digest)).decode("ascii")
+    try:
+        put_object(path, bucket, key, hex_digest, content_type, cache,
+                   account, credentials)
+        return
+    except subprocess.CalledProcessError:
+        pass
+    require(object_checksum(bucket, key, account, credentials) == expected,
+            f"Existing object checksum mismatch or object missing for {key}")
+
+
 def upload(build_dir, content, account, credentials):
     release = content["release"]
     static = Path(build_dir) / "static"
@@ -158,10 +192,10 @@ def upload(build_dir, content, account, credentials):
         path = static / item["path"]
         key = f"assets/{release}/_next/static/{item['path']}"
         suffix = Path(item["path"]).suffix
-        put_object(path, STATIC_BUCKET, key, item["sha256"],
-                   MIME_TYPES[suffix],
-                   "public,max-age=31536000,immutable",
-                   account, credentials)
+        put_object_idempotent(path, STATIC_BUCKET, key, item["sha256"],
+                              MIME_TYPES[suffix],
+                              "public,max-age=31536000,immutable",
+                              account, credentials)
     # Private marker: proof that THIS release's full asset set
     # was published. The activation gate requires it.
     marker = {"format": 1, "release": release,
@@ -172,10 +206,11 @@ def upload(build_dir, content, account, credentials):
         json.dump(marker, tmp)
         marker_path = tmp.name
     try:
-        put_object(Path(marker_path), PRIVATE_BUCKET,
-                   f"candidates/{release}/{MARKER_NAME}",
-                   digest(Path(marker_path)).hex(), "application/json",
-                   "no-store", account, credentials)
+        put_object_idempotent(Path(marker_path), PRIVATE_BUCKET,
+                              f"candidates/{release}/{MARKER_NAME}",
+                              digest(Path(marker_path)).hex(),
+                              "application/json", "no-store",
+                              account, credentials)
     finally:
         os.unlink(marker_path)
 

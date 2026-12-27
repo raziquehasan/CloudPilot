@@ -266,5 +266,117 @@ class TestGate(unittest.TestCase):
                     module.gate(RELEASE, "123456789012", path)
 
 
+class TestUploadIdempotent(unittest.TestCase):
+    """Retry safety: an already-published identical object is
+    verified by checksum and skipped; anything else fails."""
+
+    def _existing_objects_command(self, fail_put=True):
+        """Simulate S3 where every put is rejected (object
+        already exists) and head-object reports the checksum of the
+        body that put-object was asked to write."""
+        stored = {}
+
+        def fake(*args, **kwargs):
+            if "put-object" in args:
+                if fail_put:
+                    body = Path(args[args.index("--body") + 1])
+                    key = args[args.index("--key") + 1]
+                    stored[key] = module.base64.b64encode(
+                        hashlib.sha256(body.read_bytes()).digest()
+                    ).decode("ascii")
+                    raise module.subprocess.CalledProcessError(
+                        1, args, stderr=b"PreconditionFailed")
+                # Successful put: echo back the requested checksum.
+                expected = args[args.index("--checksum-sha256") + 1]
+                return json.dumps({"ChecksumSHA256": expected})
+            if "head-object" in args:
+                key = args[args.index("--key") + 1]
+                if key in stored:
+                    return stored[key] + "\n"
+                raise module.subprocess.CalledProcessError(1, args)
+            raise AssertionError(f"unexpected command {args[:3]}")
+        return fake
+
+    def test_upload_succeeds_when_objects_already_published(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build = make_build(Path(tmp))
+            content = module.manifest_for(build, RELEASE)
+            with mock.patch.object(
+                    module, "command",
+                    self._existing_objects_command(fail_put=True)):
+                module.upload(build, content, "123456789012", {})
+
+    def test_upload_fails_on_existing_object_checksum_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build = make_build(Path(tmp))
+            content = module.manifest_for(build, RELEASE)
+
+            def corrupt(*args, **kwargs):
+                if "put-object" in args:
+                    raise module.subprocess.CalledProcessError(1, args)
+                if "head-object" in args:
+                    return module.base64.b64encode(b"wrong").decode() + "\n"
+                raise AssertionError(f"unexpected command {args[:3]}")
+
+            with mock.patch.object(module, "command", corrupt):
+                with self.assertRaises(ValueError):
+                    module.upload(build, content, "123456789012", {})
+
+    def test_upload_fails_when_put_fails_and_object_absent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build = make_build(Path(tmp))
+            content = module.manifest_for(build, RELEASE)
+
+            def denied(*args, **kwargs):
+                raise module.subprocess.CalledProcessError(1, args)
+
+            with mock.patch.object(module, "command", denied):
+                with self.assertRaises(ValueError):
+                    module.upload(build, content, "123456789012", {})
+
+
+class TestPublisherPermissions(unittest.TestCase):
+    """The reviewed publisher policy document must cover every
+    object the publisher writes, including the console-assets
+    publication marker."""
+
+    def test_permissions_cover_console_marker_and_assets(self):
+        doc = json.loads((Path(__file__).with_name(
+            "public-publisher-permissions.json")).read_text())
+        resources = [r for s in doc["Statement"] for r in
+                     (s["Resource"] if isinstance(s["Resource"], list)
+                      else [s["Resource"]])]
+        self.assertIn(
+            "arn:aws:s3:::cloudpilot-prod-build-artifacts/"
+            f"candidates/*/{module.MARKER_NAME}", resources)
+        self.assertIn(
+            "arn:aws:s3:::cloudpilot-prod-static-assets/"
+            "assets/*/_next/static/*", resources)
+
+    def test_permissions_grant_checksum_read_for_idempotent_retry(self):
+        """put_object_idempotent verifies stored SHA-256 via
+        head-object on conditional-put rejection, which requires
+        s3:GetObject on the same objects the publisher writes."""
+        doc = json.loads((Path(__file__).with_name(
+            "public-publisher-permissions.json")).read_text())
+        reads = [s for s in doc["Statement"]
+                 if s["Action"] == "s3:GetObject"]
+        self.assertEqual(len(reads), 1)
+        read_resources = reads[0]["Resource"]
+        if not isinstance(read_resources, list):
+            read_resources = [read_resources]
+        self.assertIn(
+            "arn:aws:s3:::cloudpilot-prod-build-artifacts/"
+            f"candidates/*/{module.MARKER_NAME}", read_resources)
+        self.assertIn(
+            "arn:aws:s3:::cloudpilot-prod-static-assets/"
+            "assets/*/_next/static/*", read_resources)
+        # Read statements must not carry the write-only
+        # s3:if-none-match condition or every GetObject denies.
+        for statement in reads:
+            self.assertNotIn("if-none-match",
+                             json.dumps(statement.get("Condition", {})))
+
+
 if __name__ == "__main__":
     unittest.main()
