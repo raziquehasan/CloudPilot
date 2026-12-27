@@ -624,13 +624,33 @@ class EvidenceTests(unittest.TestCase):
 
             units["cloudpilot-worker.service"]["WorkingDirectory"] = "/home/ubuntu/CloudPilot"
             environ["4322"].pop("INFRASTRUCTURE_BOOT_RECOVERY_ENABLED")
-            collector.console_effective_flags("resume", scope)
+
+            with self.assertRaisesRegex(
+                collector.Refusal, "^unapproved-unit-configuration$"
+            ):
+                collector.console_effective_flags("resume", scope)
+
+            collector.console_effective_flags("rollback", scope)
 
             environ["4322"]["INFRASTRUCTURE_BOOT_RECOVERY_ENABLED"] = "true"
             with self.assertRaisesRegex(
                 collector.Refusal, "^unsafe-effective-feature-policy$"
             ):
-                collector.console_effective_flags("resume", scope)
+                collector.console_effective_flags("rollback", scope)
+
+            environ["4322"].pop("INFRASTRUCTURE_BOOT_RECOVERY_ENABLED")
+            for unit in units.values():
+                unit["WorkingDirectory"] = "/home/ubuntu/CloudPilot"
+
+            collector.console_effective_flags("preflight", scope)
+            collector.console_effective_flags("deploy", scope)
+
+            environ["4322"]["INFRASTRUCTURE_BOOT_RECOVERY_ENABLED"] = "true"
+            for mode in ("preflight", "deploy"):
+                with self.assertRaisesRegex(
+                    collector.Refusal, "^unsafe-effective-feature-policy$"
+                ):
+                    collector.console_effective_flags(mode, scope)
 
 
     @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "Linux root required")
