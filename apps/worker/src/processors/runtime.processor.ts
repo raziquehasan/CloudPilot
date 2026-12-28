@@ -47,7 +47,10 @@ import { bootRuntimeEligible, requireBootAdmission } from "../runtime/infrastruc
 import { interruptedByInfrastructure } from "../runtime/infrastructure-boot-policy.js";
 import { observeMaintenanceState } from "../maintenance/maintenance-state.js";
 import { verifyWorkerPublicGitSource } from "../authorization/public-git-authorization.js";
-import { deferJobForRetry } from "./retry-deferral.js";
+import {
+  deferJobForRetry,
+  retryDeferralAvailable,
+} from "./retry-deferral.js";
 import { IsolatedBackendError } from "../execution/isolated-backend.js";
 import { lifecycleEffectObserved } from "../runtime/runtime-lifecycle-policy.js";
 import type { RuntimeExecutor } from "../runtime/runtime-executor.js";
@@ -1365,10 +1368,21 @@ export async function processRuntimeJob(
       signal.aborted ||
       monitor.state === "unavailable";
 
+    /**
+     * Retry-after guidance only extends the retry budget when
+     * the job can actually be deferred. Otherwise the failure
+     * must honor the ordinary bounded retry path so an
+     * exhausted deferral window cannot leave the runtime
+     * queued with no delivery left to settle it.
+     */
+    const authorizationDeferral =
+      runtimeError.retryAfterMs !== null &&
+      retryDeferralAvailable(job, options.jobToken);
+
     const retryable =
       !containerCreationStarted &&
       (runtimeError.retryable || interrupted) &&
-      (hasRuntimeRetryBudget(job) || runtimeError.retryAfterMs !== null);
+      (hasRuntimeRetryBudget(job) || authorizationDeferral);
 
     let settled: SettlementResult;
 
@@ -1409,7 +1423,7 @@ export async function processRuntimeJob(
     }
 
     if (settled === "retry") {
-      if (runtimeError.retryAfterMs !== null) {
+      if (authorizationDeferral) {
         await deferJobForRetry(
           job,
           options.jobToken,

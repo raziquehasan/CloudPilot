@@ -75,7 +75,10 @@ import { inferLogLevel } from "../logging/normalize.js";
 
 import { emitSystemLog } from "../logging/system-logs.js";
 
-import { deferJobForRetry } from "./retry-deferral.js";
+import {
+  deferJobForRetry,
+  retryDeferralAvailable,
+} from "./retry-deferral.js";
 
 // ==================================================
 // Constants
@@ -567,7 +570,9 @@ async function claimBuild(
           }
 
           buildAttempt =
-            existing.buildAttempt + 1;
+            existing.failureCode === "AUTHORIZATION_STALE"
+              ? existing.buildAttempt
+              : existing.buildAttempt + 1;
         } else {
           /**
            * A BUILDING deployment without the expected
@@ -1823,6 +1828,7 @@ async function settleFailure(
   retryable: boolean,
   logs: BuildLogEntry[],
   executionMayHaveStarted: boolean,
+  authorizationDeferral: boolean,
 ): Promise<SettlementResult> {
   try {
     return await prisma.$transaction(
@@ -1942,8 +1948,15 @@ async function settleFailure(
                   ? "QUEUED"
                   : "FAILED",
 
+              /**
+               * Authorization deferrals mark the queued build so
+               * the next claim reuses the same buildAttempt instead
+               * of consuming the durable retry budget.
+               */
               failureCode:
-                finalCode,
+                shouldRetry && authorizationDeferral
+                  ? "AUTHORIZATION_STALE"
+                  : finalCode,
 
               failureMessage:
                 buildFailureMessage(
@@ -2049,6 +2062,9 @@ async function settleFailure(
 
               retryable:
                 shouldRetry,
+
+              authorizationDeferral:
+                shouldRetry && authorizationDeferral,
 
               reconciliationRequired:
                 executionMayHaveStarted,
@@ -2740,6 +2756,16 @@ export async function processBuildJob(
         "UNEXPECTED_BUILD_FAILURE",
       );
 
+    /**
+     * Retry-after guidance only extends the retry budget when
+     * the job can actually be deferred. Otherwise the failure
+     * must honor the ordinary bounded retry path so an
+     * exhausted deferral window cannot strand the build.
+     */
+    const authorizationDeferral =
+      buildError.retryAfterMs !== null &&
+      retryDeferralAvailable(job, options.jobToken);
+
     const retryable =
       !executionMayHaveStarted &&
       !signal.aborted &&
@@ -2752,7 +2778,7 @@ export async function processBuildJob(
         job,
 
         claim.buildAttempt,
-      ) || buildError.retryAfterMs !== null);
+      ) || authorizationDeferral);
 
     // Failure, cancellation and retry outcomes are
     // determined by the fenced settlement transaction.
@@ -2771,6 +2797,8 @@ export async function processBuildJob(
         logs,
 
         executionMayHaveStarted,
+
+        authorizationDeferral,
       );
     } catch {
       if (executionMayHaveStarted) {
@@ -2792,7 +2820,7 @@ export async function processBuildJob(
     }
 
     if (settled === "retry") {
-      if (buildError.retryAfterMs !== null) {
+      if (authorizationDeferral) {
         await deferJobForRetry(
           job,
           options.jobToken,

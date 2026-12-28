@@ -20,6 +20,27 @@ const RETRY_DEFERRAL_DEFAULT_MS = 30_000;
 const RETRY_DEFERRAL_MINIMUM_MS = 5_000;
 
 /**
+ * Whether a job can currently be deferred without
+ * consuming a queue attempt.
+ *
+ * Deferral requires a worker token and remaining
+ * deferral window. Callers must check this before
+ * settling a retryable failure; otherwise the
+ * failure must follow the ordinary bounded retry
+ * or permanent-failure path.
+ */
+export function retryDeferralAvailable(
+  job: Job<QueueJob>,
+  token: string | undefined,
+): boolean {
+  return (
+    token !== undefined &&
+    RETRY_DEFERRAL_MAX_WINDOW_MS - (Date.now() - job.timestamp) >
+      RETRY_DEFERRAL_MINIMUM_MS
+  );
+}
+
+/**
  * Move the job to the delayed set and terminate the
  * current attempt without recording a failure.
  *

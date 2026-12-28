@@ -30,6 +30,7 @@ export const buildFailureCodes = Object.freeze([
   "IMAGE_ARTIFACT_UNAVAILABLE",
   "IMAGE_VERIFICATION_FAILED",
   "BUILD_LEASE_LOST",
+  "AUTHORIZATION_STALE",
   "UNEXPECTED_BUILD_FAILURE",
 ] as const);
 
@@ -250,6 +251,9 @@ const failureMessages: Readonly<
 
   BUILD_LEASE_LOST:
     "Build execution ownership was lost.",
+
+  AUTHORIZATION_STALE:
+    "Source authorization could not be verified and will be retried.",
 
   UNEXPECTED_BUILD_FAILURE:
     "The build failed unexpectedly.",

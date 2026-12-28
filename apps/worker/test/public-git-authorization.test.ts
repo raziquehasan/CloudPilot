@@ -62,7 +62,7 @@ test("public Git worker authorization is dynamic and propagates rate-limit reset
 });
 
 test("retry deferral moves the job to the delayed set within a bounded window", async (t) => {
-  const { deferJobForRetry, RETRY_DEFERRAL_MAX_WINDOW_MS } = await import("../src/processors/retry-deferral.js");
+  const { deferJobForRetry, retryDeferralAvailable, RETRY_DEFERRAL_MAX_WINDOW_MS } = await import("../src/processors/retry-deferral.js");
   const { TransientJobError } = await import("@cloudpilot/queue");
   const { DelayedError } = await import("bullmq");
 
@@ -88,4 +88,10 @@ test("retry deferral moves the job to the delayed set within a bounded window", 
   // An exhausted deferral window also falls back.
   const staleJob = { timestamp: Date.now() - RETRY_DEFERRAL_MAX_WINDOW_MS - 1, moveToDelayed: async () => {} } as unknown as Job<QueueJob>;
   await assert.rejects(deferJobForRetry(staleJob, "worker-token", 60_000, "test"), TransientJobError);
+
+  // Eligibility is side-effect free and mirrors the deferral checks so
+  // callers can honor the ordinary retry budget when deferral is impossible.
+  assert.equal(retryDeferralAvailable(job, "worker-token"), true);
+  assert.equal(retryDeferralAvailable(job, undefined), false);
+  assert.equal(retryDeferralAvailable(staleJob, "worker-token"), false);
 });
