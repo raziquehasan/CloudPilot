@@ -90,6 +90,16 @@ def main(application):
     request(f"/api/v1/projects/{own}", 200, cookie=cookie)
     request(f"/api/v1/projects/{foreign}", 404, cookie=cookie)
     request(f"/api/v1/projects/{foreign}/deployments", 404, cookie=cookie)
+    public_git = "/api/v1/github/public"
+    for operation in ("validate", "import"):
+        path = f"{public_git}/{operation}"
+        request(path, 401, method="POST", body={})
+        request(path, 403, method="POST", body={}, cookie=cookie)
+        request(path, 400, method="POST", body={}, cookie=cookie, csrf=csrf)
+        request(path, 404, cookie=cookie)
+    request(f"{public_git}/projects/{own}/refs", 401)
+    request(f"{public_git}/projects/{foreign}/refs", 404, cookie=cookie)
+    request(f"{public_git}/unreviewed", 404, cookie=cookie)
     deployments = []
     try:
         for project_id in (own, foreign):
