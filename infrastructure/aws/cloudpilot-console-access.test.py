@@ -158,10 +158,13 @@ class ConsoleAccessTests(unittest.TestCase):
                 self.activate(package, pin, bootstrap=True)
                 root = "/api/v1/github/public"
                 refs = root + "/projects/4f9744da-f3f0-4094-a60a-0114145b755d/refs"
-                # nginx reload is asynchronous; wait for the new generation to serve.
-                deadline = time.monotonic() + 10
-                while self.status(refs) != 204:
+                # nginx reload is asynchronous and old workers can briefly keep
+                # serving the previous generation; require sustained live responses.
+                deadline = time.monotonic() + 15
+                live = 0
+                while live < 5:
                     self.assertLess(time.monotonic(), deadline, "signed PUBLIC generation did not become live")
+                    live = live + 1 if self.status(refs) == 204 else 0
                     time.sleep(0.1)
                 for path in (root + "/validate", root + "/import"):
                     self.assertEqual(self.status(path, "POST"), 503)
