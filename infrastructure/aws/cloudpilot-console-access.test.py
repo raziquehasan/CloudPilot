@@ -11,6 +11,8 @@ import tempfile
 import time
 import unittest
 from http.client import HTTPSConnection
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -100,7 +102,7 @@ class ConsoleAccessTests(unittest.TestCase):
             self.nginx.terminate()
             self.nginx.wait(timeout=10)
 
-    def package(self, mode, reference, alerts="primary"):
+    def package(self, mode, reference, alerts="primary", api_port=None):
         package = self.base / reference
         package.mkdir()
         for name in access.FILES:
@@ -118,6 +120,9 @@ class ConsoleAccessTests(unittest.TestCase):
         fence.write_text(fence.read_text().replace("/var/lib/cloudpilot-submission/ingress.open", str(self.marker)))
         # A deliberately denied CIDR verifies that public mode has no canary dependency.
         (package / "console-allowlist.conf").write_text("allow 192.0.2.1;\ndeny all;\n")
+        if api_port is not None:
+            public_access = package / "access-public.conf"
+            public_access.write_text(public_access.read_text().replace("127.0.0.1:8101", f"127.0.0.1:{api_port}"))
         manifest = package / access.MANIFEST
         manifest.write_bytes(access.json_bytes(access.manifest(package, "a" * 40, mode, reference, alerts)))
         access.run("openssl", "dgst", "-sha256", "-sign", str(self.key), "-out", str(package / access.SIGNATURE), str(manifest))
@@ -133,6 +138,41 @@ class ConsoleAccessTests(unittest.TestCase):
             conn._create_connection = lambda *_: socket.create_connection(("127.0.0.1", self.port), 5)
             conn.request(method, path, headers={"Host": "getcloudpilot.in"})
             return conn.getresponse().status
+
+    def test_public_git_routes_enforce_methods_and_submission_barrier(self):
+        class FixtureAPI(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(204)
+                self.end_headers()
+
+            do_POST = do_GET
+
+            def log_message(self, *_):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), FixtureAPI) as server:
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                package, pin = self.package("PUBLIC", "public-git-approval", api_port=server.server_port)
+                self.activate(package, pin, bootstrap=True)
+                root = "/api/v1/github/public"
+                refs = root + "/projects/4f9744da-f3f0-4094-a60a-0114145b755d/refs"
+                for path in (root + "/validate", root + "/import"):
+                    self.assertEqual(self.status(path, "POST"), 503)
+                self.assertEqual(self.status(refs), 204)
+                self.marker.touch()
+                for path in (root + "/validate", root + "/import"):
+                    self.assertEqual(self.status(path, "POST"), 204)
+                    self.assertEqual(self.status(path), 404)
+                self.assertEqual(self.status(refs, "POST"), 404)
+                self.assertEqual(self.status(root + "/projects/not-a-uuid/refs"), 404)
+                self.assertEqual(self.status(root + "/deploy", "POST"), 404)
+                self.assertEqual(self.status(root + "/import/extra", "POST"), 404)
+                self.assertEqual(self.status("/api/v1/health/ready"), 404)
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_signed_modes_reload_cold_start_and_failed_activation(self):
         closed, closed_pin = self.package("CLOSED", "closed-approval")
