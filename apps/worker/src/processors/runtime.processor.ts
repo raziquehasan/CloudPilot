@@ -20,6 +20,7 @@ import type { Prisma } from "@cloudpilot/database";
 
 import {
   RuntimeDeploymentError,
+  SourcePreparationError,
   TransientJobError,
   buildOwnershipLabels,
   generateContainerName,
@@ -45,6 +46,7 @@ import { emitSystemLog } from "../logging/system-logs.js";
 import { bootRuntimeEligible, requireBootAdmission } from "../runtime/infrastructure-boot-store.js";
 import { interruptedByInfrastructure } from "../runtime/infrastructure-boot-policy.js";
 import { observeMaintenanceState } from "../maintenance/maintenance-state.js";
+import { verifyWorkerPublicGitSource } from "../authorization/public-git-authorization.js";
 import { IsolatedBackendError } from "../execution/isolated-backend.js";
 import { lifecycleEffectObserved } from "../runtime/runtime-lifecycle-policy.js";
 import type { RuntimeExecutor } from "../runtime/runtime-executor.js";
@@ -1486,6 +1488,27 @@ async function processRuntimeLifecycle(
   const host = instance.hostBindingAddress;
   if (!currentTarget || !id || !port || !host || !executor.inspectOwnedContainer ||
       (work.state === "ISSUING" && work.issuedContainerId !== id)) return review();
+  if (intent.action !== "stop") {
+    const source = await prisma.repository.findFirst({
+      where: { workspaceId: scope.workspaceId, projectId: scope.projectId, sourceType: "PUBLIC_GIT" },
+      select: { fullName: true, externalId: true, isArchived: true },
+    });
+    if (source) {
+      try {
+        await verifyWorkerPublicGitSource(source, { signal });
+      } catch (error) {
+        if (error instanceof SourcePreparationError && error.retryable) throw new TransientJobError(error.message);
+        return review();
+      }
+      if (host !== runtimeBindHost()) return review();
+      if (!boot) {
+        const capabilities = await executor.probe(signal);
+        if (!capabilities.available || !trustedRemoteExecutionAllowed(capabilities.supportsResourceLimits === true)) {
+          throw new TransientJobError("Public repository runtime authorization is unavailable.");
+        }
+      }
+    }
+  }
   const labels = buildOwnershipLabels({ ...scope, attempt: instance.runtimeAttempt });
   const inspect = () => executor.inspectOwnedContainer!(id, labels, port, host, signal);
   let observation = await inspect();

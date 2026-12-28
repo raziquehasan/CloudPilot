@@ -255,9 +255,9 @@ flowchart TD
 ```
 
 1. Authenticate, select the active workspace and create or import a project. Repository import creates metadata; deployment is an explicit authorized operation.
-2. Authorize the GitHub App installation and select the permitted repository and branch. Revalidate installation ownership and access, then resolve the branch to an immutable commit SHA.
+2. Authorize the GitHub App installation and select the permitted repository and branch, or import a public GitHub source using the [public repository workflow](docs/public-git-repository-import.md). Revalidate source identity and access before resolving the selected ref to an immutable commit SHA.
 3. Accept the deployment only if durable admission, worker capabilities and applicable feature policy permit it. Persist the accepted intent and outbox event atomically.
-4. Workers retrieve the SHA-pinned archive with short-lived installation access, restricted redirects, size budgets, archive entry validation and per-attempt source workspaces. Authoritative state tracks progress.
+4. Workers retrieve the SHA-pinned archive with short-lived installation access for GitHub App projects or anonymous access for approved public sources. Restricted redirects, size budgets, archive entry validation and per-attempt source workspaces apply to both modes.
 5. Detect the framework and select a reviewed Dockerfile or supported generated plan. Validate context, Dockerfile and build restrictions before submitting to the isolated executor.
 6. BuildKit produces a verified image artifact. The isolated backend confirms image ownership and identity. Bounded build logs and metadata are persisted; failures and cancellations settle through fenced transitions.
 7. Dispatch to the pinned execution backend if runtime admission permits. Verify image identity, runtime configuration, ownership, network and resource policy. Start the managed container and record observed readiness and its actual endpoint.

@@ -22,6 +22,9 @@ export type ProjectEnvironmentVariable = {
 export type ProjectRepository = {
   id: string;
   provider: string;
+  sourceType?: "GITHUB_APP" | "PUBLIC_GIT";
+  canonicalUrl?: string | null;
+  importedCommitSha?: string | null;
   externalId: string;
   name: string;
   fullName: string | null;

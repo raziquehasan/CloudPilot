@@ -14,6 +14,7 @@ const slugify = (value: string) => value.toLowerCase().normalize("NFKD").replace
 const projectDetailsInclude = {
   repository: { select: {
     id: true, provider: true, externalId: true, name: true, fullName: true, defaultBranch: true,
+    sourceType: true, canonicalUrl: true, importedCommitSha: true,
     selectedBranch: true, language: true, isPrivate: true, createdAt: true, updatedAt: true,
     installation: { select: { accountLogin: true, accountType: true, status: true, repositorySelection: true } },
   } },
