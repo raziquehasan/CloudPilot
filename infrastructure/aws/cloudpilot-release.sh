@@ -516,6 +516,27 @@ for name, value in sorted(settings.items()):
 ' "$state/fingerprint-key" "$(override "$unit")" "$old" "$new" "$unit" "$verify_flags" "$transition" "$inputs" "$phase6" "$previous_overlay" "$ops_manifest" "$toolkit/cloudpilot-release-console-config.py" "$new_sha" "$old_sha" "${properties[@]}" "${commands[@]}"
 }
 
+# Verify the candidate feature policy covers the effective gated flags before
+# any interruption. The post-switch overlay is substituted for the previous
+# one so the check sees the configuration the units will run with.
+check_feature_policy() {
+  step='feature-policy-preflight'
+  local unit role old_overlay dump_dir
+  dump_dir=$(mktemp -d /run/cloudpilot-feature-policy.XXXXXX) || return 1
+  chmod 700 "$dump_dir"
+  for unit in "${units[@]}"; do
+    role=${unit#cloudpilot-}
+    role=${role%.service}
+    old_overlay=$(approved_previous_overlay "$unit") || { rm -rf -- "$dump_dir"; return 1; }
+    unit_property_dump "$unit" >"$dump_dir/$role.dump" || { rm -rf -- "$dump_dir"; return 1; }
+    printf '%s\n%s\n' "$old_overlay" "$inputs/$role.env" >"$dump_dir/$role.overlays" ||
+      { rm -rf -- "$dump_dir"; return 1; }
+  done
+  python3 -I "$toolkit/cloudpilot-release-features.py" check-effective \
+    "$inputs" "$new_sha" "$dump_dir" || { rm -rf -- "$dump_dir"; return 1; }
+  rm -rf -- "$dump_dir"
+}
+
 verify_settings() {
   local unit=$1 current expected changed transition=legacy fingerprint_file
   fingerprint_file="$state/$unit.settings"
@@ -1436,6 +1457,7 @@ elif [[ $mode != rollback && $mode != resume ]]; then
   step='release-stage-verification'
   check_stage
   if [[ $phase6 == yes ]]; then
+    check_feature_policy || fail
     timed 'Hosting edge verification' verify_hosting_edge
     step='phase6-baseline'
     baseline_started=$SECONDS
