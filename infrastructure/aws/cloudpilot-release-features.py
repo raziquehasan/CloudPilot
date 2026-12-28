@@ -315,7 +315,7 @@ def check_effective(directory, commit, dump_dir, approved=None):
 
 if __name__ == "__main__":
     try:
-        if os.geteuid() != 0 or len(sys.argv) != 4 or sys.argv[1] != "check-effective":
+        if os.geteuid() != 0 or len(sys.argv) != 5 or sys.argv[1] != "check-effective":
             raise ValueError("feature policy check requires root and check-effective arguments")
         check_effective(sys.argv[2], sys.argv[3], sys.argv[4])
     except (OSError, ValueError, TypeError, KeyError):
