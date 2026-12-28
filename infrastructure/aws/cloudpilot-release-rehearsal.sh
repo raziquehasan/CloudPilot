@@ -113,6 +113,8 @@ install -m 0644 "$here"/cloudpilot-release-{migrate,verify,evidence,features}.py
 install -m 0644 "$here/cloudpilot-release-console-config.py" "$tool/"
 install -m 0644 "$here/cloudpilot-release-phase6.py" "$tool/"
 install -m 0644 "$here/cloudpilot-release-hosting-schema.json" "$tool/"
+install -m 0644 "$here/submission-database-check.sql" "$here/cloudpilot-submission-redis.py" \
+  "$here/cloudpilot-persona-redis-acl.py" "$tool/"
 install -m 0644 "$here/startup-readiness/readiness.mjs" /usr/local/libexec/cloudpilot/
 install -m 0755 "$here/workload-security/apply-metadata-firewall.sh" /usr/local/sbin/cloudpilot-apply-metadata-firewall
 install -m 0644 "$here/workload-security/cloudpilot-metadata-early.service" /etc/systemd/system/

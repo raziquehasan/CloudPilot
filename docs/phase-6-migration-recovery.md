@@ -2,6 +2,12 @@
 
 This procedure targets the existing Phase 6 transaction for application commit `8694812f79c3396628778107e74990850860a3a4`. Use it after the database owner has completed the missing DDL, compared the affected PostgreSQL objects against a successful isolated migration, and used the pinned Prisma CLI to resolve the failed migration as applied. Preserve the original rolled-back attempt and its successful successor. The recovery command checks the result and records verification. It performs no database writes, starts no services, and installs no systemd overrides.
 
+## Recover a release whose signer remains trusted
+
+For an interrupted transaction with unchanged release trust, prepare a recovery toolkit from a separately reviewed commit. Bind its manifest to the interrupted application commit and the exact toolkit commit. Include the PostgreSQL containment SQL, Redis policy helper, and its ACL helper using the [recovery toolkit file list](phase-6-trust-rotation.md#prepare-the-signed-release-proofs-offline). Sign the recovery toolkit manifest with the existing trusted offline release key. Verify the signed package against the already-pinned public key and install it in a separate root-owned toolkit directory. Use that same directory for `recover-migration`, `resume` and any subsequent `rollback`.
+
+When the migration ledger and the signed `closed` check already pass, keep the schema and ledger intact and record reconciliation through `recover-migration`. Preserve all original transaction files and release inputs. The trust-rotation procedure below remains required for the separate signer incident it names.
+
 ## Establish rotated trust
 
 This interrupted application requires activated trust rotation. The earlier recovery toolkit at `139e8a6c29007ff412d2d2590604dcaf3aff01bc` is the review baseline. Use the independently approved commit of the toolkit that implements rotation. [Signing, bootstrap and explicit trust activation](phase-6-trust-rotation.md)
