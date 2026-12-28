@@ -68,10 +68,11 @@ def project(cookie, csrf, source):
 def main(application):
     assert os.geteuid() == 0 and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
     assert request("/dashboard/projects", 302)[0]["Location"].endswith("/login")
-    for path in ("/api/v1/projects", "/api/v1/workspaces", "/api/v1/alerts/overview"):
+    for path in ("/api/v1/projects", "/api/v1/workspaces", "/api/v1/alerts/overview",
+                 "/api/v1/monitoring/platform/overview", "/api/v1/alerts/platform/overview"):
         request(path, 401)
-    for path in ("/api/v1/auth/session", "/api/v1/health/ready", "/metrics", "/health", "/api/v1/monitoring/platform/overview",
-                 "/api/v1/alerts/platform/overview", "/api/v1/internal", "/_cloudpilot_session"):
+    for path in ("/api/v1/auth/session", "/api/v1/health/ready", "/metrics", "/health",
+                 "/api/v1/internal", "/_cloudpilot_session"):
         request(path, 404)
     headers, _ = request("/api/v1/auth/github/start", 302)
     redirect = urlsplit(headers["Location"])
