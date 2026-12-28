@@ -215,21 +215,38 @@ function multiTenantHostingRuntime(config: HostingConfig, runtime: HostingRuntim
   if (!config.multiTenant || !isIsolatedExecutionBindHost(runtime.hostBindingAddress)) return false;
   const repository = runtime.deployment.project.repository;
   const preparation = runtime.deployment.sourcePreparation;
-  return repository?.provider.toLowerCase() === "github" &&
+  const identityVerified = repository?.provider.toLowerCase() === "github" &&
     !!repository.fullName &&
-    repository.installation?.status === "ACTIVE" &&
     !!preparation?.repositoryFullName &&
-    preparation.repositoryFullName.toLowerCase() === repository.fullName.toLowerCase() &&
-    verifiedRuntimeIdentity(runtime);
+    preparation.repositoryFullName.toLowerCase() === repository.fullName.toLowerCase();
+  if (!identityVerified) return false;
+  if (repository.sourceType === "PUBLIC_GIT") {
+    // Public Git workloads publish routes under the same
+    // dynamic policy as deployment: the operator flag, an
+    // isolated bind host, no GitHub App installation, a
+    // non-archived repository with a valid GitHub id, and
+    // the verified runtime identity chain. No per-project
+    // approval entry is required.
+    return config.publicGitTrustedExecutionEnabled === true &&
+      repository.installation === null && repository.isArchived === false &&
+      typeof repository.externalId === "string" && /^[1-9][0-9]{0,19}$/u.test(repository.externalId) &&
+      verifiedRuntimeIdentity(runtime);
+  }
+  return repository.installation?.status === "ACTIVE" && verifiedRuntimeIdentity(runtime);
 }
 
 export function approvedHostingRuntime(config: HostingConfig, runtime: HostingRuntime): boolean {
   const approval = config.approvals.get(runtime.projectId);
   const { project, sourcePreparation, commitSha } = runtime.deployment;
-  if (project.repository?.sourceType === "PUBLIC_GIT" &&
+  const isPublicGit = project.repository?.sourceType === "PUBLIC_GIT";
+  if (isPublicGit &&
       (!hostingProjectEligible(config, { id: runtime.projectId, repository: project.repository }) ||
        !isIsolatedExecutionBindHost(runtime.hostBindingAddress))) return false;
-  if (approval) {
+  // In multi-tenant mode public Git projects are authorized
+  // dynamically; a stale or mismatched approval entry must
+  // not restrict self-service deployments. Outside
+  // multi-tenant mode the legacy approval entry still gates.
+  if (approval && !(isPublicGit && config.multiTenant)) {
     return project.repository?.provider.toLowerCase() === "github" &&
       project.repository.fullName?.toLowerCase() === approval.repository && project.repository.externalId === approval.repositoryId &&
       sourcePreparation?.repositoryFullName.toLowerCase() === approval.repository &&
@@ -267,9 +284,20 @@ export function hostingProjectEligible(
   const source = project.repository;
   if (source?.sourceType === "PUBLIC_GIT") {
     const approval = config.approvals.get(project.id);
-    return config.publicGitTrustedExecutionEnabled === true && !!approval &&
+    if (approval &&
+        config.publicGitTrustedExecutionEnabled === true &&
+        source.provider.toLowerCase() === "github" && source.installation === null && source.isArchived === false &&
+        source.fullName?.toLowerCase() === approval.repository && source.externalId === approval.repositoryId) {
+      return true;
+    }
+    // Self-service public Git projects need no approval
+    // entry: dynamic policy plus multi-tenant isolated
+    // hosting mode is sufficient. Runtime-level checks in
+    // approvedHostingRuntime still enforce the isolated
+    // bind host and verified identity chain.
+    return config.multiTenant === true && config.publicGitTrustedExecutionEnabled === true &&
       source.provider.toLowerCase() === "github" && source.installation === null && source.isArchived === false &&
-      source.fullName?.toLowerCase() === approval.repository && source.externalId === approval.repositoryId;
+      !!source.fullName && typeof source.externalId === "string" && /^[1-9][0-9]{0,19}$/u.test(source.externalId);
   }
   if (config.approvals.has(project.id)) return true;
   if (!config.multiTenant) return false;

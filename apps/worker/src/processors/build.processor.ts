@@ -75,6 +75,8 @@ import { inferLogLevel } from "../logging/normalize.js";
 
 import { emitSystemLog } from "../logging/system-logs.js";
 
+import { deferJobForRetry } from "./retry-deferral.js";
+
 // ==================================================
 // Constants
 // ==================================================
@@ -107,6 +109,8 @@ export interface BuildProcessorContext {
 export interface ProcessBuildOptions {
   executor: BuildExecutor;
   workspace: WorkspaceManager;
+  /** BullMQ worker token, required for rate-limit-aware job deferral. */
+  jobToken?: string | undefined;
 }
 
 export type ProcessBuildResultStatus =
@@ -1114,6 +1118,7 @@ async function resolveBuildSource(
         select: {
           id: true,
           fullName: true,
+          sourceType: true,
         },
       },
     },
@@ -1149,6 +1154,20 @@ async function resolveBuildSource(
   });
 
   if (!authResult.authorized) {
+    // AUTHORIZATION_STALE is a transient verification
+    // failure (for example GitHub rate limiting), not a
+    // denial. It maps to the retryable BUILDER_UNAVAILABLE
+    // code and carries rate-limit reset guidance so the
+    // job can be deferred instead of permanently failed.
+    // Genuine denials remain permanent.
+    if (authResult.blocker === "AUTHORIZATION_STALE") {
+      throw new BuildError(
+        "BUILDER_UNAVAILABLE",
+        authResult.message,
+        { retryAfterMs: authResult.retryAfterMs ?? 30_000 },
+      );
+    }
+
     // Map worker authorization blocker to build error code
     const buildErrorCode = authResult.blocker === "REPOSITORY_ACCESS_DENIED"
       ? "BUILD_POLICY_VIOLATION"
@@ -1190,10 +1209,15 @@ async function resolveBuildSource(
     );
   }
 
-  const trustedLocalEligible = isWorkerTrustedLocalEligible(
-    repositoryFullName,
-    workerEnv.BUILD_TRUSTED_REPOSITORIES,
-  );
+  // Public Git repositories are untrusted by definition
+  // and must always execute on the verified isolated
+  // backend, never on the control-plane builder.
+  const trustedLocalEligible =
+    project.repository.sourceType !== "PUBLIC_GIT" &&
+    isWorkerTrustedLocalEligible(
+      repositoryFullName,
+      workerEnv.BUILD_TRUSTED_REPOSITORIES,
+    );
 
   /**
    * Execution path selection.
@@ -2724,11 +2748,11 @@ export async function processBuildJob(
       isRetryableBuildFailure(
         buildError.code,
       ) &&
-      hasBuildRetryBudget(
+      (hasBuildRetryBudget(
         job,
 
         claim.buildAttempt,
-      );
+      ) || buildError.retryAfterMs !== null);
 
     // Failure, cancellation and retry outcomes are
     // determined by the fenced settlement transaction.
@@ -2768,6 +2792,14 @@ export async function processBuildJob(
     }
 
     if (settled === "retry") {
+      if (buildError.retryAfterMs !== null) {
+        await deferJobForRetry(
+          job,
+          options.jobToken,
+          buildError.retryAfterMs,
+          "Build authorization",
+        );
+      }
       throw new TransientJobError(
         `Build failed: ${buildError.code}`,
       );

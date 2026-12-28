@@ -113,11 +113,17 @@ export function isRetryableRuntimeFailure(
 export class RuntimeDeploymentError extends Error {
   readonly code: RuntimeFailureCode;
   readonly retryable: boolean;
+  /**
+   * Upstream-suggested delay before the next attempt,
+   * in milliseconds. Present only for failures that
+   * carry explicit rate-limit/reset guidance.
+   */
+  readonly retryAfterMs: number | null;
 
   constructor(
     code: RuntimeFailureCode,
     message?: string,
-    options?: ErrorOptions,
+    options?: ErrorOptions & { retryAfterMs?: number },
   ) {
     const normalizedCode =
       normalizeRuntimeFailureCode(code);
@@ -133,6 +139,8 @@ export class RuntimeDeploymentError extends Error {
 
     this.retryable =
       isRetryableRuntimeFailure(normalizedCode);
+
+    this.retryAfterMs = options?.retryAfterMs ?? null;
 
     Error.captureStackTrace?.(
       this,

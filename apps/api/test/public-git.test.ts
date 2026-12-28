@@ -57,18 +57,66 @@ test("public source identity is anonymous, fixed-origin, and verified against Gi
   assert.ok(calls.every((url) => url.toLowerCase() === "https://api.github.com/repos/fixture-org/examples"));
 });
 
-test("public execution requires the disabled-by-default gate, repository name, and stable GitHub ID", () => {
+test("public Git requests use conditional ETags, deduplicate in-flight calls, and expose rate-limit reset guidance", async (t) => {
+  const fullName = "fixture-org/etag-probe";
+  const etagRepo = { ...repository, id: 991, full_name: fullName };
+  const seen: { url: string; ifNoneMatch: string | null }[] = [];
+  let upstreamCalls = 0;
+  let mode: "ok" | "not-modified" | "limited" = "ok";
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, options?: RequestInit) => {
+    upstreamCalls++;
+    const headers = new Headers(options?.headers);
+    seen.push({ url: String(input), ifNoneMatch: headers.get("if-none-match") });
+    if (mode === "limited") {
+      return new Response("rate limited", { status: 429, headers: { "retry-after": "120" } });
+    }
+    if (mode === "not-modified" || headers.get("if-none-match") === "\"v1\"") {
+      return new Response(null, { status: 304, headers: { etag: "\"v1\"" } });
+    }
+    return Response.json(etagRepo, { headers: { etag: "\"v1\"" } });
+  });
+
+  const first = await getPublicGitRepository(fullName);
+  assert.equal(first.id, "991");
+  assert.equal(seen[0]?.ifNoneMatch, null);
+
+  // A second call revalidates conditionally; GitHub's 304
+  // answer replays the cached body without a fresh download.
+  mode = "not-modified";
+  const second = await getPublicGitRepository(fullName);
+  assert.equal(second.id, "991");
+  assert.equal(second.canonicalUrl, first.canonicalUrl);
+  assert.equal(seen.at(-1)?.ifNoneMatch, "\"v1\"");
+
+  // Concurrent identical requests share one upstream call.
+  const before = upstreamCalls;
+  const [a, b] = await Promise.all([getPublicGitRepository(fullName), getPublicGitRepository(fullName)]);
+  assert.equal(a.id, b.id);
+  assert.equal(upstreamCalls - before <= 1, true);
+
+  // Rate-limit responses carry the server-suggested delay.
+  mode = "limited";
+  await assert.rejects(getPublicGitRepository(`${fullName}-limited`), (error: unknown) => {
+    assert.equal((error as { code?: string }).code, "GITHUB_RATE_LIMITED");
+    const retryAfterMs = (error as { retryAfterMs?: number }).retryAfterMs;
+    assert.ok(typeof retryAfterMs === "number" && retryAfterMs > 100_000 && retryAfterMs <= 120_000);
+    return true;
+  });
+});
+
+test("public execution requires the disabled-by-default gate and a valid public repository identity", () => {
   const source = { fullName: "Fixture-Org/Examples", id: "817", archived: false };
-  const config = { enabled: true, trustedRepositories: ["fixture-org/examples"], trustedRepositoryIds: ["817"] };
+  const config = { enabled: true };
   assert.equal(publicGitTrustedExecutionAllowed(source, config), true);
   for (const denied of [
-    { ...config, enabled: false }, { ...config, trustedRepositories: [] }, { ...config, trustedRepositoryIds: ["818"] },
-  ]) assert.equal(publicGitTrustedExecutionAllowed(source, denied), false);
-  assert.equal(publicGitTrustedExecutionAllowed({ ...source, archived: true }, config), false);
-  assert.equal(publicGitTrustPolicyId(config), publicGitTrustPolicyId({
-    trustedRepositories: ["FIXTURE-ORG/Examples", "fixture-org/examples"], trustedRepositoryIds: ["817", "817"],
-  }));
-  assert.notEqual(publicGitTrustPolicyId(config), publicGitTrustPolicyId({ ...config, trustedRepositoryIds: ["818"] }));
+    { ...source, fullName: null }, { ...source, archived: true }, { ...source, id: "0" }, { ...source, id: "not-a-number" },
+    { ...source, fullName: "not a repo" },
+  ]) assert.equal(publicGitTrustedExecutionAllowed(denied, config), false);
+  assert.equal(publicGitTrustedExecutionAllowed(source, { enabled: false }), false);
+  // The trust policy identifier is a stable versioned constant:
+  // it no longer depends on operator-managed repository lists.
+  assert.equal(publicGitTrustPolicyId(), publicGitTrustPolicyId());
+  assert.match(publicGitTrustPolicyId(), /^[a-f0-9]{64}$/u);
 });
 
 test("public preview and deployment resolve branches and commits with shared framework detection", async (t) => {

@@ -20,7 +20,7 @@ test("public import and manual deployment enforce the active workspace and publi
   Object.assign(process.env, {
     NODE_ENV: "test", DATABASE_URL: databaseUrl, REDIS_URL: "redis://127.0.0.1:1",
     LOG_LEVEL: "silent", API_VERSION: "v1", PUBLIC_GIT_TRUSTED_EXECUTION_ENABLED: String(executionEnabled),
-    BUILD_TRUSTED_REPOSITORIES: "fixture-org/fixture-repo", PUBLIC_GIT_TRUSTED_REPOSITORY_IDS: String(stableRepositoryId),
+    BUILD_TRUSTED_REPOSITORIES: "fixture-org/fixture-repo",
     AWS_INVENTORY_ENABLED: "false", AWS_EC2_METADATA_DISABLED: "true",
   });
   const { prisma, disconnectDatabase } = await import("@cloudpilot/database");
@@ -58,8 +58,7 @@ test("public import and manual deployment enforce the active workspace and publi
     const nativeFetch = globalThis.fetch;
     let githubRequests = 0;
     let githubId = stableRepositoryId;
-    const trustedPolicy = publicGitTrustPolicyId({ trustedRepositories: ["fixture-org/fixture-repo"],
-      trustedRepositoryIds: [String(stableRepositoryId)] });
+    const trustedPolicy = publicGitTrustPolicyId();
     const primaryWorker: { id: string; policyId?: string } = { id: "public-git-fixture" };
     const otherWorker: { id: string; policyId?: string } = { id: "other-worker" };
     const workers = [primaryWorker];

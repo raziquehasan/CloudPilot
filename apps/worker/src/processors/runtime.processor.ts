@@ -47,6 +47,7 @@ import { bootRuntimeEligible, requireBootAdmission } from "../runtime/infrastruc
 import { interruptedByInfrastructure } from "../runtime/infrastructure-boot-policy.js";
 import { observeMaintenanceState } from "../maintenance/maintenance-state.js";
 import { verifyWorkerPublicGitSource } from "../authorization/public-git-authorization.js";
+import { deferJobForRetry } from "./retry-deferral.js";
 import { IsolatedBackendError } from "../execution/isolated-backend.js";
 import { lifecycleEffectObserved } from "../runtime/runtime-lifecycle-policy.js";
 import type { RuntimeExecutor } from "../runtime/runtime-executor.js";
@@ -103,6 +104,8 @@ export interface RuntimeProcessorContext {
 export interface ProcessRuntimeOptions {
   executor: RuntimeExecutor;
   bootDispatchAllowed?: () => Promise<boolean>;
+  /** BullMQ worker token, required for rate-limit-aware job deferral. */
+  jobToken?: string | undefined;
 }
 
 async function initializeHealthAfterStart(payload: RuntimeJob, readyAt: Date, executor: RuntimeExecutor, signal: AbortSignal) {
@@ -980,7 +983,7 @@ export async function processRuntimeJob(
         project: {
           select: {
             repository: {
-              select: { id: true, fullName: true },
+              select: { id: true, fullName: true, sourceType: true },
             },
           },
         },
@@ -1024,16 +1027,34 @@ export async function processRuntimeJob(
     });
 
     if (!authorization.authorized) {
+      // AUTHORIZATION_STALE is a transient verification
+      // failure (for example GitHub rate limiting), not a
+      // denial. It maps to the retryable RUNTIME_UNAVAILABLE
+      // code and carries rate-limit reset guidance so the
+      // job can be deferred instead of permanently failed.
+      // Genuine denials remain permanent.
+      if (authorization.blocker === "AUTHORIZATION_STALE") {
+        throw new RuntimeDeploymentError(
+          "RUNTIME_UNAVAILABLE",
+          authorization.message,
+          { retryAfterMs: authorization.retryAfterMs ?? 30_000 },
+        );
+      }
       throw new RuntimeDeploymentError(
         "RUNTIME_ACCESS_DENIED",
         authorization.message,
       );
     }
 
-    const trustedLocalEligible = isWorkerTrustedLocalEligible(
-      repository.fullName ?? "",
-      workerEnv.BUILD_TRUSTED_REPOSITORIES,
-    );
+    // Public Git repositories are untrusted by definition
+    // and must always execute on the verified isolated
+    // backend, never as trusted-local workloads.
+    const trustedLocalEligible =
+      repository.sourceType !== "PUBLIC_GIT" &&
+      isWorkerTrustedLocalEligible(
+        repository.fullName ?? "",
+        workerEnv.BUILD_TRUSTED_REPOSITORIES,
+      );
 
     if (!workerEnv.RUNTIME_TRUSTED_LOCAL_ONLY) {
       throw new RuntimeDeploymentError(
@@ -1347,7 +1368,7 @@ export async function processRuntimeJob(
     const retryable =
       !containerCreationStarted &&
       (runtimeError.retryable || interrupted) &&
-      hasRuntimeRetryBudget(job);
+      (hasRuntimeRetryBudget(job) || runtimeError.retryAfterMs !== null);
 
     let settled: SettlementResult;
 
@@ -1388,6 +1409,14 @@ export async function processRuntimeJob(
     }
 
     if (settled === "retry") {
+      if (runtimeError.retryAfterMs !== null) {
+        await deferJobForRetry(
+          job,
+          options.jobToken,
+          runtimeError.retryAfterMs,
+          "Runtime authorization",
+        );
+      }
       throw new TransientJobError(
         `Container deployment failed: ${runtimeError.code}`,
       );

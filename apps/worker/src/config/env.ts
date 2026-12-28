@@ -623,7 +623,6 @@ const envSchema = z
 
     BUILD_TRUSTED_REPOSITORIES: csvEnv([]),
     PUBLIC_GIT_TRUSTED_EXECUTION_ENABLED: booleanEnv(false),
-    PUBLIC_GIT_TRUSTED_REPOSITORY_IDS: csvEnv([]),
 
     BUILD_PLATFORM: z
       .string()

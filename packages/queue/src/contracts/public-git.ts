@@ -14,9 +14,21 @@ export const publicGitBranch = z.string().min(1).max(255).refine((branch) =>
 );
 
 export class PublicGitError extends Error {
-  constructor(readonly status: number, readonly code: string, message: string) {
+  /**
+   * Server-suggested delay before the next attempt, in
+   * milliseconds, derived from GitHub rate-limit headers.
+   * Undefined when GitHub did not provide guidance.
+   */
+  readonly status: number;
+  readonly code: string;
+  readonly retryAfterMs: number | undefined;
+
+  constructor(status: number, code: string, message: string, retryAfterMs?: number) {
     super(message);
     this.name = "PublicGitError";
+    this.status = status;
+    this.code = code;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -58,6 +70,144 @@ export function publicGitRepoPath(identity: ReturnType<typeof publicGitIdentity>
   return `/repos/${identity.owner}/${identity.name}`;
 }
 
+// ==================================================
+// GitHub response cache and request deduplication
+// ==================================================
+//
+// Anonymous GitHub API access is limited to 60
+// requests per hour per egress IP, shared by every
+// CloudPilot user and pipeline stage. Two mitigations
+// keep self-service deployment inside that budget:
+//
+// - Conditional requests: cached ETags are replayed as
+//   If-None-Match. GitHub answers 304 Not Modified
+//   without consuming primary rate-limit quota, and a
+//   304 is only returned while the resource ETag is
+//   unchanged — cached metadata is never stale relative
+//   to GitHub's own revision of the repository.
+// - In-flight deduplication: concurrent identical GETs
+//   share one upstream request.
+//
+// The cache is bounded, in-memory and per-process. It
+// stores response bodies only; authorization is still
+// revalidated against GitHub on every call, so revocation
+// or visibility changes are observed as soon as GitHub's
+// ETag changes (which it does on every repository update).
+
+const GITHUB_RESPONSE_CACHE_MAX_ENTRIES = 2_000;
+
+interface GitHubCachedResponse {
+  etag: string;
+  body: string;
+  hasNextPage: boolean;
+}
+
+const githubResponseCache = new Map<string, GitHubCachedResponse>();
+
+interface GitHubFetchResult {
+  status: number;
+  ok: boolean;
+  etag: string | undefined;
+  body: string;
+  hasNextPage: boolean;
+  rateLimited: boolean;
+  retryAfterMs: number | undefined;
+}
+
+const githubInflight = new Map<string, Promise<GitHubFetchResult>>();
+
+function cacheGitHubResponse(key: string, entry: GitHubCachedResponse): void {
+  githubResponseCache.delete(key);
+  githubResponseCache.set(key, entry);
+  while (githubResponseCache.size > GITHUB_RESPONSE_CACHE_MAX_ENTRIES) {
+    const oldest = githubResponseCache.keys().next().value;
+    if (oldest === undefined) break;
+    githubResponseCache.delete(oldest);
+  }
+}
+
+function parseRetryAfterMs(headers: Headers): number | undefined {
+  const retryAfter = headers.get("retry-after");
+  if (retryAfter !== null) {
+    const seconds = Number(retryAfter.trim());
+    if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1_000;
+    const date = Date.parse(retryAfter);
+    if (Number.isFinite(date)) return Math.max(0, date - Date.now());
+  }
+  const reset = headers.get("x-ratelimit-reset");
+  if (reset !== null) {
+    const epochSeconds = Number(reset.trim());
+    if (Number.isFinite(epochSeconds) && epochSeconds > 0) {
+      return Math.max(0, epochSeconds * 1_000 - Date.now());
+    }
+  }
+  return undefined;
+}
+
+async function fetchGitHubBody(
+  url: URL,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<GitHubFetchResult> {
+  const response = await fetch(url.href, {
+    redirect: "manual",
+    credentials: "omit",
+    headers: {
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "CloudPilot",
+      ...(githubResponseCache.get(url.href)?.etag
+        ? { "If-None-Match": githubResponseCache.get(url.href)!.etag }
+        : {}),
+    },
+    signal,
+  });
+
+  const etag = response.headers.get("etag") ?? undefined;
+  const hasNextPage = /\brel="next"/u.test(response.headers.get("link") ?? "");
+  const rateLimited =
+    response.status === 429 ||
+    (response.status === 403 &&
+      (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")));
+  const retryAfterMs = rateLimited ? parseRetryAfterMs(response.headers) : undefined;
+
+  if (response.status === 304) {
+    await response.body?.cancel().catch(() => undefined);
+    return { status: 304, ok: false, etag, body: "", hasNextPage, rateLimited, retryAfterMs };
+  }
+
+  const reader = response.body?.getReader();
+  if (!reader) {
+    return { status: response.status, ok: response.ok, etag, body: "", hasNextPage, rateLimited, retryAfterMs };
+  }
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return { status: 502, ok: false, etag, body: "", hasNextPage, rateLimited, retryAfterMs };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+  return {
+    status: response.status,
+    ok: response.ok,
+    etag,
+    body: Buffer.concat(chunks).toString("utf8"),
+    hasNextPage,
+    rateLimited,
+    retryAfterMs,
+  };
+}
+
 // Only server-built paths against the fixed GitHub API origin are accepted.
 export async function publicGitRequest<T>(path: string, schema: z.ZodType<T>, options: {
   error?: PublicGitError;
@@ -74,48 +224,131 @@ export async function publicGitRequest<T>(path: string, schema: z.ZodType<T>, op
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   const maxBytes = options.maxBytes ?? 1024 * 1024;
   const unavailable = () => new PublicGitError(503, "GITHUB_UNAVAILABLE", "GitHub could not complete the request. Try again shortly.");
+
+  // Custom fetch implementations (tests) bypass the shared
+  // cache and deduplication so injected responses stay exact.
+  if (options.fetchImpl) {
+    return publicGitRequestUncached(url, schema, { ...options, fetchImpl: options.fetchImpl, signal, maxBytes }, unavailable);
+  }
+
+  const cacheKey = url.href;
+  const cached = githubResponseCache.get(cacheKey);
+
+  let inflight = githubInflight.get(cacheKey);
+  if (!inflight) {
+    inflight = fetchGitHubBody(url, maxBytes, signal)
+      .catch(() => ({ status: 0, ok: false, etag: undefined, body: "", hasNextPage: false, rateLimited: false, retryAfterMs: undefined }) as GitHubFetchResult);
+    githubInflight.set(cacheKey, inflight);
+    void inflight.finally(() => {
+      if (githubInflight.get(cacheKey) === inflight) githubInflight.delete(cacheKey);
+    });
+  }
+
+  const result = await inflight;
+  if (result.status === 0) throw unavailable();
+
+  if (result.status === 304) {
+    if (!cached?.etag || result.etag !== cached.etag) throw unavailable();
+    try {
+      return { data: schema.parse(JSON.parse(cached.body)), hasNextPage: cached.hasNextPage };
+    } catch {
+      throw unavailable();
+    }
+  }
+
+  if (result.ok && result.etag && result.body) {
+    cacheGitHubResponse(cacheKey, { etag: result.etag, body: result.body, hasNextPage: result.hasNextPage });
+  } else if (result.ok) {
+    githubResponseCache.delete(cacheKey);
+  }
+
+  return interpretGitHubResponse(result, schema, options, unavailable);
+}
+
+async function publicGitRequestUncached<T>(
+  url: URL,
+  schema: z.ZodType<T>,
+  options: {
+    error?: PublicGitError;
+    fetchImpl: typeof fetch;
+    signal: AbortSignal;
+    maxBytes: number;
+  },
+  unavailable: () => PublicGitError,
+): Promise<{ data: T; hasNextPage: boolean }> {
+  let result: GitHubFetchResult;
   try {
-    const response = await (options.fetchImpl ?? fetch)(url.href, {
+    const response = await options.fetchImpl!(url.href, {
       redirect: "manual",
       credentials: "omit",
       headers: { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "CloudPilot" },
-      signal,
+      signal: options.signal,
     });
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
-      if (response.status === 429 || (response.status === 403 &&
-        (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")))) {
-        throw new PublicGitError(429, "GITHUB_RATE_LIMITED", "GitHub’s public API rate limit was reached. Try again later.");
-      }
-      if (response.status === 301 || response.status === 308) {
-        throw new PublicGitError(409, "REPOSITORY_MOVED", "The repository moved. Verify its current GitHub address before importing it again.");
-      }
-      if ([404, 409, 422].includes(response.status) && options.error) throw options.error;
-      if ([401, 403, 451].includes(response.status)) {
-        throw new PublicGitError(403, "REPOSITORY_ACCESS_DENIED", "The repository is private or inaccessible on GitHub.");
-      }
-      throw unavailable();
-    }
     const reader = response.body?.getReader();
-    if (!reader) throw unavailable();
     const chunks: Uint8Array[] = [];
     let size = 0;
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        size += value.byteLength;
-        if (size > maxBytes) throw unavailable();
-        chunks.push(value);
+    if (reader) {
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.byteLength;
+          if (size > options.maxBytes) throw unavailable();
+          chunks.push(value);
+        }
+      } finally {
+        await reader.cancel().catch(() => undefined);
+        reader.releaseLock();
       }
-    } finally {
-      await reader.cancel().catch(() => undefined);
-      reader.releaseLock();
     }
-    const data = schema.parse(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-    return { data, hasNextPage: /\brel="next"/u.test(response.headers.get("link") ?? "") };
+    result = {
+      status: response.status,
+      ok: response.ok,
+      etag: response.headers.get("etag") ?? undefined,
+      body: Buffer.concat(chunks).toString("utf8"),
+      hasNextPage: /\brel="next"/u.test(response.headers.get("link") ?? ""),
+      rateLimited:
+        response.status === 429 ||
+        (response.status === 403 &&
+          (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after"))),
+      retryAfterMs:
+        response.status === 429 ||
+        (response.status === 403 &&
+          (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")))
+          ? parseRetryAfterMs(response.headers)
+          : undefined,
+    };
+    if (result.status === 304) throw unavailable();
   } catch (error) {
     if (error instanceof PublicGitError) throw error;
+    throw unavailable();
+  }
+  return interpretGitHubResponse(result, schema, options, unavailable);
+}
+
+function interpretGitHubResponse<T>(
+  result: GitHubFetchResult,
+  schema: z.ZodType<T>,
+  options: { error?: PublicGitError },
+  unavailable: () => PublicGitError,
+): { data: T; hasNextPage: boolean } {
+  if (!result.ok) {
+    if (result.rateLimited) {
+      throw new PublicGitError(429, "GITHUB_RATE_LIMITED", "GitHub’s public API rate limit was reached. Try again later.", result.retryAfterMs);
+    }
+    if (result.status === 301 || result.status === 308) {
+      throw new PublicGitError(409, "REPOSITORY_MOVED", "The repository moved. Verify its current GitHub address before importing it again.");
+    }
+    if ([404, 409, 422].includes(result.status) && options.error) throw options.error;
+    if ([401, 403, 451].includes(result.status)) {
+      throw new PublicGitError(403, "REPOSITORY_ACCESS_DENIED", "The repository is private or inaccessible on GitHub.");
+    }
+    throw unavailable();
+  }
+  try {
+    const data = schema.parse(JSON.parse(result.body));
+    return { data, hasNextPage: result.hasNextPage };
+  } catch {
     throw unavailable();
   }
 }
@@ -143,22 +376,34 @@ export async function getPublicGitRepository(fullName: string, options: {
   };
 }
 
-type PublicGitTrustPolicy = {
-  trustedRepositories: readonly string[];
-  trustedRepositoryIds: readonly string[];
-};
-
-export function publicGitTrustPolicyId(policy: PublicGitTrustPolicy): string {
-  const names = [...new Set(policy.trustedRepositories.map((entry) => entry.trim().toLowerCase()))].sort();
-  const ids = [...new Set(policy.trustedRepositoryIds)].sort();
-  return createHash("sha256").update(JSON.stringify([names, ids])).digest("hex");
+/**
+ * Public Git execution is authorized dynamically: the
+ * global feature flag plus a live-verified public
+ * repository identity are sufficient. Per-repository
+ * and per-project allowlists were removed; isolation is
+ * enforced by the verified isolated build/runtime
+ * backends, not by repository identity lists.
+ *
+ * The policy identifier is a stable versioned constant
+ * shared by the API and worker heartbeats. It no longer
+ * depends on operator-managed lists, so API and worker
+ * configurations cannot drift apart.
+ */
+export function publicGitTrustPolicyId(): string {
+  return createHash("sha256")
+    .update("cloudpilot:public-git:dynamic-policy:v1")
+    .digest("hex");
 }
 
 export function publicGitTrustedExecutionAllowed(repository: { fullName: string | null; id: string; archived: boolean },
-  config: PublicGitTrustPolicy & { enabled: boolean },
+  config: { enabled: boolean },
 ): boolean {
-  const fullName = repository.fullName?.toLowerCase();
-  return config.enabled && !repository.archived && !!fullName &&
-    config.trustedRepositoryIds.includes(repository.id) &&
-    config.trustedRepositories.some((entry) => entry.trim().toLowerCase() === fullName);
+  if (!config.enabled || repository.archived || !repository.fullName) return false;
+  if (!publicGitRepositoryId.safeParse(repository.id).success) return false;
+  try {
+    publicGitIdentity(repository.fullName);
+  } catch {
+    return false;
+  }
+  return true;
 }

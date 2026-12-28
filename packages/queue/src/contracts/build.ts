@@ -115,11 +115,17 @@ export function isRetryableBuildFailure(
 export class BuildError extends Error {
   readonly code: BuildFailureCode;
   readonly retryable: boolean;
+  /**
+   * Upstream-suggested delay before the next attempt,
+   * in milliseconds. Present only for failures that
+   * carry explicit rate-limit/reset guidance.
+   */
+  readonly retryAfterMs: number | null;
 
   constructor(
     code: BuildFailureCode,
     message?: string,
-    options?: ErrorOptions,
+    options?: ErrorOptions & { retryAfterMs?: number },
   ) {
     const normalizedCode =
       normalizeBuildFailureCode(code);
@@ -133,6 +139,7 @@ export class BuildError extends Error {
     this.code = normalizedCode;
     this.retryable =
       isRetryableBuildFailure(normalizedCode);
+    this.retryAfterMs = options?.retryAfterMs ?? null;
 
     Error.captureStackTrace?.(this, BuildError);
   }
