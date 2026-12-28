@@ -19,7 +19,7 @@ CloudPilot can recover an existing authorized isolated runtime after a verified 
 2. Stage the control-plane candidate and matching isolated-backend image and verify their signed manifests and release evidence. Keep the existing backend ID, state and image registry and network identity. Apply the additive migration `20261219100000_infrastructure_boot_recovery` through the signed migration runner. Verify the migration executor owns the runtime and lifecycle tables and lifecycle action enum before applying the migration. Verify role grants and the existing admission/fence triggers. The signed migration runner accepts only contiguous already-applied migration prefixes, verifies the exact target ledger after application, and checks the configured worker role can insert on the intent/outbox. The additional worker grants are `INSERT` on the two existing intent/outbox tables, with the existing submission guards still enforced.
 3. Under operator approval, install the reviewed isolated-backend infrastructure files using `infrastructure/isolated-backend/install.sh`. This installs the systemd Docker drop-in and generation recorder and establishes the active invocation without restarting Docker. Verify the deployed file checksums with `verify.sh`. Confirm the backend's existing `STATE_ROOT` bind mount maps the host's `/var/lib/cloudpilot-isolated/state` into the backend. The root-owned mode-0644 marker must be visible to the backend, and the backend's `/proc/sys/kernel/random/boot_id` must match the host. Keep the Docker socket access limited to the existing isolated backend. No new mount into tenant containers is required.
 4. Verify Docker's effective unit with `systemctl cat docker.service` and `systemctl show docker.service -p InvocationID -p ExecStop -p ExecStartPost`. Ensure the generation recorder runs before the daemon is terminated during a normal stop. The hook is observational and will not block a Docker lifecycle on failure. Verify there is a valid active marker, with the current boot and invocation, using the runtime-authenticated `GET /v1/containers/{immutableId}/boot-evidence`. Do not print the bearer token or copy the state files out of the host.
-5. Keep `INFRASTRUCTURE_BOOT_RECOVERY_ENABLED=false` through the baseline signed cutover. To activate, include a root-owned mode-0600 `feature-activations.json` in the reviewed release inputs, bound to the exact signed release commit and authorization receipt, containing the worker assignment `{ "role": "worker", "flag": "INFRASTRUCTURE_BOOT_RECOVERY_ENABLED", "value": "true" }`. Set the matching effective flag in the worker service’s existing fingerprinted environment file before recording release evidence and have the signed verifier validate it. Keep `AUTO_RECOVERY_ENABLED=false` and preserve all Persona configuration. Activation requires `RUNTIME_ENABLED=true`, `RUNTIME_EXECUTOR=isolated`, pinned `ISOLATED_BACKEND_ID` and verified strong isolation, resource and network limitations.
+5. Keep `INFRASTRUCTURE_BOOT_RECOVERY_ENABLED=false` through the baseline signed cutover. To activate, include a root-owned mode-0600 `feature-activations.json` in the reviewed release inputs, bound to the exact signed release commit and authorization receipt, containing the worker assignment `{ "role": "worker", "flag": "INFRASTRUCTURE_BOOT_RECOVERY_ENABLED", "value": "true" }`. Set the matching effective flag in the worker serviceï¿½s existing fingerprinted environment file before recording release evidence and have the signed verifier validate it. Keep `AUTO_RECOVERY_ENABLED=false` and preserve all Persona configuration. Activation requires `RUNTIME_ENABLED=true`, `RUNTIME_EXECUTOR=isolated`, pinned `ISOLATED_BACKEND_ID` and verified strong isolation, resource and network limitations.
 6. Open the established maintenance barriers using the release procedure and allow the initial authoritative reconciliation to finish. Confirm eligible live applications have non-null desired state, generation and Docker startup evidence before relying on automatic recovery. A previously stopped runtime without historical evidence needs the separate operator procedure.
 
 Read-only DB observations (use the approved scoped database observer):
@@ -42,6 +42,25 @@ Use the deployment API and dashboard to observe queued, issuing and review state
 Use the separately approved feature rollback and maintenance procedure. Wait for boot intents to settle while admission is open, then close admission and allow already executing runtime operations to settle under the current signed release before sealing dispatch. If a queued boot intent or interrupted replay remains after closing admission, follow the approved maintenance procedure to reopen and settle it before closing again. Verify no unresolved lifecycle intent (`PENDING`, `ISSUING`, `REVIEW`), scheduled dispatch row or active execution lease remains using the existing release evidence gates. If work is unresolved, retain the current release and use the operator review procedure, verifying the actual container and intent outcome before settling through the authorized release tooling. Do not edit an observed state or mark an intent successful without identity and readiness proof.
 
 Remove the approved boot flag assignment from the next fingerprinted release inputs and verify the worker effective value is false. Restore the previously approved control-plane and backend artifacts through the signed rollback runner. Retain the additive schema and its migration ledger. The previous worker ignores the new columns, and the distinct boot action and release drain gate protect older processors from boot dispatch. A subsequent activation must re-establish live baselines. The observational Docker hook can remain installed with recovery disabled, or be removed under a separate approved infrastructure rollback by restoring the previous systemd drop-in configuration and reloading systemd. A Docker restart is unnecessary for disabling recovery.
+
+## Proposed in-place acceptance alternative
+
+The [controlled in-place recovery acceptance proposal](in-place-recovery-acceptance.md)
+describes a narrower acceptance path using the existing
+production topology.
+
+This alternative requires explicit release-specific owner
+approval, independent review of residual risks, signed release
+compatibility, verified backup and rollback readiness.
+
+It does not constitute disposable acceptance or automatically
+authorize production activation. The existing acceptance
+requirement remains effective until the alternative is
+formally approved.
+
+Unsafe production fault injection remains prohibited.
+Unexecuted acceptance cases must be recorded as NOT RUN.
+
 
 ## Disposable acceptance matrix
 
