@@ -1076,6 +1076,28 @@ export function applyAssistantEvidenceBudget(
     };
     if (size > budgetChars) trimToFit(deployments?.items);
     if (size > budgetChars) trimToFit(projects?.items);
+    // Refresh omission markers for guarantee-time trims before the final
+    // size checks so marker metadata can never push the payload over.
+    const refreshMarkers = () => {
+      if (deployments?.items && deployments.items.length < deploymentsBefore) {
+        deployments.budgetOmitted = deploymentsBefore - deployments.items.length;
+        deployments.hasMore = true;
+        deployments.note =
+          "Some deployment records on this page were omitted to fit the assistant context budget. " +
+          "Narrow the query with deploymentStatus or projectId to retrieve them.";
+      }
+      if (projects?.items && projects.items.length < projectsBefore) {
+        projects.budgetOmitted = projectsBefore - projects.items.length;
+        projects.truncated = true;
+      }
+      size = JSON.stringify(clone).length;
+    };
+    refreshMarkers();
+    if (size > budgetChars) {
+      trimToFit(deployments?.items);
+      trimToFit(projects?.items);
+      refreshMarkers();
+    }
     // Empty list wrappers still carry pagination notes; collapse them to
     // a minimal omission marker before falling back entirely.
     if (size > budgetChars && deployments?.items && deployments.items.length === 0) {
@@ -1107,27 +1129,42 @@ export function applyAssistantEvidenceBudget(
                 }
               : pointer]))
         : latest;
-      for (const extra of [
-        { workspace: clone.workspace ?? null, latestDeployments: latest ?? null },
-        { latestDeployments: latest ?? null },
-        { latestDeployments: compactLatest ?? null },
-        { workspace: clone.workspace ?? null },
-        {},
-      ]) {
+      const selectedProject = clone.selectedProject ?? null;
+      const selectedDeployment = clone.selectedDeployment ?? null;
+      // Deployment-scoped queries keep the selected records ahead of
+      // workspace-wide summaries; overview queries keep the latest
+      // deployment pointers ahead of selected detail.
+      const extras = clone.intent === "deployment"
+        ? [
+            { selectedProject, selectedDeployment, latestDeployments: latest ?? null },
+            { selectedProject, selectedDeployment },
+            { workspace: clone.workspace ?? null, latestDeployments: latest ?? null },
+            { latestDeployments: latest ?? null },
+            { latestDeployments: compactLatest ?? null },
+            { workspace: clone.workspace ?? null },
+            {},
+          ]
+        : [
+            {
+              workspace: clone.workspace ?? null,
+              latestDeployments: latest ?? null,
+              selectedProject,
+              selectedDeployment,
+            },
+            { workspace: clone.workspace ?? null, latestDeployments: compactLatest ?? null },
+            { latestDeployments: latest ?? null, selectedProject, selectedDeployment },
+            { latestDeployments: compactLatest ?? null },
+            { latestDeployments: latest ?? null },
+            { selectedProject, selectedDeployment },
+            { workspace: clone.workspace ?? null },
+            {},
+          ];
+      for (const extra of extras) {
         const candidate = { ...base, ...extra, note };
         if (JSON.stringify(candidate).length <= budgetChars) return candidate;
       }
       return { ...base, note };
     }
-  }
-  // Keep omission markers accurate when the hard guarantee trimmed items.
-  if (deployments?.items && deployments.items.length < deploymentsBefore) {
-    deployments.budgetOmitted = deploymentsBefore - deployments.items.length;
-    deployments.hasMore = true;
-  }
-  if (projects?.items && projects.items.length < projectsBefore) {
-    projects.budgetOmitted = projectsBefore - projects.items.length;
-    projects.truncated = true;
   }
   return clone;
 }
