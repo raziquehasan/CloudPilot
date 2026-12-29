@@ -102,6 +102,10 @@ test("public Git authorization deferral settles, reuses attempts and recovers", 
     workspaceId, projectId: project.id, provider: "GITHUB",
     sourceType: "PUBLIC_GIT", externalId: "991", name: "public-app",
     fullName: "fixture-org/never-allowlisted", isArchived: false,
+    githubOwnerLogin: "fixture-org",
+    canonicalUrl: "https://github.com/fixture-org/never-allowlisted",
+    defaultBranch: "main", selectedBranch: "main",
+    importedCommitSha: commitSha,
   } });
   const ownership = { workspaceId, projectId: project.id };
 
