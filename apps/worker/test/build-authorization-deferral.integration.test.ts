@@ -46,6 +46,12 @@ test("public Git authorization deferral settles, reuses attempts and recovers", 
     LOG_RUNTIME_COLLECTION_ENABLED: "false",
     SOURCE_DOWNLOAD_TIMEOUT_MS: "1000",
     QUEUE_EXECUTION_TIMEOUT_MS: "30000",
+    ISOLATED_BACKEND_ID: "fixture-backend",
+    ISOLATED_BUILD_BACKEND_URL: "http://127.0.0.1:1",
+    ISOLATED_RUNTIME_BACKEND_URL: "http://127.0.0.1:1",
+    ISOLATED_BUILD_BACKEND_TOKEN: "fixture-build-token",
+    ISOLATED_RUNTIME_BACKEND_TOKEN: "fixture-runtime-token",
+    ISOLATED_RUNTIME_HOST: "10.1.2.3",
   });
 
   // Drive the real settlement path with a stubbed GitHub verification
