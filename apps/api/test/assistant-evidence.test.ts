@@ -89,8 +89,15 @@ test("evidence budget trims sections until the payload fits", () => {
   const trimmed = applyAssistantEvidenceBudget(big);
   const size = JSON.stringify(trimmed).length;
   assert.ok(size <= ASSISTANT_EVIDENCE_BUDGET_CHARS, `budget exceeded: ${size}`);
-  const deployments = trimmed.deployments as { items: unknown[] };
+  const deployments = trimmed.deployments as { items: unknown[]; hasMore?: boolean; budgetOmitted?: number };
   assert.ok(deployments.items.length <= 5);
+  // Budget omissions are explicit so trimmed history is never
+  // presented as complete.
+  assert.equal(deployments.hasMore, true);
+  assert.ok((deployments.budgetOmitted ?? 0) > 0);
+  const projects = trimmed.projects as { truncated?: boolean; budgetOmitted?: number };
+  assert.equal(projects.truncated, true);
+  assert.ok((projects.budgetOmitted ?? 0) > 0);
   // Original evidence object is not mutated.
   assert.equal((big.deployments.items as unknown[]).length, 10);
 });

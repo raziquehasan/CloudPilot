@@ -188,6 +188,79 @@ function summarizeCompactRuntime(runtime: {
   };
 }
 
+const projectSelect = {
+  id: true, name: true, slug: true, description: true,
+  createdAt: true, updatedAt: true,
+  repository: {
+    select: {
+      provider: true, sourceType: true, fullName: true,
+      selectedBranch: true, defaultBranch: true, isPrivate: true,
+      isArchived: true, language: true, lastSyncedAt: true,
+      installation: { select: { status: true } },
+    },
+  },
+  buildConfiguration: {
+    select: {
+      framework: true, runtime: true, packageManager: true,
+      applicationPort: true, rootDirectory: true, environment: true,
+      buildCommand: true, installCommand: true, startCommand: true,
+      dockerfilePath: true, buildTimeoutSeconds: true,
+    },
+  },
+} satisfies Prisma.ProjectSelect;
+
+type AssistantProjectRow = Prisma.ProjectGetPayload<{ select: typeof projectSelect }>;
+
+function summarizeProject(project: AssistantProjectRow, deploymentCount: number) {
+  return {
+    id: project.id,
+    name: text(project.name, 120),
+    slug: project.slug,
+    description: text(project.description, 200),
+    dashboardPath: dashboardProjectPath(project.id),
+    framework: project.buildConfiguration?.framework ?? null,
+    runtime: project.buildConfiguration?.runtime ?? null,
+    packageManager: project.buildConfiguration?.packageManager ?? null,
+    applicationPort: project.buildConfiguration?.applicationPort ?? null,
+    environment: project.buildConfiguration?.environment ?? null,
+    repository: project.repository
+      ? {
+          provider: project.repository.provider,
+          sourceType: project.repository.sourceType,
+          fullName: text(project.repository.fullName, 200),
+          selectedBranch: project.repository.selectedBranch,
+          defaultBranch: project.repository.defaultBranch,
+          private: project.repository.isPrivate,
+          archived: project.repository.isArchived,
+          language: project.repository.language,
+          lastSyncedAt: iso(project.repository.lastSyncedAt),
+          installationStatus:
+            project.repository.sourceType === "PUBLIC_GIT"
+              ? "PUBLIC"
+              : project.repository.installation?.status ?? "NOT_CONNECTED",
+        }
+      : null,
+    buildConfiguration: project.buildConfiguration
+      ? {
+          framework: project.buildConfiguration.framework,
+          runtime: project.buildConfiguration.runtime,
+          packageManager: project.buildConfiguration.packageManager,
+          applicationPort: project.buildConfiguration.applicationPort,
+          rootDirectory: text(project.buildConfiguration.rootDirectory, 200),
+          environment: project.buildConfiguration.environment,
+          buildCommand: text(project.buildConfiguration.buildCommand, 200),
+          installCommand: text(project.buildConfiguration.installCommand, 200),
+          startCommand: text(project.buildConfiguration.startCommand, 200),
+          dockerfilePath: text(project.buildConfiguration.dockerfilePath, 200),
+          buildTimeoutSeconds: project.buildConfiguration.buildTimeoutSeconds,
+        }
+      : null,
+    deploymentCount,
+    createdAt: iso(project.createdAt),
+    updatedAt: iso(project.updatedAt),
+  };
+}
+
 function latestOf<T>(rows: T[] | undefined | null): T | null {
   return rows && rows.length ? rows[0] ?? null : null;
 }
@@ -198,27 +271,50 @@ async function loadLogEvidence(
   projectId: string,
   deploymentId: string,
 ) {
-  const entries = await tx.deploymentLogEntry.findMany({
-    where: { workspaceId, projectId, deploymentId },
-    orderBy: [{ sequence: "desc" }],
-    take: LOG_LINE_LIMIT,
-    select: {
-      message: true, stream: true, level: true, source: true, eventTimestamp: true,
-    },
-  });
-  const result = extractAssistantLogExcerpts(
-    entries.map((entry) => ({
+  // Unified log entries cover runtime/system sources, but build output is
+  // only mirrored into them when unified logging is enabled. The dedicated
+  // build-log table is always written, so merge both bounded sources to
+  // avoid losing build failure evidence.
+  const [entries, buildLogRows] = await Promise.all([
+    tx.deploymentLogEntry.findMany({
+      where: { workspaceId, projectId, deploymentId },
+      orderBy: [{ sequence: "desc" }],
+      take: LOG_LINE_LIMIT,
+      select: {
+        message: true, stream: true, level: true, source: true, eventTimestamp: true,
+      },
+    }),
+    tx.deploymentBuildLog.findMany({
+      where: { workspaceId, projectId, deploymentId },
+      orderBy: [{ sequence: "desc" }],
+      take: 60,
+      select: { message: true, stream: true, createdAt: true },
+    }),
+  ]);
+  const merged = [
+    ...entries.map((entry) => ({
       message: entry.message,
       stream: entry.stream,
       level: entry.level,
       source: entry.source,
       at: entry.eventTimestamp,
     })),
-    LOG_EXCERPT_LIMIT,
-  );
+    ...buildLogRows.map((row) => ({
+      message: row.message,
+      stream: row.stream,
+      level: null,
+      source: "BUILD",
+      at: row.createdAt,
+    })),
+  ].sort((a, b) => {
+    const stamp = (value: Date | string | null) =>
+      value == null ? 0 : value instanceof Date ? value.getTime() : new Date(value).getTime();
+    return stamp(b.at) - stamp(a.at);
+  });
+  const result = extractAssistantLogExcerpts(merged, LOG_EXCERPT_LIMIT);
   return {
     ...result,
-    linesExamined: Math.min(entries.length, LOG_LINE_LIMIT),
+    linesExamined: Math.min(merged.length, LOG_LINE_LIMIT),
   };
 }
 
@@ -280,26 +376,7 @@ export async function buildAssistantEvidence(
       where: { workspaceId },
       orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
       take: PROJECT_LIMIT,
-      select: {
-        id: true, name: true, slug: true, description: true,
-        createdAt: true, updatedAt: true,
-        repository: {
-          select: {
-            provider: true, sourceType: true, fullName: true,
-            selectedBranch: true, defaultBranch: true, isPrivate: true,
-            isArchived: true, language: true, lastSyncedAt: true,
-            installation: { select: { status: true } },
-          },
-        },
-        buildConfiguration: {
-          select: {
-            framework: true, runtime: true, packageManager: true,
-            applicationPort: true, rootDirectory: true, environment: true,
-            buildCommand: true, installCommand: true, startCommand: true,
-            dockerfilePath: true, buildTimeoutSeconds: true,
-          },
-        },
-      },
+      select: projectSelect,
     }),
     tx.deployment.groupBy({
       by: ["projectId"],
@@ -431,89 +508,27 @@ export async function buildAssistantEvidence(
   ]);
 
   // ----- Authorization boundaries for explicit selections -----
-  let selectedProject: (typeof projects)[number] | null = null;
-  if (projectId) {
-    selectedProject = projects.find((project) => project.id === projectId) ?? null;
-    if (!selectedProject) {
-      const direct = await tx.project.findFirst({
-        where: { id: projectId, workspaceId },
-        select: {
-          id: true, name: true, slug: true, description: true,
-          createdAt: true, updatedAt: true,
-          repository: {
-            select: {
-              provider: true, sourceType: true, fullName: true,
-              selectedBranch: true, defaultBranch: true, isPrivate: true,
-              isArchived: true, language: true, lastSyncedAt: true,
-              installation: { select: { status: true } },
-            },
-          },
-          buildConfiguration: {
-            select: {
-              framework: true, runtime: true, packageManager: true,
-              applicationPort: true, rootDirectory: true, environment: true,
-              buildCommand: true, installCommand: true, startCommand: true,
-              dockerfilePath: true, buildTimeoutSeconds: true,
-            },
-          },
-        },
-      });
-      selectedProject = direct;
-    }
-    if (!selectedProject) return null;
-  }
-
   const deploymentCountByProject = new Map(
     projectDeploymentCounts.map((entry) => [entry.projectId, entry._count._all]),
   );
 
-  const projectSummaries = projects.map((project) => ({
-    id: project.id,
-    name: text(project.name, 120),
-    slug: project.slug,
-    description: text(project.description, 200),
-    dashboardPath: dashboardProjectPath(project.id),
-    framework: project.buildConfiguration?.framework ?? null,
-    runtime: project.buildConfiguration?.runtime ?? null,
-    packageManager: project.buildConfiguration?.packageManager ?? null,
-    applicationPort: project.buildConfiguration?.applicationPort ?? null,
-    environment: project.buildConfiguration?.environment ?? null,
-    repository: project.repository
-      ? {
-          provider: project.repository.provider,
-          sourceType: project.repository.sourceType,
-          fullName: text(project.repository.fullName, 200),
-          selectedBranch: project.repository.selectedBranch,
-          defaultBranch: project.repository.defaultBranch,
-          private: project.repository.isPrivate,
-          archived: project.repository.isArchived,
-          language: project.repository.language,
-          lastSyncedAt: iso(project.repository.lastSyncedAt),
-          installationStatus:
-            project.repository.sourceType === "PUBLIC_GIT"
-              ? "PUBLIC"
-              : project.repository.installation?.status ?? "NOT_CONNECTED",
-        }
-      : null,
-    buildConfiguration: project.buildConfiguration
-      ? {
-          framework: project.buildConfiguration.framework,
-          runtime: project.buildConfiguration.runtime,
-          packageManager: project.buildConfiguration.packageManager,
-          applicationPort: project.buildConfiguration.applicationPort,
-          rootDirectory: text(project.buildConfiguration.rootDirectory, 200),
-          environment: project.buildConfiguration.environment,
-          buildCommand: text(project.buildConfiguration.buildCommand, 200),
-          installCommand: text(project.buildConfiguration.installCommand, 200),
-          startCommand: text(project.buildConfiguration.startCommand, 200),
-          dockerfilePath: text(project.buildConfiguration.dockerfilePath, 200),
-          buildTimeoutSeconds: project.buildConfiguration.buildTimeoutSeconds,
-        }
-      : null,
-    deploymentCount: deploymentCountByProject.get(project.id) ?? 0,
-    createdAt: iso(project.createdAt),
-    updatedAt: iso(project.updatedAt),
-  }));
+  let selectedProjectRow: AssistantProjectRow | null = null;
+  if (projectId) {
+    selectedProjectRow = projects.find((project) => project.id === projectId) ?? null;
+    if (!selectedProjectRow) {
+      selectedProjectRow = await tx.project.findFirst({
+        where: { id: projectId, workspaceId },
+        select: projectSelect,
+      });
+    }
+    if (!selectedProjectRow) return null;
+  }
+
+  const projectSummaries = projects.map((project) =>
+    summarizeProject(project, deploymentCountByProject.get(project.id) ?? 0));
+  const selectedProjectSummary = selectedProjectRow
+    ? summarizeProject(selectedProjectRow, deploymentCountByProject.get(selectedProjectRow.id) ?? 0)
+    : null;
 
   // ----- Deployment history page -----
   const hasMoreDeployments = deployments.length > DEPLOYMENTS_PER_PAGE;
@@ -799,9 +814,7 @@ export async function buildAssistantEvidence(
       entityType: text(entry.entityType, 80),
       at: iso(entry.createdAt),
     })),
-    selectedProject: selectedProject
-      ? projectSummaries.find((project) => project.id === selectedProject!.id) ?? null
-      : null,
+    selectedProject: selectedProjectSummary,
     selectedDeployment: selectedDeploymentDetail,
     environment: projectId
       ? {
@@ -910,8 +923,14 @@ type AssistantEvidenceBag = Record<string, unknown>;
 
 export function applyAssistantEvidenceBudget(evidence: AssistantEvidenceBag): AssistantEvidenceBag {
   const clone = structuredClone(evidence) as AssistantEvidenceBag;
-  const deployments = clone.deployments as { items?: unknown[] } | undefined;
-  const projects = clone.projects as { items?: unknown[] } | undefined;
+  const deployments = clone.deployments as
+    | { items?: unknown[]; hasMore?: boolean; perPage?: number; budgetOmitted?: number; note?: string | null }
+    | undefined;
+  const projects = clone.projects as
+    | { items?: unknown[]; total?: number; truncated?: boolean; budgetOmitted?: number }
+    | undefined;
+  const deploymentsBefore = deployments?.items?.length ?? 0;
+  const projectsBefore = projects?.items?.length ?? 0;
   const logs = clone.logs as Record<string, { excerpts?: unknown[] } | undefined> | null;
   const monitoring = clone.monitoring as { runningRuntimes?: unknown[] } | undefined;
   const alerts = clone.alerts as { active?: unknown[]; recentlyResolved?: unknown[] } | undefined;
@@ -953,6 +972,21 @@ export function applyAssistantEvidenceBudget(evidence: AssistantEvidenceBag): As
     clone.monitoring = { runningRuntimes: [], note: "Monitoring detail omitted to stay within the assistant context budget." };
     if (deployments?.items) deployments.items = deployments.items.slice(0, 3);
     if (projects?.items) projects.items = projects.items.slice(0, 5);
+  }
+
+  // Record budget-driven omissions so the assistant never treats a
+  // trimmed page as complete history. Omitted deployment records are
+  // still retrievable by narrowing with deploymentStatus or projectId.
+  if (deployments?.items && deployments.items.length < deploymentsBefore) {
+    deployments.budgetOmitted = deploymentsBefore - deployments.items.length;
+    deployments.hasMore = true;
+    deployments.note =
+      "Some deployment records on this page were omitted to fit the assistant context budget. " +
+      "Narrow the query with deploymentStatus or projectId to retrieve them.";
+  }
+  if (projects?.items && projects.items.length < projectsBefore) {
+    projects.budgetOmitted = projectsBefore - projects.items.length;
+    projects.truncated = true;
   }
   return clone;
 }

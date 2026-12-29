@@ -25,8 +25,8 @@ test("assistant context HTTP route serves bounded, sanitized, workspace-scoped e
     await prisma.$disconnect().catch(() => undefined);
   });
   const [userId, sessionId, workspaceId, switchedWorkspaceId, foreignWorkspaceId,
-    projectAId, projectBId, foreignProjectId, depRunningId, depFailedId, depStoppedId,
-    foreignDeploymentId, buildId, runtimeId] = Array.from({ length: 14 }, () => randomUUID());
+    projectAId, projectBId, projectCId, foreignProjectId, depRunningId, depFailedId, depStoppedId,
+    foreignDeploymentId, buildId, runtimeId] = Array.from({ length: 15 }, () => randomUUID());
   const sessionToken = "assistant-session-fixture";
   let expiresAt = new Date(Date.now() + 300_000);
   let revokedAt: Date | null = null;
@@ -69,7 +69,15 @@ test("assistant context HTTP route serves bounded, sanitized, workspace-scoped e
       buildTimeoutSeconds: 900,
     },
   };
+  // projectC exists in the workspace but falls outside the bounded
+  // recently-updated project list, exercising the direct lookup path.
+  const projectC = {
+    ...projectB,
+    id: projectCId, name: "Legacy Service", slug: "legacy-service",
+    repository: { ...projectB.repository, fullName: "raziquehasan/legacy-service" },
+  };
   const projects = [projectA, projectB];
+  const allProjects = [projectA, projectB, projectC];
 
   // RC1 fixture: the LATEST deployment overall is RUNNING in projectA,
   // while an older FAILED deployment exists in projectB.
@@ -165,7 +173,7 @@ test("assistant context HTTP route serves bounded, sanitized, workspace-scoped e
         },
         findFirst: async ({ where }: { where: { id: string; workspaceId: string } }) => {
           if (where.workspaceId !== workspaceId) return null;
-          const project = projects.find((entry) => entry.id === where.id);
+          const project = allProjects.find((entry) => entry.id === where.id);
           return project ?? null;
         },
       },
@@ -353,6 +361,19 @@ test("assistant context HTTP route serves bounded, sanitized, workspace-scoped e
           ].slice(0, take ?? 60);
         },
       },
+      deploymentBuildLog: {
+        findMany: async ({ where, take }: {
+          where: { workspaceId: string; projectId: string; deploymentId: string };
+          take?: number;
+        }) => {
+          assert.equal(where.workspaceId, workspaceId);
+          if (where.deploymentId !== depFailedId) return [];
+          return [
+            { message: "legacy build output: pip install ok", stream: "STDOUT", createdAt: new Date("2026-11-24T09:03:30Z") },
+            { message: `legacy build secret token=${SECRET}`, stream: "STDERR", createdAt: new Date("2026-11-24T09:06:00Z") },
+          ].slice(0, take ?? 60);
+        },
+      },
       deploymentLogEntry: {
         findMany: async ({ where, take }: {
           where: { workspaceId: string; projectId: string; deploymentId: string };
@@ -466,6 +487,9 @@ test("assistant context HTTP route serves bounded, sanitized, workspace-scoped e
   for (const excerpt of failedLogs.excerpts) {
     assert.ok(excerpt.text.length <= 300);
   }
+  // Legacy build-log fallback contributes evidence when unified
+  // deployment_log_entries do not cover the build source.
+  assert.ok(failedLogs.excerpts.some((e: { text: string }) => e.text.includes("legacy build output")));
 
   // ---------- deployment history filtering + pagination ----------
   const failedOnly = await get(`workspaceId=${workspaceId}&includeEvidence=true&deploymentStatus=FAILED`);
@@ -535,6 +559,13 @@ test("assistant context HTTP route serves bounded, sanitized, workspace-scoped e
   // infrastructure readiness is project-scoped; the fake DB/Redis reports unavailable
   assert.equal(projectData.evidence.infrastructure.executionAvailable, false);
   assert.equal(projectData.evidence.infrastructure.postgresAvailable, false);
+
+  // ---------- project outside the bounded list still resolves ----------
+  const outsideList = await get(`workspaceId=${workspaceId}&projectId=${projectCId}&includeEvidence=true`);
+  assert.equal(outsideList.status, 200);
+  const { data: cData } = await outsideList.json();
+  assert.equal(cData.evidence.selectedProject.id, projectCId);
+  assert.equal(cData.evidence.selectedProject.repository.fullName, "raziquehasan/legacy-service");
 
   // ---------- workspace-scoped request reports project-scoped infra honestly ----------
   assert.equal(oe.infrastructure.status, "project_scoped");
