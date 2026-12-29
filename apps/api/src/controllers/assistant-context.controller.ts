@@ -3,6 +3,7 @@ import { z } from "zod";
 import { prisma } from "@cloudpilot/database";
 import { requireAuth } from "../middlewares/auth.middleware.js";
 import {
+  ASSISTANT_EVIDENCE_BUDGET_CHARS,
   ASSISTANT_INTENTS,
   applyAssistantEvidenceBudget,
   buildAssistantEvidence,
@@ -24,6 +25,9 @@ const selection = z.object({
   intent: z.enum(ASSISTANT_INTENTS).optional(),
   deploymentStatus: z.enum(DEPLOYMENT_STATUS_VALUES).optional(),
   deploymentsPage: z.coerce.number().int().min(1).max(20).optional(),
+  // Serialized-evidence budget override for constrained downstream
+  // channels (the Persona contextOverride limit is 4,000 characters).
+  evidenceBudget: z.coerce.number().int().min(200).max(48_000).optional(),
 }).strict().refine(value => !value.deploymentId || value.projectId);
 
 type EvidenceBag = Record<string, unknown>;
@@ -78,7 +82,7 @@ assistantContextRouter.get("/context", requireAuth, async (req, res) => {
   }
   const {
     workspaceId, projectId, deploymentId, includeEvidence,
-    intent, deploymentStatus, deploymentsPage,
+    intent, deploymentStatus, deploymentsPage, evidenceBudget,
   } = parsed.data;
   const resolvedIntent: AssistantIntent = intent
     ?? (deploymentId ? "deployment" : projectId ? "deployments" : "overview");
@@ -161,7 +165,10 @@ assistantContextRouter.get("/context", requireAuth, async (req, res) => {
       // The evidence budget is enforced on the final payload, after
       // infrastructure readiness has been appended, so the serialized
       // response can never exceed ASSISTANT_EVIDENCE_BUDGET_CHARS.
-      result.evidence = applyAssistantEvidenceBudget(result.evidence as EvidenceBag);
+      result.evidence = applyAssistantEvidenceBudget(
+        result.evidence as EvidenceBag,
+        evidenceBudget ?? ASSISTANT_EVIDENCE_BUDGET_CHARS,
+      );
     }
     res.json({ data: result });
   } catch {

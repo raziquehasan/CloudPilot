@@ -921,7 +921,10 @@ export const ASSISTANT_EVIDENCE_BUDGET_CHARS = 48_000;
 
 type AssistantEvidenceBag = Record<string, unknown>;
 
-export function applyAssistantEvidenceBudget(evidence: AssistantEvidenceBag): AssistantEvidenceBag {
+export function applyAssistantEvidenceBudget(
+  evidence: AssistantEvidenceBag,
+  budgetChars = ASSISTANT_EVIDENCE_BUDGET_CHARS,
+): AssistantEvidenceBag {
   const clone = structuredClone(evidence) as AssistantEvidenceBag;
   const deployments = clone.deployments as
     | { items?: unknown[]; hasMore?: boolean; perPage?: number; budgetOmitted?: number; note?: string | null }
@@ -1005,11 +1008,11 @@ export function applyAssistantEvidenceBudget(evidence: AssistantEvidenceBag): As
 
   let size = JSON.stringify(clone).length;
   for (const step of steps) {
-    if (size <= ASSISTANT_EVIDENCE_BUDGET_CHARS) break;
+    if (size <= budgetChars) break;
     step();
     size = JSON.stringify(clone).length;
   }
-  if (size > ASSISTANT_EVIDENCE_BUDGET_CHARS) {
+  if (size > budgetChars) {
     clone.logs = null;
     clone.monitoring = { runningRuntimes: [], note: "Monitoring detail omitted to stay within the assistant context budget." };
     if (deployments?.items) deployments.items = deployments.items.slice(0, 3);
@@ -1021,6 +1024,7 @@ export function applyAssistantEvidenceBudget(evidence: AssistantEvidenceBag): As
         note: "Infrastructure readiness omitted to stay within the assistant context budget.",
       };
     }
+    size = JSON.stringify(clone).length;
   }
 
   // Record budget-driven omissions so the assistant never treats a
@@ -1032,6 +1036,94 @@ export function applyAssistantEvidenceBudget(evidence: AssistantEvidenceBag): As
     deployments.note =
       "Some deployment records on this page were omitted to fit the assistant context budget. " +
       "Narrow the query with deploymentStatus or projectId to retrieve them.";
+  }
+  if (projects?.items && projects.items.length < projectsBefore) {
+    projects.budgetOmitted = projectsBefore - projects.items.length;
+    projects.truncated = true;
+  }
+
+  // Hard guarantee: callers may request a budget far below the default
+  // (the Persona contextOverride channel caps at 4,000 characters). Drop
+  // optional sections in priority order — identity-bearing fields
+  // (workspace, latestDeployments, selectedProject, selectedDeployment,
+  // project/deployment items) are preserved longest — until the payload
+  // provably fits. The final fallback keeps only scope markers.
+  size = JSON.stringify(clone).length;
+  if (size > budgetChars) {
+    const omissions: Array<[string, unknown]> = [
+      ["logs", null],
+      ["alerts", { active: [], recentlyResolved: [], note: "Alerts omitted to stay within the assistant context budget." }],
+      ["environment", null],
+      ["recovery", { platformEnabled: null, recentAttempts: [], note: "Recovery detail omitted to stay within the assistant context budget." }],
+      ["recentActivity", []],
+      ["monitoring", { runningRuntimes: [], note: "Monitoring detail omitted to stay within the assistant context budget." }],
+      ["infrastructure", { status: "omitted", note: "Infrastructure readiness omitted to stay within the assistant context budget." }],
+    ];
+    for (const [key, replacement] of omissions) {
+      if (size <= budgetChars) break;
+      if (clone[key] !== undefined) {
+        clone[key] = replacement;
+        size = JSON.stringify(clone).length;
+      }
+    }
+    // Trim list items from the end so identity-bearing records survive
+    // for as long as the budget allows instead of dropping the section.
+    const trimToFit = (items: unknown[] | undefined) => {
+      while (items && items.length > 0 && size > budgetChars) {
+        items.pop();
+        size = JSON.stringify(clone).length;
+      }
+    };
+    if (size > budgetChars) trimToFit(deployments?.items);
+    if (size > budgetChars) trimToFit(projects?.items);
+    // Empty list wrappers still carry pagination notes; collapse them to
+    // a minimal omission marker before falling back entirely.
+    if (size > budgetChars && deployments?.items && deployments.items.length === 0) {
+      clone.deployments = { items: [], budgetOmitted: deploymentsBefore, hasMore: true };
+      size = JSON.stringify(clone).length;
+    }
+    if (size > budgetChars && projects?.items && projects.items.length === 0) {
+      clone.projects = { items: [], total: projects?.total ?? null, truncated: true, budgetOmitted: projectsBefore };
+      size = JSON.stringify(clone).length;
+    }
+    if (size > budgetChars) {
+      const base = {
+        scope: clone.scope ?? null,
+        intent: clone.intent ?? null,
+        generatedAt: clone.generatedAt ?? null,
+      };
+      const note = "Assistant evidence omitted to stay within the context budget.";
+      const latest = clone.latestDeployments as Record<string, unknown> | null | undefined;
+      const compactLatest = latest && typeof latest === "object"
+        ? Object.fromEntries(Object.entries(latest).map(([key, pointer]) => [key,
+            pointer && typeof pointer === "object"
+              ? {
+                  id: (pointer as Record<string, unknown>).id ?? null,
+                  projectId: (pointer as Record<string, unknown>).projectId ?? null,
+                  projectName: (pointer as Record<string, unknown>).projectName ?? null,
+                  status: (pointer as Record<string, unknown>).status ?? null,
+                  failureCode: (pointer as Record<string, unknown>).failureCode ?? null,
+                  createdAt: (pointer as Record<string, unknown>).createdAt ?? null,
+                }
+              : pointer]))
+        : latest;
+      for (const extra of [
+        { workspace: clone.workspace ?? null, latestDeployments: latest ?? null },
+        { latestDeployments: latest ?? null },
+        { latestDeployments: compactLatest ?? null },
+        { workspace: clone.workspace ?? null },
+        {},
+      ]) {
+        const candidate = { ...base, ...extra, note };
+        if (JSON.stringify(candidate).length <= budgetChars) return candidate;
+      }
+      return { ...base, note };
+    }
+  }
+  // Keep omission markers accurate when the hard guarantee trimmed items.
+  if (deployments?.items && deployments.items.length < deploymentsBefore) {
+    deployments.budgetOmitted = deploymentsBefore - deployments.items.length;
+    deployments.hasMore = true;
   }
   if (projects?.items && projects.items.length < projectsBefore) {
     projects.budgetOmitted = projectsBefore - projects.items.length;
