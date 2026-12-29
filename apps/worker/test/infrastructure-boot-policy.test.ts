@@ -12,7 +12,7 @@ test("boot eligibility applies the public source gate without changing GitHub Ap
   if (trustedFixture) Object.assign(process.env, {
     PUBLIC_GIT_TRUSTED_EXECUTION_ENABLED: "true", ISOLATED_TRUSTED_EXECUTION_ENABLED: "true",
     BUILD_EXECUTOR: "isolated", RUNTIME_EXECUTOR: "isolated", BUILD_TRUSTED_REPOSITORIES: "fixture/demo",
-    PUBLIC_GIT_TRUSTED_REPOSITORY_IDS: "551", ISOLATED_BACKEND_ID: "fixture-backend",
+    ISOLATED_BACKEND_ID: "fixture-backend",
     ISOLATED_BUILD_BACKEND_URL: "http://127.0.0.1:1", ISOLATED_RUNTIME_BACKEND_URL: "http://127.0.0.1:1",
     ISOLATED_BUILD_BACKEND_TOKEN: "fixture-build-token", ISOLATED_RUNTIME_BACKEND_TOKEN: "fixture-runtime-token",
     ISOLATED_RUNTIME_HOST: "10.1.2.3",
@@ -36,7 +36,11 @@ test("boot eligibility applies the public source gate without changing GitHub Ap
   repository.sourceType = "PUBLIC_GIT";
   repository.installation = null;
   assert.equal(Boolean(await bootRuntimeEligible(tx, scope)), trustedFixture);
+  // Public Git authorization is dynamic: any valid public
+  // repository identity is eligible, not just allowlisted IDs.
   repository.externalId = "552";
+  assert.equal(Boolean(await bootRuntimeEligible(tx, scope)), trustedFixture);
+  repository.externalId = "not-a-repository-id";
   assert.equal(await bootRuntimeEligible(tx, scope), null);
   repository.sourceType = "GITHUB_APP";
   assert.equal(await bootRuntimeEligible(tx, scope), null);

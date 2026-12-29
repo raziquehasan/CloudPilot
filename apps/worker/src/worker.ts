@@ -842,6 +842,8 @@ const buildWorker =
               executor: buildExecutor,
 
               workspace: workspaceManager,
+
+              jobToken: _token,
             },
           );
         },
@@ -916,6 +918,7 @@ const runtimeWorker =
             {
               executor: runtimeExecutor,
               bootDispatchAllowed: async () => await redisRuntimeWritesAllowed(),
+              jobToken: _token,
             },
           );
         },

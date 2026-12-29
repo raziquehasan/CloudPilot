@@ -66,7 +66,6 @@ test("deployment readiness discovers live workers and ignores expired entries wi
 
   const { createProducerConnection, publicGitTrustPolicyId, publishWorkerHeartbeat } =
     await import("@cloudpilot/queue");
-  const { env } = await import("../src/config/env.js");
   const { getDeploymentReadiness, hasAvailableDeploymentWorker } =
     await import("../src/services/deployment-readiness.service.js");
   const { disconnectQueueProducer, queueEnv } =
@@ -116,8 +115,7 @@ test("deployment readiness discovers live workers and ignores expired entries wi
     assert.ok(workers.availableCount >= 1);
     assert.equal(workers.lastHeartbeatAt !== null, true);
 
-    const publicGitPolicyId = publicGitTrustPolicyId({ trustedRepositories: env.BUILD_TRUSTED_REPOSITORIES,
-      trustedRepositoryIds: env.PUBLIC_GIT_TRUSTED_REPOSITORY_IDS });
+    const publicGitPolicyId = publicGitTrustPolicyId();
     const compatible = { ...heartbeat(liveId).capabilities, publicGitSource: true, publicGitPolicyId };
     assert.equal(await hasAvailableDeploymentWorker(true), false);
     await publishWorkerHeartbeat(seeder, queueOptions, heartbeat(liveId, { capabilities: compatible }));

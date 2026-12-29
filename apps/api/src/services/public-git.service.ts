@@ -23,8 +23,6 @@ const emptyRepository = () => new PublicGitError(409, "REPOSITORY_EMPTY", "The r
 export function publicGitDeploymentAllowed(repository: { fullName: string | null; id: string; archived: boolean }) {
   return publicGitTrustedExecutionAllowed(repository, {
     enabled: env.PUBLIC_GIT_TRUSTED_EXECUTION_ENABLED,
-    trustedRepositories: env.BUILD_TRUSTED_REPOSITORIES,
-    trustedRepositoryIds: env.PUBLIC_GIT_TRUSTED_REPOSITORY_IDS,
   });
 }
 

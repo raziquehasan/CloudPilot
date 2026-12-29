@@ -123,9 +123,9 @@ class ArchiveDownloadError
   constructor(
     code: SourceFailureCode,
     message: string,
-    readonly retryAfterMs?: number,
+    retryAfterMs?: number,
   ) {
-    super(code, message);
+    super(code, message, { retryAfterMs });
   }
 }
 

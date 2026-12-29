@@ -18,10 +18,7 @@ import {
   type RepositoryAuthorizationBlocker,
 } from "./repository-authorization.service.js";
 
-const publicGitPolicyId = publicGitTrustPolicyId({
-  trustedRepositories: env.BUILD_TRUSTED_REPOSITORIES,
-  trustedRepositoryIds: env.PUBLIC_GIT_TRUSTED_REPOSITORY_IDS,
-});
+const publicGitPolicyId = publicGitTrustPolicyId();
 
 function publicGitWorkerPoolAvailable(workers: WorkerHeartbeat[]): boolean {
   // BullMQ distributes source, build and runtime jobs across the shared worker pool.

@@ -44,6 +44,13 @@ export interface WorkerAuthorizationResult {
   installationId: bigint | null;
 
   repositoryFullName: string | null;
+
+  /**
+   * Upstream-suggested delay before re-verification,
+   * in milliseconds. Set only for AUTHORIZATION_STALE
+   * results caused by GitHub rate limiting or outages.
+   */
+  retryAfterMs: number | null;
 }
 
 // ==================================================
@@ -77,6 +84,8 @@ function notFound(): WorkerAuthorizationResult {
     installationId: null,
 
     repositoryFullName: null,
+
+    retryAfterMs: null,
   };
 }
 
@@ -95,6 +104,8 @@ function installationUnavailable(
     installationId: null,
 
     repositoryFullName: repositoryFullName ?? null,
+
+    retryAfterMs: null,
   };
 }
 
@@ -113,6 +124,8 @@ function installationSuspended(
     installationId: null,
 
     repositoryFullName: repositoryFullName ?? null,
+
+    retryAfterMs: null,
   };
 }
 
@@ -131,10 +144,12 @@ function repositoryAccessDenied(
     installationId: null,
 
     repositoryFullName: repositoryFullName ?? null,
+
+    retryAfterMs: null,
   };
 }
 
-function authorizationStale(): WorkerAuthorizationResult {
+function authorizationStale(retryAfterMs: number | null = null): WorkerAuthorizationResult {
   return {
     authorized: false,
 
@@ -147,6 +162,8 @@ function authorizationStale(): WorkerAuthorizationResult {
     installationId: null,
 
     repositoryFullName: null,
+
+    retryAfterMs,
   };
 }
 
@@ -167,6 +184,8 @@ function authorized(
     installationId,
 
     repositoryFullName: repositoryFullName ?? null,
+
+    retryAfterMs: null,
   };
 }
 
@@ -247,7 +266,9 @@ export async function validateWorkerAuthorization(
         await verifyWorkerPublicGitSource(repository);
         return authorized(BigInt(repository.externalId), null, repository.fullName);
       } catch (error) {
-        if (error instanceof SourcePreparationError && error.retryable) return authorizationStale();
+        if (error instanceof SourcePreparationError && error.retryable) {
+          return authorizationStale(error.retryAfterMs ?? null);
+        }
         return repositoryAccessDenied(repository.fullName);
       }
     }

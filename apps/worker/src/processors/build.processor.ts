@@ -75,6 +75,11 @@ import { inferLogLevel } from "../logging/normalize.js";
 
 import { emitSystemLog } from "../logging/system-logs.js";
 
+import {
+  deferJobForRetry,
+  retryDeferralAvailable,
+} from "./retry-deferral.js";
+
 // ==================================================
 // Constants
 // ==================================================
@@ -107,6 +112,8 @@ export interface BuildProcessorContext {
 export interface ProcessBuildOptions {
   executor: BuildExecutor;
   workspace: WorkspaceManager;
+  /** BullMQ worker token, required for rate-limit-aware job deferral. */
+  jobToken?: string | undefined;
 }
 
 export type ProcessBuildResultStatus =
@@ -563,7 +570,9 @@ async function claimBuild(
           }
 
           buildAttempt =
-            existing.buildAttempt + 1;
+            existing.failureCode === "AUTHORIZATION_STALE"
+              ? existing.buildAttempt
+              : existing.buildAttempt + 1;
         } else {
           /**
            * A BUILDING deployment without the expected
@@ -1114,6 +1123,7 @@ async function resolveBuildSource(
         select: {
           id: true,
           fullName: true,
+          sourceType: true,
         },
       },
     },
@@ -1149,6 +1159,20 @@ async function resolveBuildSource(
   });
 
   if (!authResult.authorized) {
+    // AUTHORIZATION_STALE is a transient verification
+    // failure (for example GitHub rate limiting), not a
+    // denial. It maps to the retryable BUILDER_UNAVAILABLE
+    // code and carries rate-limit reset guidance so the
+    // job can be deferred instead of permanently failed.
+    // Genuine denials remain permanent.
+    if (authResult.blocker === "AUTHORIZATION_STALE") {
+      throw new BuildError(
+        "BUILDER_UNAVAILABLE",
+        authResult.message,
+        { retryAfterMs: authResult.retryAfterMs ?? 30_000 },
+      );
+    }
+
     // Map worker authorization blocker to build error code
     const buildErrorCode = authResult.blocker === "REPOSITORY_ACCESS_DENIED"
       ? "BUILD_POLICY_VIOLATION"
@@ -1190,10 +1214,15 @@ async function resolveBuildSource(
     );
   }
 
-  const trustedLocalEligible = isWorkerTrustedLocalEligible(
-    repositoryFullName,
-    workerEnv.BUILD_TRUSTED_REPOSITORIES,
-  );
+  // Public Git repositories are untrusted by definition
+  // and must always execute on the verified isolated
+  // backend, never on the control-plane builder.
+  const trustedLocalEligible =
+    project.repository.sourceType !== "PUBLIC_GIT" &&
+    isWorkerTrustedLocalEligible(
+      repositoryFullName,
+      workerEnv.BUILD_TRUSTED_REPOSITORIES,
+    );
 
   /**
    * Execution path selection.
@@ -1799,6 +1828,7 @@ async function settleFailure(
   retryable: boolean,
   logs: BuildLogEntry[],
   executionMayHaveStarted: boolean,
+  authorizationDeferral: boolean,
 ): Promise<SettlementResult> {
   try {
     return await prisma.$transaction(
@@ -1918,8 +1948,15 @@ async function settleFailure(
                   ? "QUEUED"
                   : "FAILED",
 
+              /**
+               * Authorization deferrals mark the queued build so
+               * the next claim reuses the same buildAttempt instead
+               * of consuming the durable retry budget.
+               */
               failureCode:
-                finalCode,
+                shouldRetry && authorizationDeferral
+                  ? "AUTHORIZATION_STALE"
+                  : finalCode,
 
               failureMessage:
                 buildFailureMessage(
@@ -2025,6 +2062,9 @@ async function settleFailure(
 
               retryable:
                 shouldRetry,
+
+              authorizationDeferral:
+                shouldRetry && authorizationDeferral,
 
               reconciliationRequired:
                 executionMayHaveStarted,
@@ -2716,6 +2756,16 @@ export async function processBuildJob(
         "UNEXPECTED_BUILD_FAILURE",
       );
 
+    /**
+     * Retry-after guidance only extends the retry budget when
+     * the job can actually be deferred. Otherwise the failure
+     * must honor the ordinary bounded retry path so an
+     * exhausted deferral window cannot strand the build.
+     */
+    const authorizationDeferral =
+      buildError.retryAfterMs !== null &&
+      retryDeferralAvailable(job, options.jobToken);
+
     const retryable =
       !executionMayHaveStarted &&
       !signal.aborted &&
@@ -2724,11 +2774,11 @@ export async function processBuildJob(
       isRetryableBuildFailure(
         buildError.code,
       ) &&
-      hasBuildRetryBudget(
+      (hasBuildRetryBudget(
         job,
 
         claim.buildAttempt,
-      );
+      ) || authorizationDeferral);
 
     // Failure, cancellation and retry outcomes are
     // determined by the fenced settlement transaction.
@@ -2747,6 +2797,8 @@ export async function processBuildJob(
         logs,
 
         executionMayHaveStarted,
+
+        authorizationDeferral,
       );
     } catch {
       if (executionMayHaveStarted) {
@@ -2768,6 +2820,14 @@ export async function processBuildJob(
     }
 
     if (settled === "retry") {
+      if (authorizationDeferral) {
+        await deferJobForRetry(
+          job,
+          options.jobToken,
+          buildError.retryAfterMs,
+          "Build authorization",
+        );
+      }
       throw new TransientJobError(
         `Build failed: ${buildError.code}`,
       );

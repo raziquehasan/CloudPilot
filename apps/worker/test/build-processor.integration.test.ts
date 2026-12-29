@@ -225,6 +225,34 @@ test("deployment queue outcomes agree with fenced PostgreSQL settlement", {
     } }), 1);
   });
 
+  await t.test("authorization deferral marker reuses the durable build attempt", async () => {
+    const f = await fixture();
+    // First delivery fails pre-dispatch and settles as a queued retry.
+    f.executor.probe = async () => { throw new Error("fixture unavailable"); };
+    await assert.rejects(f.run(), TransientJobError);
+    assert.equal((await f.build()).status, "QUEUED");
+    assert.equal((await f.build()).buildAttempt, 1);
+
+    // A settled authorization deferral marks the queued build so the
+    // next claim reuses the same attempt instead of consuming the
+    // durable retry budget.
+    await prisma.deploymentBuild.update({
+      where: { id: f.payload.buildId },
+      data: { failureCode: "AUTHORIZATION_STALE" },
+    });
+    f.job.attemptsMade = 1;
+    f.executor.probe = async () => ({
+      available: true, builderType: "fixture", driver: "fixture",
+      supportsResourceLimits: true, supportsNetworkIsolation: true, supportsStrongIsolation: true,
+    });
+    assert.deepEqual(await f.run(), { status: "succeeded" });
+    const build = await f.build();
+    assert.equal(build.status, "SUCCEEDED");
+    assert.equal(build.buildAttempt, 1);
+    assert.equal(f.buildCalls, 1);
+    assert.equal(await f.runtimeEvents(), 1);
+  });
+
   await t.test("cancellation before dispatch settles as cancelled", async () => {
     const f = await fixture();
     f.workspace.resolvePreparedSourceDir = async () => {
