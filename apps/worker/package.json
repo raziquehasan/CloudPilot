@@ -20,7 +20,7 @@
     "test:extract": "node --import tsx --test test/source-extract.test.ts",
     "test:pipeline": "node --import tsx --test test/source-pipeline.test.ts",
     "test:build": "node --import tsx --test test/build-engine.test.ts",
-    "test:build-settlement": "node --import tsx --test --test-timeout=120000 test/build-processor.integration.test.ts",
+    "test:build-settlement": "node --import tsx --experimental-test-module-mocks --test --test-timeout=120000 test/build-processor.integration.test.ts test/build-authorization-deferral.integration.test.ts",
     "test:runtime": "node --import tsx --test test/runtime.test.ts",
     "test:logging": "node --import tsx --test test/logging.test.ts",
     "test:live": "node --enable-source-maps test/live-source-retrieval.mjs",
