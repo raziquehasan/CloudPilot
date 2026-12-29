@@ -120,12 +120,15 @@ def main():
         for ns in (router, external, builder, tenant):
             run("ip", "netns", "add", ns)
             stack.callback(run, "ip", "netns", "delete", ns)
+            # Test addresses and links are unique in this fixture. Avoid
+            # waiting for DAD on the automatically generated link-local IPs.
+            run(*in_ns(ns, "sysctl"), "-qw", "net.ipv6.conf.default.accept_dad=0")
             ip(ns, "link", "set", "lo", "up")
         nft = in_ns(router, "nft")
         run(*nft, "-f", "-", input=RULES)  # Load before the bridge exists, as on boot.
         run(*nft, "delete", "table", "inet", "cloudpilot_buildkit_ingress")
         run(*in_ns(router, "sysctl"), "-qw", "net.ipv4.ip_forward=1",
-            "net.ipv6.conf.all.forwarding=1")
+            "net.ipv6.conf.all.forwarding=1", "net.ipv6.conf.default.forwarding=1")
         ip(router, "link", "add", BRIDGE, "type", "bridge")
         attach(router, external, "outside", "192.0.2", "fd42:1")
         attach(router, builder, "builder-port", "198.51.100", "fd42:2", BRIDGE)
