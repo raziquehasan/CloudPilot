@@ -30,6 +30,14 @@ export type AssistantGatewayOverrides = {
   bodyDeadlineMs?: number;
   inventoryDeadlineMs?: number;
 };
+// The upstream Persona API rejects contextOverride values longer than
+// 4,000 characters (CONTEXT_OVERRIDE_TOO_LARGE). Policy text, authorized
+// evidence, and supplemental inventory/metrics must all fit inside that
+// envelope; gateway-fetched metrics are degraded before workspace
+// evidence when the serialized payload would exceed the limit.
+const PERSONA_CONTEXT_OVERRIDE_LIMIT = 4000;
+const EVIDENCE_PREFIX = "\nAuthorized evidence: ";
+
 const policy = [
   "You are CloudPilot's read-only DevOps assistant for the authenticated dashboard. Never execute commands or claim to have performed changes.",
   "CloudPilot deployment pipeline: repository import (GitHub App or public PUBLIC_GIT repository) -> source authorization -> source preparation -> deployment queue -> build -> container image -> runtime instance -> health checks -> application route -> automatic HTTPS. Deployments move through statuses such as QUEUED, PREPARING, BUILDING, DEPLOYING, HEALTH_CHECKING, RUNNING, SUCCEEDED, FAILED, STOPPED.",
@@ -227,7 +235,7 @@ async function assistant(req: Request, ctx: NextRouteContext, overrides: Assista
       projectId?: string,
       deploymentId?: string,
       includeEvidence = false,
-      retrieval?: { intent?: string; deploymentStatus?: string; deploymentsPage?: number },
+      retrieval?: { intent?: string; deploymentStatus?: string; deploymentsPage?: number; evidenceBudget?: number },
     ): Promise<AuthorizationResult> => {
       const query = new URLSearchParams({ workspaceId });
       if (projectId) query.set("projectId", projectId);
@@ -236,6 +244,7 @@ async function assistant(req: Request, ctx: NextRouteContext, overrides: Assista
       if (retrieval?.intent) query.set("intent", retrieval.intent);
       if (retrieval?.deploymentStatus) query.set("deploymentStatus", retrieval.deploymentStatus);
       if (retrieval?.deploymentsPage) query.set("deploymentsPage", String(retrieval.deploymentsPage));
+      if (retrieval?.evidenceBudget) query.set("evidenceBudget", String(retrieval.evidenceBudget));
       const response = await requestFetch(`${apiBaseUrl}/api/v1/assistant/context?${query}`, {
         headers: { cookie }, cache: "no-store", redirect: "error",
         signal: AbortSignal.any([signal, AbortSignal.timeout(overrides.authorizationDeadlineMs ?? 6500)]),
@@ -268,10 +277,18 @@ async function assistant(req: Request, ctx: NextRouteContext, overrides: Assista
 
     let data = baseAuthorization.data;
     if (turn) {
+      // Reserve room inside the upstream limit for the policy text, the
+      // JSON envelope and the "unavailable" fallbacks of the supplemental
+      // inventory/metrics payloads, which are degraded first on overflow.
+      const evidenceBudget = Math.max(
+        200,
+        PERSONA_CONTEXT_OVERRIDE_LIMIT - policy.length - EVIDENCE_PREFIX.length - 320,
+      );
       const selection = await authorize(turn.projectId, turn.deploymentId, true, {
         intent: turn.intent,
         deploymentStatus: turn.deploymentStatus,
         deploymentsPage: turn.deploymentsPage,
+        evidenceBudget,
       });
       if ("error" in selection) return selection.error;
       if (selection.data.userId !== baseAuthorization.data.userId) {
@@ -292,13 +309,33 @@ async function assistant(req: Request, ctx: NextRouteContext, overrides: Assista
         ) : "not requested",
         authorizedDeploymentMetrics(data.monitoringSelection, cookie, signal, requestFetch, apiBaseUrl),
       ]);
-      const evidence = JSON.stringify(
-        { cloudpilotEvidence: data.evidence ?? "unavailable", infrastructureInventory: inventory, deploymentMetrics },
+      const serializeEvidence = (
+        cloudpilotEvidence: unknown,
+        infrastructureInventory: unknown,
+        deploymentMetrics: unknown,
+      ) => JSON.stringify(
+        { cloudpilotEvidence, infrastructureInventory, deploymentMetrics },
         (_key, value) => typeof value === "string" ? redactAssistantText(value) : value,
       );
+      const fitContextOverride = () => {
+        let override = `${policy}${EVIDENCE_PREFIX}${serializeEvidence(
+          data.evidence ?? "unavailable", inventory, deploymentMetrics,
+        )}`;
+        if (override.length <= PERSONA_CONTEXT_OVERRIDE_LIMIT) return override;
+        override = `${policy}${EVIDENCE_PREFIX}${serializeEvidence(
+          data.evidence ?? "unavailable", "unavailable", "unavailable",
+        )}`;
+        if (override.length <= PERSONA_CONTEXT_OVERRIDE_LIMIT) return override;
+        override = `${policy}${EVIDENCE_PREFIX}${serializeEvidence(
+          { status: "truncated", note: "Evidence omitted to fit the assistant context limit." },
+          "unavailable", "unavailable",
+        )}`;
+        return override.length <= PERSONA_CONTEXT_OVERRIDE_LIMIT ? override
+          : `${policy}${EVIDENCE_PREFIX}{"cloudpilotEvidence":"unavailable","infrastructureInventory":"unavailable","deploymentMetrics":"unavailable"}`;
+      };
       body = {
         agentId, messages: turn.messages, threadId: turn.threadId,
-        contextOverride: `${policy}\nAuthorized evidence: ${evidence}`,
+        contextOverride: fitContextOverride(),
       };
     } else if (req.method === "POST" && path[0] === "threads") {
       body = { agentId };

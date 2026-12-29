@@ -150,3 +150,45 @@ test("budget compacts large infrastructure readiness without dropping selected e
   assert.deepEqual(trimmed.selectedProject, evidence.selectedProject);
   assert.deepEqual(trimmed.selectedDeployment, evidence.selectedDeployment);
 });
+
+test("constrained budgets always produce a payload that fits", () => {
+  const big = {
+    scope: "active workspace",
+    intent: "overview",
+    generatedAt: "2026-12-29T00:00:00.000Z",
+    workspace: { name: "W", projectCount: 3, deploymentCounts: { FAILED: 1 }, runtimeCounts: {}, pendingDeployments: 0 },
+    latestDeployments: { failed: { id: "dep-1" }, running: null, stopped: null },
+    projects: { items: Array.from({ length: 10 }, (_, i) => ({ id: `p${i}`, name: `Project ${i}`, blob: "y".repeat(500) })), total: 10 },
+    deployments: { items: Array.from({ length: 10 }, (_, i) => ({ id: `d${i}`, status: "FAILED", projectId: `p${i}`, blob: "x".repeat(800) })), page: 1 },
+    logs: { dep1: { excerpts: Array.from({ length: 10 }, () => ({ text: "z".repeat(300) })) } },
+    monitoring: { runningRuntimes: Array.from({ length: 6 }, (_, i) => ({ deploymentId: `d${i}`, blob: "m".repeat(200) })) },
+    alerts: { active: Array.from({ length: 6 }, () => ({ rule: "r".repeat(100) })), recentlyResolved: [] },
+    environment: { variables: Array.from({ length: 30 }, (_, i) => ({ key: `K${i}` })) },
+    recovery: { recentAttempts: Array.from({ length: 5 }, () => ({ failureReason: "f".repeat(100) })) },
+    recentActivity: Array.from({ length: 8 }, () => ({ action: "a".repeat(80) })),
+    infrastructure: { scope: "selected project", executionAvailable: true, detailBlob: "i".repeat(2_000) },
+    selectedProject: { id: "sel-p", name: "Selected Project" },
+    selectedDeployment: { id: "dep-1", status: "FAILED", projectId: "sel-p" },
+  };
+  for (const budget of [1_500, 900, 500, 200]) {
+    const trimmed = applyAssistantEvidenceBudget(big, budget);
+    const size = JSON.stringify(trimmed).length;
+    assert.ok(size <= budget, `budget ${budget} exceeded: ${size}`);
+  }
+  // Identity-bearing selected records are preserved even at the tightest
+  // realistic channel budget; list items trim from the end.
+  const tight = applyAssistantEvidenceBudget(big, 1_500);
+  assert.equal((tight.selectedDeployment as { id: string }).id, "dep-1");
+  assert.equal((tight.selectedProject as { id: string }).id, "sel-p");
+  const deployments = tight.deployments as { items: unknown[]; budgetOmitted?: number };
+  assert.ok((deployments.budgetOmitted ?? 0) > 0);
+  // A roomier budget keeps leading list items.
+  const roomy = applyAssistantEvidenceBudget(big, 6_000);
+  const roomyDeployments = roomy.deployments as { items: Array<{ id: string }> };
+  assert.ok(roomyDeployments.items.length > 0);
+  assert.equal(roomyDeployments.items[0]?.id, "d0");
+  // The smallest budget degrades to scope markers only.
+  const floor = applyAssistantEvidenceBudget(big, 200);
+  assert.equal(typeof floor.note, "string");
+  assert.equal(floor.deployments, undefined);
+});

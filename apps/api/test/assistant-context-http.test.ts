@@ -421,6 +421,9 @@ test("assistant context HTTP route serves bounded, sanitized, workspace-scoped e
   assert.equal((await get(`workspaceId=${workspaceId}&intent=drop_tables`)).status, 400);
   assert.equal((await get(`workspaceId=${workspaceId}&deploymentStatus=RUNNING%27%3BDROP`)).status, 400);
   assert.equal((await get(`workspaceId=${workspaceId}&deploymentsPage=99`)).status, 400);
+  assert.equal((await get(`workspaceId=${workspaceId}&evidenceBudget=abc`)).status, 400);
+  assert.equal((await get(`workspaceId=${workspaceId}&evidenceBudget=100`)).status, 400);
+  assert.equal((await get(`workspaceId=${workspaceId}&evidenceBudget=999999`)).status, 400);
   assert.equal((await get(`workspaceId=${workspaceId}&deploymentId=${depFailedId}`)).status, 400);
 
   revokedAt = new Date();
@@ -463,6 +466,14 @@ test("assistant context HTTP route serves bounded, sanitized, workspace-scoped e
   assert.equal(oe.deployments.hasMore, false);
   assert.equal(oe.scope, "active workspace");
   assert.equal(oe.intent, "overview");
+
+  // evidenceBudget bounds the serialized evidence for constrained
+  // downstream channels while preserving identity-bearing fields.
+  const bounded = await get(`workspaceId=${workspaceId}&includeEvidence=true&intent=overview&evidenceBudget=1455`);
+  assert.equal(bounded.status, 200);
+  const { data: boundedData } = await bounded.json();
+  assert.ok(JSON.stringify(boundedData.evidence).length <= 1455);
+  assert.equal(boundedData.evidence.latestDeployments.failed.id, depFailedId);
 
   // ---------- projects + repositories + env names ----------
   const projectEvidence = oe.projects.items.find((p: { id: string }) => p.id === projectAId);
