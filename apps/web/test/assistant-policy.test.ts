@@ -30,6 +30,21 @@ test("only forwards bounded messages and valid scope fields", () => {
   assert.equal(assistantTurn({ ...input, threadId: "../other-user" }, workspaceId), null);
 });
 
+test("intent-aware retrieval fields are bounded and validated", () => {
+  const turn = assistantTurn({
+    ...input,
+    context: { workspaceId, intent: "logs", deploymentStatus: "FAILED", deploymentsPage: 2 },
+  }, workspaceId);
+  assert.equal(turn?.intent, "logs");
+  assert.equal(turn?.deploymentStatus, "FAILED");
+  assert.equal(turn?.deploymentsPage, 2);
+  assert.equal(assistantTurn({ ...input, context: { workspaceId, intent: "drop_tables" } }, workspaceId), null);
+  assert.equal(assistantTurn({ ...input, context: { workspaceId, deploymentStatus: "RUNNING'; DROP" } }, workspaceId), null);
+  assert.equal(assistantTurn({ ...input, context: { workspaceId, deploymentsPage: 0 } }, workspaceId), null);
+  assert.equal(assistantTurn({ ...input, context: { workspaceId, deploymentsPage: 21 } }, workspaceId), null);
+  assert.equal(assistantTurn({ ...input, context: { workspaceId, deploymentsPage: 1.5 } }, workspaceId), null);
+});
+
 test("blocks provider configuration, attachments and injected paths", () => {
   assert.equal(allowedAssistantPath("POST", ["chat"]), true);
   assert.equal(allowedAssistantPath("POST", ["chat", "stream_1", "cancel"]), true);

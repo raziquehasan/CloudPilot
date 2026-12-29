@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { summarizeAssistantLogs } from "../src/services/assistant-evidence.js";
+import {
+  extractAssistantLogExcerpts,
+  sanitizeAssistantText,
+  summarizeAssistantLogs,
+} from "../src/services/assistant-evidence.js";
+import {
+  applyAssistantEvidenceBudget,
+  ASSISTANT_EVIDENCE_BUDGET_CHARS,
+} from "../src/services/assistant-context.js";
 
 test("returns only fixed signals from a bounded log sample", () => {
   const secret = "fixture-private-credential";
@@ -13,4 +21,76 @@ test("returns only fixed signals from a bounded log sample", () => {
   ]);
   assert.deepEqual(evidence, { linesExamined: 40, signals: { access_denied: 1, health_timeout: 37 } });
   assert.equal(JSON.stringify(evidence).includes(secret), false);
+});
+
+test("sanitizes credentials, tokens and connection strings", () => {
+  const dirty = [
+    "password=hunter2",
+    "postgres://operator:s3cret@db.internal:5432/app",
+    "Authorization: Bearer abc.def.ghi",
+    "token: ghp_abcdefghijklmnop",
+    "-----BEGIN PRIVATE KEY-----\nMIIfixture\n-----END PRIVATE KEY-----",
+    "api_key = \"sk-live-abcdef123456\"",
+  ].join("\n");
+  const clean = sanitizeAssistantText(dirty);
+  for (const secret of ["hunter2", "s3cret", "abc.def.ghi", "ghp_abcdefghijklmnop", "MIIfixture", "sk-live-abcdef123456"]) {
+    assert.equal(clean.includes(secret), false, `leaked ${secret}`);
+  }
+  assert.match(clean, /\[redacted\]|\[private key redacted\]|\[connection credentials redacted\]/);
+});
+
+test("extracts bounded sanitized excerpts prioritizing failures", () => {
+  const lines = [
+    ...Array.from({ length: 30 }, (_, index) => ({
+      message: `info line ${index}`,
+      level: "INFO",
+      stream: "STDOUT",
+      source: "BUILD",
+      at: new Date(`2026-11-24T09:00:${String(index).padStart(2, "0")}Z`),
+    })),
+    { message: "npm ERR! password=hunter2 failed", level: "ERROR", stream: "STDERR", source: "BUILD", at: new Date("2026-11-24T09:05:00Z") },
+    { message: "warn: deprecated", level: "WARN", stream: "STDERR", source: "BUILD", at: new Date("2026-11-24T09:04:00Z") },
+  ];
+  const result = extractAssistantLogExcerpts(lines, 15);
+  assert.ok(result.excerpts.length <= 15);
+  assert.equal(result.excerpts[0]?.level, "ERROR");
+  assert.equal(result.excerpts[0]?.at, "2026-11-24T09:05:00.000Z");
+  assert.equal(result.excerpts[0]?.source, "BUILD");
+  assert.equal(result.excerpts[0]?.text.includes("hunter2"), false);
+  assert.match(result.excerpts[0]?.text ?? "", /\[redacted\]/);
+  assert.equal(typeof result.signals, "object");
+  // 32 input lines compete for 15 excerpt slots, so truncation is reported.
+  assert.equal(result.truncated, true);
+
+  const oversized = extractAssistantLogExcerpts([{ message: "y".repeat(5_000), level: "ERROR" }]);
+  assert.ok(oversized.excerpts[0]!.text.length <= 300);
+
+  const truncated = extractAssistantLogExcerpts(Array.from({ length: 100 }, (_, i) => ({ message: `line ${i}` })));
+  assert.equal(truncated.truncated, true);
+});
+
+test("evidence budget trims sections until the payload fits", () => {
+  const big = {
+    deployments: { items: Array.from({ length: 10 }, (_, i) => ({ id: `d${i}`, blob: "x".repeat(4_000) })) },
+    projects: { items: Array.from({ length: 12 }, (_, i) => ({ id: `p${i}`, blob: "y".repeat(2_000) })) },
+    logs: {
+      dep1: { excerpts: Array.from({ length: 15 }, (_, i) => ({ text: "z".repeat(300), i })) },
+      dep2: { excerpts: Array.from({ length: 15 }, (_, i) => ({ text: "z".repeat(300), i })) },
+    },
+    monitoring: { runningRuntimes: Array.from({ length: 8 }, (_, i) => ({ i })) },
+    alerts: {
+      active: Array.from({ length: 8 }, (_, i) => ({ i })),
+      recentlyResolved: Array.from({ length: 5 }, (_, i) => ({ i })),
+    },
+    environment: { variables: Array.from({ length: 60 }, (_, i) => ({ key: `K${i}` })) },
+    recovery: { recentAttempts: Array.from({ length: 6 }, (_, i) => ({ i })) },
+    recentActivity: Array.from({ length: 8 }, (_, i) => ({ i })),
+  };
+  const trimmed = applyAssistantEvidenceBudget(big);
+  const size = JSON.stringify(trimmed).length;
+  assert.ok(size <= ASSISTANT_EVIDENCE_BUDGET_CHARS, `budget exceeded: ${size}`);
+  const deployments = trimmed.deployments as { items: unknown[] };
+  assert.ok(deployments.items.length <= 5);
+  // Original evidence object is not mutated.
+  assert.equal((big.deployments.items as unknown[]).length, 10);
 });
