@@ -10,9 +10,13 @@ import secrets
 import select
 import subprocess
 import sys
+import tempfile
 
 
-RULES = Path(__file__).with_name("cloudpilot-buildkit-ingress.nft").read_text()
+FIREWALL_DIR = Path(__file__).parent
+RULES = (FIREWALL_DIR / "cloudpilot-buildkit-ingress.nft").read_text()
+POLICY_FILE = FIREWALL_DIR / "cloudpilot-buildkit-ingress.nft"
+POLICY_TOOL = FIREWALL_DIR / "buildkit-ingress-policy.py"
 BRIDGE = "br-cp-bk-patch"
 TCP_SERVER = """
 import socket, socketserver, sys
@@ -55,6 +59,18 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
     assert sock.recv(64) == b"probe"
 """
 
+RULE_REPLY = ('        oifname "br-cp-bk-patch" iifname != "br-cp-bk-patch" '
+              'ct state { established, related } ct direction reply return\n')
+RULE_DROP = '        oifname "br-cp-bk-patch" iifname != "br-cp-bk-patch" counter drop\n'
+
+
+def variant_rules(body, prio="-20"):
+    return ('destroy table inet cloudpilot_buildkit_ingress\n\n'
+            'table inet cloudpilot_buildkit_ingress {\n'
+            '    chain forward {\n'
+            f'        type filter hook forward priority {prio}; policy accept;\n\n'
+            + body + '    }\n}\n')
+
 
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, text=True, timeout=15, **kwargs)
@@ -66,6 +82,22 @@ def ip(ns, *args):
 
 def in_ns(ns, *args):
     return ("ip", "netns", "exec", ns, *args)
+
+
+def verifier(ns, *args):
+    return in_ns(ns, sys.executable, "-I", str(POLICY_TOOL), *args)
+
+
+def check_policy(ns):
+    return subprocess.run(
+        verifier(ns, "check", "--policy", str(POLICY_FILE)),
+        capture_output=True, text=True, timeout=20)
+
+
+def apply_policy(ns, policy):
+    return subprocess.run(
+        verifier(ns, "apply", "--policy", str(policy)),
+        capture_output=True, text=True, timeout=20)
 
 
 def add_addresses(ns, interface, ipv4, ipv6):
@@ -87,11 +119,27 @@ def attach(router, endpoint, interface, ipv4, ipv6, bridge=None):
 
 
 def stop(process):
+    # Idempotent: communicate() may already have closed the streams and
+    # reaped the process, and cleanup callbacks can run more than once.
     if process.poll() is None:
-        process.kill()
-        process.wait(timeout=5)
-    process.stdin.close()
-    process.stdout.close()
+        try:
+            process.kill()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    for stream in (process.stdin, process.stdout):
+        try:
+            if stream is not None and not stream.closed:
+                stream.close()
+        except (OSError, ValueError):
+            pass
+
+
+def delete_ns(ns):
+    subprocess.run(("ip", "netns", "delete", ns), capture_output=True, timeout=15)
 
 
 def start_ready(stack, ns, script, *args):
@@ -120,7 +168,7 @@ def main():
     with ExitStack() as stack:
         for ns in (router, external, builder, tenant):
             run("ip", "netns", "add", ns)
-            stack.callback(run, "ip", "netns", "delete", ns)
+            stack.callback(delete_ns, ns)
             # Test addresses and links are unique in this fixture. Avoid
             # waiting for DAD on the automatically generated link-local IPs.
             run(*in_ns(ns, "sysctl"), "-qw", "net.ipv6.conf.default.accept_dad=0")
@@ -153,8 +201,58 @@ def main():
         run(*nft, "-f", "-", input=later_hook)
         for _ in range(2):
             run(*nft, "-f", "-", input=RULES)
+
+        # The integrity verifier accepts only the exact approved policy.
+        # An approved apply is an atomic table replacement, so it is safe
+        # while the builder-initiated flow above is still held open.
+        approved = check_policy(router)
+        if approved.returncode != 0:
+            # Surface the live JSON shape for verifier debugging.
+            print(run(*nft, "-j", "-s", "list", "table", "inet",
+                      "cloudpilot_buildkit_ingress", capture_output=True).stdout)
+        assert approved.returncode == 0, approved.stderr
+        applied = apply_policy(router, POLICY_FILE)
+        assert applied.returncode == 0, applied.stderr
+        approved = check_policy(router)
+        assert approved.returncode == 0, approved.stderr
+
+        # Weakened, reordered, reprioritized, emptied or missing tables
+        # must all fail verification, and the approved rules must be
+        # restored and re-verified after each rejection.
+        variants = [
+            ("empty chain", variant_rules("")),
+            ("weakened drop", variant_rules('        oifname "br-cp-bk-patch" counter drop\n')),
+            ("reordered rules", variant_rules(RULE_DROP + RULE_REPLY)),
+            ("changed priority", variant_rules(RULE_REPLY + RULE_DROP, prio="0")),
+        ]
+        for label, ruleset in variants:
+            run(*nft, "-f", "-", input=ruleset)
+            rejected = check_policy(router)
+            assert rejected.returncode != 0, label
+            run(*nft, "-f", "-", input=RULES)
+            restored = check_policy(router)
+            assert restored.returncode == 0, (label, restored.stderr)
+        run(*nft, "delete", "table", "inet", "cloudpilot_buildkit_ingress")
+        missing = check_policy(router)
+        assert missing.returncode != 0
+        run(*nft, "-f", "-", input=RULES)
+        assert check_policy(router).returncode == 0
+
+        # A modified policy file is rejected before nft sees it, and the
+        # live table is left untouched.
+        with tempfile.NamedTemporaryFile("wb", suffix=".nft") as tampered:
+            tampered.write(POLICY_FILE.read_bytes() + b"\n# tampered\n")
+            tampered.flush()
+            rejected_apply = apply_policy(router, Path(tampered.name))
+        assert rejected_apply.returncode != 0, rejected_apply.stdout
+        still_approved = check_policy(router)
+        assert still_approved.returncode == 0, still_approved.stderr
+
+        # Repeated cleanup of an already-finished client is safe.
         stdout, stderr = established.communicate("continue\n", timeout=5)
         assert established.returncode == 0, (stdout, stderr)
+        stop(established)
+        stop(established)
         for address in ("198.51.100.2", "fd42:2::2"):
             probe(external, address, 8443, reachable=False)
             probe(tenant, address, 8443, reachable=False)

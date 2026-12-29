@@ -4,8 +4,8 @@ After=local-fs.target nftables.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/sbin/nft -f /etc/cloudpilot/buildkit-ingress.nft
-ExecReload=/usr/sbin/nft -f /etc/cloudpilot/buildkit-ingress.nft
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/cloudpilot-buildkit-ingress-policy.py apply
+ExecReload=/usr/bin/python3 -I /usr/local/sbin/cloudpilot-buildkit-ingress-policy.py apply
 RemainAfterExit=yes
 
 [Install]
