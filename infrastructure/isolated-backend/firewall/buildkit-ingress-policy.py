@@ -30,7 +30,7 @@ def approved_table():
         *ingress,
         {"match": {
             "left": {"ct": {"key": "state"}},
-            "op": "in",
+            "op": "==",
             "right": {"set": ["established", "related"]},
         }},
         match("ct", "direction", "==", "reply"),
