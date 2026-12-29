@@ -937,8 +937,50 @@ export function applyAssistantEvidenceBudget(evidence: AssistantEvidenceBag): As
   const environment = clone.environment as { variables?: unknown[] } | null;
   const recovery = clone.recovery as { recentAttempts?: unknown[] } | undefined;
   const activity = clone.recentActivity as unknown[] | undefined;
+  const infrastructure = clone.infrastructure as Record<string, unknown> | undefined;
 
   const steps: Array<() => void> = [
+    // Infrastructure readiness is appended after the in-transaction
+    // evidence is built, so it is compacted first: availability flags
+    // are kept while verbose sub-details are dropped with an explicit
+    // omission marker. Selected project/deployment evidence is never
+    // a trim target.
+    () => {
+      if (!infrastructure || typeof infrastructure !== "object" || "detailOmitted" in infrastructure) return;
+      const compact: Record<string, unknown> = {
+        scope: infrastructure.scope ?? null,
+        detailOmitted: true,
+        note: "Infrastructure readiness detail omitted to stay within the assistant context budget; availability flags are preserved.",
+      };
+      for (const key of [
+        "executionAvailable", "capabilitiesAvailable", "publicGitDeploymentAllowed",
+        "postgresAvailable", "redisAvailable", "deploymentQueueAvailable",
+      ]) {
+        if (key in infrastructure) compact[key] = infrastructure[key];
+      }
+      for (const key of ["build", "runtime"]) {
+        const value = infrastructure[key];
+        if (value && typeof value === "object") {
+          const detail = value as Record<string, unknown>;
+          compact[key] = { available: detail.available ?? null, workerCapable: detail.workerCapable ?? null };
+        }
+      }
+      const outbox = infrastructure.outboxPublisher as Record<string, unknown> | undefined;
+      if (outbox && typeof outbox === "object") {
+        compact.outboxPublisher = { available: outbox.available ?? null };
+      }
+      const workers = infrastructure.workers as Record<string, unknown> | undefined;
+      const deploymentWorker = workers?.deployment as Record<string, unknown> | undefined;
+      if (deploymentWorker && typeof deploymentWorker === "object") {
+        compact.workers = {
+          deployment: {
+            available: deploymentWorker.available ?? null,
+            availableCount: deploymentWorker.availableCount ?? null,
+          },
+        };
+      }
+      clone.infrastructure = compact;
+    },
     () => { if (deployments?.items && deployments.items.length > 5) deployments.items = deployments.items.slice(0, 5); },
     () => { if (projects?.items && projects.items.length > 8) projects.items = projects.items.slice(0, 8); },
     () => {
@@ -972,6 +1014,13 @@ export function applyAssistantEvidenceBudget(evidence: AssistantEvidenceBag): As
     clone.monitoring = { runningRuntimes: [], note: "Monitoring detail omitted to stay within the assistant context budget." };
     if (deployments?.items) deployments.items = deployments.items.slice(0, 3);
     if (projects?.items) projects.items = projects.items.slice(0, 5);
+    const currentInfrastructure = clone.infrastructure as Record<string, unknown> | undefined;
+    if (currentInfrastructure && typeof currentInfrastructure === "object" && !("status" in currentInfrastructure)) {
+      clone.infrastructure = {
+        status: "truncated",
+        note: "Infrastructure readiness omitted to stay within the assistant context budget.",
+      };
+    }
   }
 
   // Record budget-driven omissions so the assistant never treats a

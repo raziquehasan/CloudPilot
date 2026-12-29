@@ -101,3 +101,52 @@ test("evidence budget trims sections until the payload fits", () => {
   // Original evidence object is not mutated.
   assert.equal((big.deployments.items as unknown[]).length, 10);
 });
+
+test("budget compacts large infrastructure readiness without dropping selected evidence", () => {
+  const evidence = {
+    selectedProject: { id: "proj-1", name: "Selected", blob: "s".repeat(500) },
+    selectedDeployment: { id: "dep-1", status: "FAILED", blob: "d".repeat(500) },
+    deployments: { items: [{ id: "dep-1" }], hasMore: false },
+    infrastructure: {
+      scope: "selected project",
+      executionAvailable: true,
+      capabilitiesAvailable: true,
+      publicGitDeploymentAllowed: true,
+      postgresAvailable: true,
+      redisAvailable: true,
+      deploymentQueueAvailable: true,
+      outboxPublisher: { available: true, pendingEvents: 3 },
+      monitoring: { blob: "m".repeat(20_000) },
+      workers: {
+        deployment: {
+          available: true, count: 2, availableCount: 2,
+          lastHeartbeatAt: "2026-11-24T09:00:00.000Z",
+          capabilities: Array.from({ length: 50 }, (_, i) => ({ name: `cap-${i}`, blob: "c".repeat(200) })),
+        },
+      },
+      repository: { blob: "r".repeat(10_000) },
+      sourceRetrieval: { blob: "src".repeat(5_000) },
+      workspaceStorage: { blob: "w".repeat(5_000) },
+      buildConfiguration: { blob: "b".repeat(5_000) },
+      build: { available: true, workerCapable: true },
+      runtime: { available: true, workerCapable: true },
+    },
+  };
+  const trimmed = applyAssistantEvidenceBudget(evidence);
+  const size = JSON.stringify(trimmed).length;
+  assert.ok(size <= ASSISTANT_EVIDENCE_BUDGET_CHARS, `budget exceeded: ${size}`);
+  const infrastructure = trimmed.infrastructure as Record<string, unknown>;
+  assert.equal(infrastructure.detailOmitted, true);
+  assert.equal(infrastructure.executionAvailable, true);
+  assert.equal(infrastructure.postgresAvailable, true);
+  assert.equal((infrastructure.build as Record<string, unknown>).available, true);
+  const workers = infrastructure.workers as { deployment: Record<string, unknown> };
+  assert.equal(workers.deployment.available, true);
+  assert.equal(workers.deployment.availableCount, 2);
+  // Verbose readiness detail is gone.
+  assert.equal(infrastructure.monitoring, undefined);
+  assert.equal(infrastructure.repository, undefined);
+  // Selected project/deployment evidence is never a trim target.
+  assert.deepEqual(trimmed.selectedProject, evidence.selectedProject);
+  assert.deepEqual(trimmed.selectedDeployment, evidence.selectedDeployment);
+});

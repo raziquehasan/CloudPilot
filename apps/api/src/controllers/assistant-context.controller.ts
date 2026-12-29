@@ -127,12 +127,13 @@ assistantContextRouter.get("/context", requireAuth, async (req, res) => {
       return;
     }
     if (result.evidence) {
-      result.evidence = applyAssistantEvidenceBudget(result.evidence as EvidenceBag);
       // Infrastructure readiness is project-scoped and performs
       // queue/worker checks outside the database transaction.
       // deploymentId always implies projectId (schema refine), so the
       // readiness check is available whenever a concrete project is
       // selected or implied by the deployment selection.
+      // The project was already validated as workspace-owned by
+      // buildAssistantEvidence before this point.
       const infraProjectId = projectId;
       if (infraProjectId) {
         try {
@@ -157,6 +158,10 @@ assistantContextRouter.get("/context", requireAuth, async (req, res) => {
           note: "Infrastructure readiness is evaluated per project; select a project for worker, queue and execution details.",
         };
       }
+      // The evidence budget is enforced on the final payload, after
+      // infrastructure readiness has been appended, so the serialized
+      // response can never exceed ASSISTANT_EVIDENCE_BUDGET_CHARS.
+      result.evidence = applyAssistantEvidenceBudget(result.evidence as EvidenceBag);
     }
     res.json({ data: result });
   } catch {

@@ -20,6 +20,7 @@ test("assistant context HTTP route serves bounded, sanitized, workspace-scoped e
   const { prisma } = await import("@cloudpilot/database");
   const { hashSecret } = await import("../src/services/session.service.js");
   const { disconnectQueueProducer } = await import("../src/services/queue-producer.js");
+  const { ASSISTANT_EVIDENCE_BUDGET_CHARS } = await import("../src/services/assistant-context.js");
   t.after(async () => {
     await disconnectQueueProducer().catch(() => undefined);
     await prisma.$disconnect().catch(() => undefined);
@@ -559,6 +560,9 @@ test("assistant context HTTP route serves bounded, sanitized, workspace-scoped e
   // infrastructure readiness is project-scoped; the fake DB/Redis reports unavailable
   assert.equal(projectData.evidence.infrastructure.executionAvailable, false);
   assert.equal(projectData.evidence.infrastructure.postgresAvailable, false);
+  // The serialized evidence — including appended infrastructure
+  // readiness — must respect the global context budget.
+  assert.ok(JSON.stringify(projectData.evidence).length <= ASSISTANT_EVIDENCE_BUDGET_CHARS);
 
   // ---------- project outside the bounded list still resolves ----------
   const outsideList = await get(`workspaceId=${workspaceId}&projectId=${projectCId}&includeEvidence=true`);
@@ -566,6 +570,7 @@ test("assistant context HTTP route serves bounded, sanitized, workspace-scoped e
   const { data: cData } = await outsideList.json();
   assert.equal(cData.evidence.selectedProject.id, projectCId);
   assert.equal(cData.evidence.selectedProject.repository.fullName, "raziquehasan/legacy-service");
+  assert.ok(JSON.stringify(cData.evidence).length <= ASSISTANT_EVIDENCE_BUDGET_CHARS);
 
   // ---------- workspace-scoped request reports project-scoped infra honestly ----------
   assert.equal(oe.infrastructure.status, "project_scoped");
