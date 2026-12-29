@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import ExitStack
+import json
 import os
 from pathlib import Path
 import secrets
@@ -143,8 +144,12 @@ def main():
         established = start_ready(stack, builder, TCP_CLIENT, "192.0.2.2", "443", "hold")
 
         # A later, permissive forwarding hook models the existing Docker path.
-        later_hook = ("table ip fixture_forward { chain forward { type filter hook forward "
-                      "priority 0; policy accept; } }\n")
+        later_hook = """table inet fixture_forward {
+    chain forward {
+        type filter hook forward priority 0; policy accept;
+    }
+}
+"""
         run(*nft, "-f", "-", input=later_hook)
         for _ in range(2):
             run(*nft, "-f", "-", input=RULES)
@@ -154,6 +159,12 @@ def main():
             probe(external, address, 8443, reachable=False)
             probe(tenant, address, 8443, reachable=False)
             probe(router, address, 8443)  # Host-originated traffic uses OUTPUT.
+        chain = json.loads(run(*nft, "-j", "list", "chain", "inet",
+                               "cloudpilot_buildkit_ingress", "forward",
+                               capture_output=True).stdout)
+        dropped = [expr["counter"]["packets"] for entry in chain["nftables"]
+                   for expr in entry.get("rule", {}).get("expr", []) if "counter" in expr]
+        assert len(dropped) == 1 and dropped[0] >= 4, dropped
         for address in ("192.0.2.2", "fd42:1::2"):
             probe(builder, address, 443)
             probe(builder, address, 53)
@@ -165,7 +176,7 @@ def main():
                                   input=RULES + "\ndelete table inet fixture_missing\n",
                                   capture_output=True)
         assert rejected.returncode != 0
-        run(*nft, "delete", "table", "ip", "fixture_forward")
+        run(*nft, "delete", "table", "inet", "fixture_forward")
         run(*nft, "-f", "-", input=later_hook)
         probe(external, "198.51.100.2", 8443, reachable=False)
         run(*nft, "delete", "table", "inet", "cloudpilot_buildkit_ingress")
