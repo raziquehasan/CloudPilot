@@ -214,9 +214,13 @@ test("public Git authorization deferral settles, reuses attempts and recovers", 
     assert.equal(f.buildCalls, 0);
   });
 
-  await t.test("exhausted retry budget settles the deployment as permanently failed", async () => {
+  await t.test("exhausted retry budget settles permanently even inside the deferral window", async () => {
     githubStale = true;
-    const f = await fixture({ timestamp: Date.now() - 3 * 60 * 60_000, attemptsMade: 2 });
+    // A fresh timestamp keeps the deferral window open; only the
+    // exhausted queue attempt budget may deny the deferral. Without
+    // the guard this delivery would settle QUEUED and defer, leaving
+    // no attempt able to settle a failed moveToDelayed.
+    const f = await fixture({ attemptsMade: 2 });
     await assert.rejects(
       f.run(),
       (error: unknown) => error instanceof UnrecoverableError && error.message === "Build failed: BUILDER_UNAVAILABLE",
@@ -225,6 +229,7 @@ test("public Git authorization deferral settles, reuses attempts and recovers", 
     assert.equal(build.status, "FAILED");
     assert.equal(build.failureCode, "BUILDER_UNAVAILABLE");
     assert.equal((await f.state()).status, "FAILED");
+    assert.equal(f.moved.length, 0);
     assert.equal(await f.runtimeEvents(), 0);
   });
 });

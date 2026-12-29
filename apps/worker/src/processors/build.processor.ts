@@ -2758,12 +2758,17 @@ export async function processBuildJob(
 
     /**
      * Retry-after guidance only extends the retry budget when
-     * the job can actually be deferred. Otherwise the failure
-     * must honor the ordinary bounded retry path so an
-     * exhausted deferral window cannot strand the build.
+     * the job can actually be deferred AND a further delivery
+     * remains to settle the outcome if deferral itself fails.
+     * Otherwise the failure must honor the ordinary bounded
+     * retry path so an exhausted deferral window or a failed
+     * moveToDelayed cannot strand the queued build.
      */
     const authorizationDeferral =
       buildError.retryAfterMs !== null &&
+      job.attemptsMade + 1 <
+        (job.opts.attempts ??
+          workerEnv.QUEUE_JOB_ATTEMPTS) &&
       retryDeferralAvailable(job, options.jobToken);
 
     const retryable =
