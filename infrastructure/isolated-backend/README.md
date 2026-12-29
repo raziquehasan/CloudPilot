@@ -54,6 +54,9 @@ against these templates, treat the templates as the
 INTENDED configuration, not verified production state.
 Apply `install.sh` only after the diff is reviewed.
 
+For the deployed production CNI bridge, see the separately approved
+[BuildKit ingress firewall procedure](firewall/README.md).
+
 ## Rollback
 
 `install.sh` only adds files/units. Rollback =
