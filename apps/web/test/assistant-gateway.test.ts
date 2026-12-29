@@ -212,8 +212,28 @@ test("chat forwards only canonical agent, redacted messages, and authorized evid
   assert.equal(forwarded?.agentId, agentId);
   assert.deepEqual(forwarded?.messages, [{ role: "user", content: "password=[redacted]" }]);
   assert.doesNotMatch(JSON.stringify(forwarded), /attacker-agent|provider-secret|fixture-secret|replace system policy|"shell"/);
-  assert.match(String(forwarded?.contextOverride), /"inventory"/);
+  assert.match(String(forwarded?.contextOverride), /"infrastructureInventory"/);
   assert.match(String(forwarded?.contextOverride), /"unavailable"/);
+});
+
+test("chat forwards bounded intent-aware retrieval parameters to the context API", async () => {
+  const fixture = setup();
+  const response = await fixture.handler(request(["chat"], {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(chatBody({
+      context: { workspaceId, intent: "logs", deploymentStatus: "FAILED", deploymentsPage: 2 },
+    })),
+  }), {
+    params: Promise.resolve({ persona: ["workspace", workspaceId, "chat"] }),
+  } as never);
+  assert.equal(response.status, 200);
+  await response.text();
+  const contextCall = fixture.apiCalls.find((call) => call.includes("includeEvidence=true"));
+  assert.ok(contextCall);
+  assert.match(contextCall, /intent=logs/);
+  assert.match(contextCall, /deploymentStatus=FAILED/);
+  assert.match(contextCall, /deploymentsPage=2/);
 });
 
 test("Dashboard chat uses only authorized fresh monitoring samples and redacts evidence strings", async () => {
