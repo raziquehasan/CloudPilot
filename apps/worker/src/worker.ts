@@ -918,6 +918,7 @@ const runtimeWorker =
             {
               executor: runtimeExecutor,
               bootDispatchAllowed: async () => await redisRuntimeWritesAllowed(),
+              githubAuth: sourceAuth,
               jobToken: _token,
             },
           );

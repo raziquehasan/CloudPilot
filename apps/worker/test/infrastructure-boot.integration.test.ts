@@ -6,7 +6,7 @@ import test from "node:test";
 import type { Job } from "bullmq";
 import { Redis } from "ioredis";
 import { probeQueueWriteAccess } from "../src/maintenance/redis-probe.js";
-import type { QueueJob, RuntimeJob } from "@cloudpilot/queue";
+import { SourcePreparationError, type QueueJob, type RuntimeJob } from "@cloudpilot/queue";
 import type { InfrastructureBootEvidence, RuntimeExecutor } from "../src/runtime/runtime-executor.js";
 
 const enabled = /^\/cloudpilot_health_test_boot$/.test(new URL(process.env.DATABASE_URL ?? "http://localhost").pathname);
@@ -46,6 +46,7 @@ test("durable boot reservation, barriers, duplicate events, ambiguous issuance a
   assert.ok(address && typeof address !== "string");
   const port = address.port;
   const workspace = await prisma.workspace.create({ data: { name: "Boot recovery test", slug: `boot-${randomUUID()}` } });
+  const secondWorkspace = await prisma.workspace.create({ data: { name: "Independent boot tenant", slug: `boot-${randomUUID()}` } });
   const actor = await prisma.user.create({ data: { email: `${randomUUID()}@example.invalid` } });
   try {
     const project = await prisma.project.create({ data: { workspaceId: workspace.id, name: "Boot fixture", slug: "boot" } });
@@ -67,6 +68,20 @@ test("durable boot reservation, barriers, duplicate events, ambiguous issuance a
       containerPort: 8080, hostPort: port === 32768 ? 32769 : 32768, hostBindingAddress: host!, networkName: `cloudpilot-net-${project.id}`,
       readyAt: new Date(before) } });
     const runtimeScope = { ...scope, runtimeInstanceId: runtime.id };
+    const secondProject = await prisma.project.create({ data: { workspaceId: secondWorkspace.id, name: "Stopped fixture", slug: "stopped" } });
+    const secondDeployment = await prisma.deployment.create({ data: { workspaceId: secondWorkspace.id, projectId: secondProject.id,
+      environment: "DEVELOPMENT", status: "RUNNING", commitSha: sourceCommit } });
+    const secondScope = { workspaceId: secondWorkspace.id, projectId: secondProject.id, deploymentId: secondDeployment.id };
+    const secondSource = await prisma.deploymentSourcePreparation.create({ data: { ...secondScope, repositoryFullName: "fixture/stopped",
+      resolvedCommitSha: sourceCommit, status: "READY" } });
+    const secondBuild = await prisma.deploymentBuild.create({ data: { ...secondScope, sourcePreparationId: secondSource.id,
+      resolvedCommitSha: sourceCommit, imageId, status: "SUCCEEDED" } });
+    const laterRuntime = await prisma.deploymentRuntimeInstance.create({ data: { ...secondScope, buildId: secondBuild.id,
+      id: "ffffffff-ffff-4fff-afff-ffffffffffff", status: "RUNNING" } });
+    assert.deepEqual((await runtimeReconciliationStore!.load(1)).map(candidate => candidate.id), [runtime.id]);
+    assert.deepEqual((await runtimeReconciliationStore!.load(1)).map(candidate => candidate.id), [laterRuntime.id]);
+    assert.deepEqual(await runtimeReconciliationStore!.load(1), []);
+    await prisma.deploymentRuntimeInstance.update({ where: { id: laterRuntime.id }, data: { status: "STOPPED", desiredState: "STOPPED" } });
     await prisma.deploymentHealthState.create({ data: { ...runtimeScope, generation: 0, status: "HEALTHY", nextCheckAt: new Date() } });
     for (const kind of ["PREVIEW", "STABLE"] as const) await prisma.applicationRoute.create({ data: {
       ...runtimeScope, runtimeGeneration: 1, kind, hostname: `${kind.toLowerCase()}-${project.id}.example.invalid`,
@@ -74,7 +89,8 @@ test("durable boot reservation, barriers, duplicate events, ambiguous issuance a
       dockerStartedAt: before, verifiedAt: new Date(), verificationKey: "old", upstreamEndpointId: containerId,
     } });
     let running = false, launches = 0, requests = 0, fault: "before" | "after" | null = "before";
-    const evidence = (): InfrastructureBootEvidence => ({ generation: current, startedAt: "2026-12-19T10:00:00Z",
+    let generation = current;
+    const evidence = (): InfrastructureBootEvidence => ({ generation, startedAt: "2026-12-19T10:00:00Z",
       previousStop: { generation: old, at: "2026-12-18T11:00:00Z", sourceStartedAt: before },
       dockerStartedAt: running ? after : before, finishedAt: "2026-12-18T11:00:01Z", hostPort: running ? port : null });
     const executor = {
@@ -109,8 +125,17 @@ test("durable boot reservation, barriers, duplicate events, ambiguous issuance a
     // The partial unique active-intent index prevents an overlapping stop.
     await assert.rejects(prisma.runtimeLifecycleIntent.create({ data: { ...runtimeScope, buildId: build.id, action: "stop", idempotencyKey: randomUUID() } }));
     const payload: RuntimeJob = { ...runtimeScope, buildId: build.id, kind: "runtime", action: "boot", recoveryTrigger: "MANUAL", correlationId: intent.id };
-    const job = { id: `runtime-intent-${intent.id}` } as Job<QueueJob>;
-    const processJob = (allowed = true) => processor!.processRuntimeJob(job, payload, signal(), { executor: executor as unknown as RuntimeExecutor, bootDispatchAllowed: async () => allowed });
+    let githubFailure: "GITHUB_UNAVAILABLE" | "REPOSITORY_ACCESS_DENIED" | null = null;
+    const processJob = (allowed = true, correlationId = intent.id) => processor!.processRuntimeJob({ id: `runtime-intent-${correlationId}` } as Job<QueueJob>, { ...payload, correlationId }, signal(), {
+      executor: executor as unknown as RuntimeExecutor,
+      bootDispatchAllowed: async () => allowed,
+      githubAuth: { verifyRepositoryScope: async (id, repository) => {
+        assert.equal(id, installation.installationId);
+        assert.equal(repository.repositoryFullName, "fixture/boot");
+        assert.equal(repository.repositoryId, 42n);
+        if (githubFailure) throw new SourcePreparationError(githubFailure, "GitHub fixture failure");
+      } },
+    });
     await admission(false);
     await assert.rejects(processJob());
     assert.equal(requests, 0);
@@ -121,6 +146,11 @@ test("durable boot reservation, barriers, duplicate events, ambiguous issuance a
     await prisma.$executeRaw`UPDATE public.submission_fence SET sealed = false WHERE singleton`;
     await assert.rejects(processJob(false));
     assert.equal(requests, 0);
+    githubFailure = "GITHUB_UNAVAILABLE";
+    await assert.rejects(processJob(), /GitHub fixture failure/);
+    assert.equal(requests, 0);
+    assert.equal((await prisma.runtimeLifecycleIntent.findUniqueOrThrow({ where: { id: intent.id } })).state, "PENDING");
+    githubFailure = null;
     await assert.rejects(processJob(), /simulated crash before/);
     assert.equal((await prisma.runtimeLifecycleIntent.findUniqueOrThrow({ where: { id: intent.id } })).state, "ISSUING");
     fault = "after";
@@ -138,6 +168,8 @@ test("durable boot reservation, barriers, duplicate events, ambiguous issuance a
     assert.equal((await prisma.deploymentHealthState.findFirstOrThrow({ where: runtimeScope, orderBy: { generation: "desc" } })).status, "STARTING");
     assert.equal(await prisma.applicationRoute.count({ where: { ...runtimeScope, status: "DISABLED", upstreamPort: null } }), 2);
     assert.equal(await prisma.auditLog.count({ where: { workspaceId: workspace.id, action: "INFRASTRUCTURE_BOOT_RECOVERY_SUCCEEDED" } }), 1);
+    assert.equal(await prisma.runtimeLifecycleIntent.count({ where: { workspaceId: secondWorkspace.id } }), 0);
+    assert.equal((await prisma.deploymentRuntimeInstance.findUniqueOrThrow({ where: { id: laterRuntime.id } })).status, "STOPPED");
     // A stale observed RUNNING row cannot override a durable user stop or
     // a repository revocation, even with an otherwise matching cohort.
     running = false;
@@ -151,12 +183,26 @@ test("durable boot reservation, barriers, duplicate events, ambiguous issuance a
     assert.equal(await prisma.runtimeLifecycleIntent.count({ where: runtimeScope }), 1);
     assert.equal((await prisma.deploymentRuntimeInstance.findUniqueOrThrow({ where: { id: runtime.id } })).bootGeneration, null);
 
+    // GitHub can revoke repository access before the webhook updates PostgreSQL.
+    await prisma.gitHubInstallation.update({ where: { id: installation.id }, data: { status: "ACTIVE" } });
+    await prisma.deploymentRuntimeInstance.update({ where: { id: runtime.id }, data: { status: "RUNNING", bootGeneration: old, dockerStartedAt: before } });
+    await prisma.deployment.update({ where: { id: deployment.id }, data: { status: "RUNNING" } });
+    generation = "later-host:daemon";
+    await run();
+    const revoked = await prisma.runtimeLifecycleIntent.findFirstOrThrow({ where: { ...runtimeScope, state: "PENDING" } });
+    githubFailure = "REPOSITORY_ACCESS_DENIED";
+    const previousRequests = requests;
+    await assert.rejects(processJob(true, revoked.id), /requires reconciliation/);
+    assert.equal(requests, previousRequests);
+    assert.equal((await prisma.runtimeLifecycleIntent.findUniqueOrThrow({ where: { id: revoked.id } })).state, "REVIEW");
+
   } finally {
     await prisma.$executeRaw`UPDATE public.submission_fence SET sealed = false WHERE singleton`;
     await admission(true);
     await new Promise<void>(resolve => server.close(() => resolve()));
     await prisma.auditLog.deleteMany({ where: { workspaceId: workspace.id } });
     await prisma.workspace.delete({ where: { id: workspace.id } });
+    await prisma.workspace.delete({ where: { id: secondWorkspace.id } });
     await prisma.user.delete({ where: { id: actor.id } });
   }
 });

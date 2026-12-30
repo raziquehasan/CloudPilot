@@ -65,6 +65,8 @@ grep -q 'WATCHDOG_MAX_RESTARTS_PER_HOUR' "$wd" || fail "watchdog missing rate li
 grep -q 'refusing restart' "$wd" || fail "watchdog missing fail-safe"
 grep -q 'SKIP active-build-processes' "$wd" || fail "watchdog missing build guard"
 grep -q 'SKIP cooldown' "$wd" || fail "watchdog missing cooldown"
+grep -q 'systemctl --job-mode=fail start' "$wd" || fail "watchdog missing non-interrupting start"
+if grep -Eq 'systemctl[[:space:]]+restart' "$wd"; then fail "watchdog can restart a live daemon"; fi
 ok "watchdog safety controls"
 
 # Socket directory guard present.

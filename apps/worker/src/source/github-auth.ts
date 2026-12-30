@@ -940,6 +940,15 @@ export class WorkerGitHubAuth {
     }
   }
 
+  /** Prove that the installation can still access the exact repository without retaining a token. */
+  async verifyRepositoryScope(
+    installationId: bigint,
+    scope: InstallationTokenScope & { repositoryId: bigint },
+  ): Promise<void> {
+    const { token } = await this.mintInstallationToken(installationId, scope);
+    await this.revokeInstallationToken(token);
+  }
+
   // ================================================
   // Token revocation
   // ================================================
