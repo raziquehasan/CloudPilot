@@ -13,8 +13,8 @@ export async function bootRuntimeEligible(tx: Prisma.TransactionClient, scope: {
       hostBindingAddress: workerEnv.ISOLATED_RUNTIME_HOST ?? null },
     include: { build: { select: { status: true, imageId: true, resolvedCommitSha: true } }, deployment: { select: {
       status: true, environment: true, commitSha: true, createdAt: true,
-      project: { select: { repository: { select: { provider: true, fullName: true, isArchived: true, sourceType: true, externalId: true,
-        installation: { select: { status: true } } } } } },
+      project: { select: { repository: { select: { id: true, provider: true, fullName: true, isArchived: true, sourceType: true, externalId: true,
+        installation: { select: { id: true, installationId: true, status: true } } } } } },
       sourcePreparation: { select: { status: true, repositoryFullName: true, resolvedCommitSha: true } },
     } } },
   });
@@ -23,7 +23,7 @@ export async function bootRuntimeEligible(tx: Prisma.TransactionClient, scope: {
       runtime.build.status !== "SUCCEEDED" || runtime.build.imageId !== runtime.imageId ||
       runtime.build.resolvedCommitSha !== runtime.deployment.commitSha || runtime.deployment.sourcePreparation?.status !== "READY") return null;
   const repository = runtime.deployment.project.repository;
-  if (!repository || repository.provider.toLowerCase() !== "github" ||
+  if (!repository?.fullName || repository.provider.toLowerCase() !== "github" ||
       (repository.sourceType === "PUBLIC_GIT" ? repository.installation !== null || !publicGitWorkerAllowed(repository) : repository.installation?.status !== "ACTIVE") ||
       repository.isArchived || repository.fullName !== runtime.deployment.sourcePreparation.repositoryFullName ||
       runtime.deployment.sourcePreparation.resolvedCommitSha !== runtime.deployment.commitSha) return null;

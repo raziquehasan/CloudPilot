@@ -47,6 +47,7 @@ import { bootRuntimeEligible, requireBootAdmission } from "../runtime/infrastruc
 import { interruptedByInfrastructure } from "../runtime/infrastructure-boot-policy.js";
 import { observeMaintenanceState } from "../maintenance/maintenance-state.js";
 import { verifyWorkerPublicGitSource } from "../authorization/public-git-authorization.js";
+import type { WorkerGitHubAuth } from "../source/github-auth.js";
 import {
   deferJobForRetry,
   retryDeferralAvailable,
@@ -107,6 +108,7 @@ export interface RuntimeProcessorContext {
 export interface ProcessRuntimeOptions {
   executor: RuntimeExecutor;
   bootDispatchAllowed?: () => Promise<boolean>;
+  githubAuth?: Pick<WorkerGitHubAuth, "verifyRepositoryScope"> | null;
   /** BullMQ worker token, required for rate-limit-aware job deferral. */
   jobToken?: string | undefined;
 }
@@ -1460,7 +1462,7 @@ export async function processRuntimeJob(
 async function processRuntimeLifecycle(
   payload: RuntimeJob,
   signal: AbortSignal,
-  { executor, bootDispatchAllowed }: ProcessRuntimeOptions,
+  { executor, bootDispatchAllowed, githubAuth }: ProcessRuntimeOptions,
   token: string,
 ): Promise<ProcessRuntimeResult> {
   if (!workerEnv.RUNTIME_ENABLED) {
@@ -1536,18 +1538,44 @@ async function processRuntimeLifecycle(
   const host = instance.hostBindingAddress;
   if (!currentTarget || !id || !port || !host || !executor.inspectOwnedContainer ||
       (work.state === "ISSUING" && work.issuedContainerId !== id)) return review();
+
+  const bootTarget = boot ? await prisma.$transaction(tx => bootRuntimeEligible(tx, scope)) : null;
+  const bootSource = bootTarget?.deployment.project.repository;
+  if (boot && !bootSource?.fullName) return review();
+
+  // Pin the exact repository and installation verified outside the DB lock.
+  // Recheck that identity under the dispatch lock before sending a mutation.
+  function matchesBootSource(candidate: Awaited<ReturnType<typeof bootRuntimeEligible>>) {
+    const current = candidate?.deployment.project.repository;
+    return !!current && !!bootSource && current.id === bootSource.id &&
+      current.sourceType === bootSource.sourceType && current.fullName === bootSource.fullName &&
+      current.externalId === bootSource.externalId && current.installation?.id === bootSource.installation?.id &&
+      current.installation?.installationId === bootSource.installation?.installationId;
+  }
+
   if (intent.action !== "stop") {
-    const source = await prisma.repository.findFirst({
-      where: { workspaceId: scope.workspaceId, projectId: scope.projectId, sourceType: "PUBLIC_GIT" },
-      select: { fullName: true, externalId: true, isArchived: true },
-    });
-    if (source) {
-      try {
-        await verifyWorkerPublicGitSource(source, { signal });
-      } catch (error) {
-        if (error instanceof SourcePreparationError && error.retryable) throw new TransientJobError(error.message);
-        return review();
+    const publicSource = bootSource ? (bootSource.sourceType === "PUBLIC_GIT" ? bootSource : null) :
+      await prisma.repository.findFirst({
+        where: { workspaceId: scope.workspaceId, projectId: scope.projectId, sourceType: "PUBLIC_GIT" },
+        select: { fullName: true, externalId: true, isArchived: true },
+      });
+    try {
+      if (publicSource) await verifyWorkerPublicGitSource(publicSource, { signal });
+      if (bootSource?.sourceType === "GITHUB_APP") {
+        if (!githubAuth) throw new TransientJobError("GitHub App verification is unavailable.");
+        if (!bootSource.installation || !bootSource.fullName) return review();
+        await githubAuth.verifyRepositoryScope(bootSource.installation.installationId, {
+          repositoryFullName: bootSource.fullName,
+          repositoryId: BigInt(bootSource.externalId),
+          signal,
+        });
       }
+    } catch (error) {
+      if (error instanceof TransientJobError) throw error;
+      if (error instanceof SourcePreparationError && error.retryable) throw new TransientJobError(error.message);
+      return review();
+    }
+    if (publicSource) {
       if (host !== runtimeBindHost()) return review();
       if (!boot) {
         const capabilities = await executor.probe(signal);
@@ -1586,7 +1614,7 @@ async function processRuntimeLifecycle(
     const allowed = await prisma.$transaction(async tx => {
       const { currentTarget } = await fence(tx);
       const current = await bootRuntimeEligible(tx, scope);
-      if (!currentTarget || !current || current.desiredState !== "RUNNING" || current.bootGeneration !== instance.bootGeneration ||
+      if (!currentTarget || !current || !matchesBootSource(current) || current.desiredState !== "RUNNING" || current.bootGeneration !== instance.bootGeneration ||
           current.dockerStartedAt !== instance.dockerStartedAt) return false;
       if (work.state === "PENDING") {
         const changed = await tx.runtimeLifecycleIntent.updateMany({ where: { ...intent, state: "PENDING" },
@@ -1609,7 +1637,7 @@ async function processRuntimeLifecycle(
       // ISSUING record was committed independently before entering it.
       await prisma.$transaction(async tx => {
         await fence(tx);
-        if (!await bootRuntimeEligible(tx, scope) || !await bootDispatchAllowed!()) {
+        if (!matchesBootSource(await bootRuntimeEligible(tx, scope)) || !await bootDispatchAllowed!()) {
           throw new TransientJobError("Infrastructure dispatch authorization unavailable.");
         }
         signal.throwIfAborted();
@@ -1677,7 +1705,7 @@ async function processRuntimeLifecycle(
 
   const settledAt = await prisma.$transaction(async (tx) => {
     const { now, instance: current, currentTarget } = await fence(tx, false);
-    if (!currentTarget || current.containerId !== id || (boot && (!await bootRuntimeEligible(tx, scope) || current.desiredState !== "RUNNING"))) throw new TransientJobError("Runtime identity changed.");
+    if (!currentTarget || current.containerId !== id || (boot && (!matchesBootSource(await bootRuntimeEligible(tx, scope)) || current.desiredState !== "RUNNING"))) throw new TransientJobError("Runtime identity changed.");
     const settled = await tx.runtimeLifecycleIntent.updateMany({
       where: { ...intent, state: "ISSUING", issuedContainerId: id }, data: { state: "SUCCEEDED" },
     });

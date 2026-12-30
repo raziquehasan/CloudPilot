@@ -70,8 +70,62 @@ class TestWatchdogSafety(unittest.TestCase):
         self.assertNotIn("docker.service", self.body)
         self.assertNotIn("application", self.body.lower().split("restart")[0])
 
+    def test_uses_systemd_failure_state_and_never_restarts(self):
+        for condition in ("ActiveState=failed", "MainPID=0", "ControlPID=0", "Job="):
+            self.assertIn(f"grep -qx '{condition}'", self.body)
+        self.assertIn('failed_and_idle || exit 0', self.body)
+        self.assertIn('systemctl --job-mode=fail start "$unit"', self.body)
+        self.assertNotRegex(self.body, r"systemctl\s+restart")
+
     def test_structured_logging(self):
         self.assertIn("cloudpilot-buildkit-watchdog", self.body)
+
+    def test_failed_idle_daemon_is_started_once_and_live_builds_are_left_running(self):
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash unavailable")
+        harness = r'''
+set -euo pipefail
+script=$1
+fixture=$2
+mkdir -p "$fixture/state"
+cat > "$fixture/settings" <<EOF
+BUILDKIT_STATE_DIR="$fixture/state"
+BUILDKIT_SOCKET="$fixture/missing-socket"
+WATCHDOG_ACTIVITY_WINDOW_SECONDS=120
+WATCHDOG_RESTART_COOLDOWN_SECONDS=300
+WATCHDOG_MAX_RESTARTS_PER_HOUR=3
+EOF
+systemctl() {
+    if [[ $1 != show ]]; then
+        [[ $* == '--job-mode=fail start cloudpilot-buildkit-patched.service' ]]
+        printf '%s\n' "$mode" >> "$fixture/actions"
+        return
+    fi
+    case $mode in
+        active) printf 'MainPID=47\nControlPID=0\nActiveState=active\nJob=\n' ;;
+        transition) printf 'MainPID=0\nControlPID=0\nActiveState=failed\nJob=62\n' ;;
+        *) printf 'MainPID=0\nControlPID=0\nActiveState=failed\nJob=\n' ;;
+    esac
+}
+pgrep() { [[ $mode == workers ]]; }
+logger() { :; }
+for mode in active transition workers failed failed; do
+    (source "$script" "$fixture/settings")
+done
+[[ $(cat "$fixture/actions") == failed ]]
+'''
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as fixture:
+            script = Path(os.path.relpath(HERE / "bin/cloudpilot-buildkit-health.sh")).as_posix()
+            fixture_path = Path(fixture).relative_to(Path.cwd()).as_posix()
+            result = subprocess.run([bash, "-c", harness, "watchdog-test", script, fixture_path],
+                                    capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class TestSystemdUnits(unittest.TestCase):

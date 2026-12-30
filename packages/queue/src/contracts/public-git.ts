@@ -79,12 +79,9 @@ export function publicGitRepoPath(identity: ReturnType<typeof publicGitIdentity>
 // CloudPilot user and pipeline stage. Two mitigations
 // keep self-service deployment inside that budget:
 //
-// - Conditional requests: cached ETags are replayed as
-//   If-None-Match. GitHub answers 304 Not Modified
-//   without consuming primary rate-limit quota, and a
-//   304 is only returned while the resource ETag is
-//   unchanged — cached metadata is never stale relative
-//   to GitHub's own revision of the repository.
+// - Conditional requests: reuse a cached body only when GitHub
+//   confirms the exact ETag. Anonymous conditional requests still
+//   count against the primary rate limit.
 // - In-flight deduplication: concurrent identical GETs
 //   share one upstream request.
 //
@@ -115,6 +112,20 @@ interface GitHubFetchResult {
 }
 
 const githubInflight = new Map<string, Promise<GitHubFetchResult>>();
+
+async function waitForGitHubRequest(request: Promise<GitHubFetchResult>, signal: AbortSignal) {
+  signal.throwIfAborted();
+  let onAbort: () => void = () => undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([request, aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
 
 function cacheGitHubResponse(key: string, entry: GitHubCachedResponse): void {
   githubResponseCache.delete(key);
@@ -148,17 +159,17 @@ async function fetchGitHubBody(
   url: URL,
   maxBytes: number,
   signal: AbortSignal,
+  validator?: string,
 ): Promise<GitHubFetchResult> {
   const response = await fetch(url.href, {
     redirect: "manual",
     credentials: "omit",
     headers: {
       Accept: "application/vnd.github+json",
+      "Cache-Control": "no-cache",
       "X-GitHub-Api-Version": "2022-11-28",
       "User-Agent": "CloudPilot",
-      ...(githubResponseCache.get(url.href)?.etag
-        ? { "If-None-Match": githubResponseCache.get(url.href)!.etag }
-        : {}),
+      ...(validator ? { "If-None-Match": validator } : {}),
     },
     signal,
   });
@@ -232,29 +243,27 @@ export async function publicGitRequest<T>(path: string, schema: z.ZodType<T>, op
   }
 
   const cacheKey = url.href;
-  const cached = githubResponseCache.get(cacheKey);
-
-  let inflight = githubInflight.get(cacheKey);
+  const inflightKey = `${cacheKey}\n${maxBytes}`;
+  if (signal.aborted) throw unavailable();
+  let inflight = githubInflight.get(inflightKey);
   if (!inflight) {
-    inflight = fetchGitHubBody(url, maxBytes, signal)
-      .catch(() => ({ status: 0, ok: false, etag: undefined, body: "", hasNextPage: false, rateLimited: false, retryAfterMs: undefined }) as GitHubFetchResult);
-    githubInflight.set(cacheKey, inflight);
-    void inflight.finally(() => {
-      if (githubInflight.get(cacheKey) === inflight) githubInflight.delete(cacheKey);
-    });
+    const cached = githubResponseCache.get(cacheKey);
+    const matchingCache = cached && Buffer.byteLength(cached.body) <= maxBytes ? cached : undefined;
+    // Keep the shared upstream deadline independent of any one caller.
+    const upstreamTimeout = AbortSignal.timeout(8_000);
+    inflight = (async () => {
+      const response = await fetchGitHubBody(url, maxBytes, upstreamTimeout, matchingCache?.etag);
+      if (response.status !== 304) return response;
+      if (matchingCache && response.etag === matchingCache.etag) {
+        return { ...response, ok: true, body: matchingCache.body, hasNextPage: matchingCache.hasNextPage };
+      }
+      // Retry once without a validator when the response cannot validate a body.
+      return fetchGitHubBody(url, maxBytes, upstreamTimeout);
+    })().finally(() => githubInflight.delete(inflightKey));
+    githubInflight.set(inflightKey, inflight);
   }
 
-  const result = await inflight;
-  if (result.status === 0) throw unavailable();
-
-  if (result.status === 304) {
-    if (!cached?.etag || result.etag !== cached.etag) throw unavailable();
-    try {
-      return { data: schema.parse(JSON.parse(cached.body)), hasNextPage: cached.hasNextPage };
-    } catch {
-      throw unavailable();
-    }
-  }
+  const result = await waitForGitHubRequest(inflight, signal).catch(() => { throw unavailable(); });
 
   if (result.ok && result.etag && result.body) {
     cacheGitHubResponse(cacheKey, { etag: result.etag, body: result.body, hasNextPage: result.hasNextPage });
@@ -281,7 +290,7 @@ async function publicGitRequestUncached<T>(
     const response = await options.fetchImpl!(url.href, {
       redirect: "manual",
       credentials: "omit",
-      headers: { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "CloudPilot" },
+      headers: { Accept: "application/vnd.github+json", "Cache-Control": "no-cache", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "CloudPilot" },
       signal: options.signal,
     });
     const reader = response.body?.getReader();

@@ -86,7 +86,7 @@ function fixture(rows: RuntimeCandidate[] = [runtime], observation = exited, own
   const findings: Parameters<ReconciliationStore["settle"]>[1][] = [];
   let active = 0, peak = 0;
   const store: ReconciliationStore = {
-    load: async () => rows,
+    load: async (limit, after) => rows.filter(row => after === null || row.id > after).slice(0, limit),
     settle: async (_row, finding) => { findings.push(finding); return true; },
   };
   const executor = {
@@ -109,6 +109,53 @@ test("reconciliation dispatches only evidence-backed interruptions and bounds co
   assert.equal(result.counts["boot-interrupted"], 8);
   assert.equal(f.peak(), 2);
   assert.ok(f.findings.every(finding => finding.kind === "boot-interrupted" && finding.dispatchAllowed));
+});
+
+test("boot reconciliation processes full pages before advancing and includes the final tenant", async () => {
+  const rows = Array.from({ length: 5 }, (_, i) => ({ ...runtime, id: `11111111-1111-4111-a111-11111111111${i}` }));
+  const f = fixture(rows);
+  const cursors: Array<string | null> = [];
+  const load = f.options.store.load;
+  f.options.store.load = async (limit, after) => {
+    assert.equal(f.findings.length, cursors.length * 2);
+    cursors.push(after);
+    return load(limit, after);
+  };
+  const summary = await reconcileRuntimeState({ ...f.options, limit: 2 });
+  assert.deepEqual(cursors, [null, rows[1]!.id, rows[3]!.id]);
+  assert.equal(summary.scanned, 5);
+  assert.equal(summary.counts["boot-interrupted"], 5);
+  assert.equal(summary.complete, true);
+  assert.equal(summary.overflow, false);
+});
+
+test("a successful final page does not mark an inventory with an unavailable page complete", async () => {
+  const rows = Array.from({ length: 3 }, (_, i) => ({ ...runtime, id: `11111111-1111-4111-a111-11111111111${i}` }));
+  const f = fixture(rows);
+  let inspected = 0;
+  f.options.executor.inspectBootEvidence = async () => {
+    if (++inspected === 2) throw new Error("temporary backend failure");
+    return evidence;
+  };
+  const summary = await reconcileRuntimeState({ ...f.options, limit: 1 });
+  assert.equal(summary.scanned, 3);
+  assert.equal(summary.counts["boot-interrupted"], 2);
+  assert.equal(summary.counts.unavailable, 1);
+  assert.equal(summary.complete, false);
+});
+
+test("an interrupted boot page cannot advance the scan or authorize startup", async () => {
+  const f = fixture([runtime, { ...runtime, id: "99999999-9999-4999-a999-999999999999" }]);
+  const controller = new AbortController();
+  const load = f.options.store.load;
+  let loads = 0;
+  f.options.store.load = async (limit, after) => { loads++; return load(limit, after); };
+  f.options.executor.inspectBootEvidence = async () => { controller.abort(); return evidence; };
+  const summary = await reconcileRuntimeState({ ...f.options, limit: 1, signal: controller.signal });
+  assert.equal(loads, 1);
+  assert.equal(f.findings.length, 0);
+  assert.equal(summary.complete, false);
+  assert.equal(summary.overflow, true);
 });
 test("closed Redis gate retains interruption evidence without authorizing dispatch", async () => {
   const f = fixture();
