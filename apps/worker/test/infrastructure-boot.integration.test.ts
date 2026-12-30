@@ -78,9 +78,9 @@ test("durable boot reservation, barriers, duplicate events, ambiguous issuance a
       resolvedCommitSha: sourceCommit, imageId, status: "SUCCEEDED" } });
     const laterRuntime = await prisma.deploymentRuntimeInstance.create({ data: { ...secondScope, buildId: secondBuild.id,
       id: "ffffffff-ffff-4fff-afff-ffffffffffff", status: "RUNNING" } });
-    assert.deepEqual((await runtimeReconciliationStore!.load(1)).map(candidate => candidate.id), [runtime.id]);
-    assert.deepEqual((await runtimeReconciliationStore!.load(1)).map(candidate => candidate.id), [laterRuntime.id]);
-    assert.deepEqual(await runtimeReconciliationStore!.load(1), []);
+    assert.deepEqual((await runtimeReconciliationStore!.load(1, null)).map(candidate => candidate.id), [runtime.id]);
+    assert.deepEqual((await runtimeReconciliationStore!.load(1, runtime.id)).map(candidate => candidate.id), [laterRuntime.id]);
+    assert.deepEqual(await runtimeReconciliationStore!.load(1, laterRuntime.id), []);
     await prisma.deploymentRuntimeInstance.update({ where: { id: laterRuntime.id }, data: { status: "STOPPED", desiredState: "STOPPED" } });
     await prisma.deploymentHealthState.create({ data: { ...runtimeScope, generation: 0, status: "HEALTHY", nextCheckAt: new Date() } });
     for (const kind of ["PREVIEW", "STABLE"] as const) await prisma.applicationRoute.create({ data: {

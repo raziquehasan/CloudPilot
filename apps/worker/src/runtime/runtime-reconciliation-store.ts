@@ -6,13 +6,10 @@ import { bootRuntimeEligible, requireBootAdmission } from "./infrastructure-boot
 import type { ReconciliationStore, RuntimeCandidate } from "./runtime-reconciliation.js";
 
 const transactionLimits = { maxWait: 2_000, timeout: 5_000 };
-let candidateCursor: string | null = null;
 
 /** Short database transactions only. Docker inspection never holds a lock. */
 export const runtimeReconciliationStore: ReconciliationStore = {
-  load: async (limit) => {
-    const after = candidateCursor;
-    const candidates = await prisma.$transaction((tx) => tx.$queryRaw<RuntimeCandidate[]>`
+  load: (limit, after) => prisma.$transaction((tx) => tx.$queryRaw<RuntimeCandidate[]>`
     SELECT r."id", r."workspaceId", r."projectId", r."deploymentId", r."runtimeAttempt",
       r.xmin::text AS version, r."status"::text AS status, r."containerId", r."imageId",
       r."containerPort", r."hostPort", r."hostBindingAddress", r."desiredState", r."bootGeneration", r."dockerStartedAt"
@@ -27,12 +24,7 @@ export const runtimeReconciliationStore: ReconciliationStore = {
          AND (r."executionLeaseToken" IS NULL OR r."executionLeaseExpiresAt" <= (clock_timestamp() AT TIME ZONE 'UTC'))
          AND NOT EXISTS (SELECT 1 FROM "runtime_lifecycle_intents" i WHERE i."runtimeInstanceId" = r.id AND i.state IN ('PENDING','ISSUING','REVIEW'))))
     ORDER BY r."id" LIMIT ${limit}
-    `, transactionLimits);
-    // Rotate through the eligible rows so a full batch of healthy runtimes
-    // cannot starve tenants whose runtimes sort later.
-    candidateCursor = candidates.length === limit ? candidates.at(-1)?.id ?? null : null;
-    return candidates;
-  },
+  `, transactionLimits),
 
   settle: (candidate, finding, signal) => prisma.$transaction(async (tx) => {
     const { id, workspaceId, projectId, deploymentId, runtimeAttempt } = candidate;
