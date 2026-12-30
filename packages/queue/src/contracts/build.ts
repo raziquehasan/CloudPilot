@@ -17,6 +17,7 @@
 export const buildFailureCodes = Object.freeze([
   "BUILDER_UNAVAILABLE",
   "BUILD_CONTEXT_INVALID",
+  "BUILD_CONTEXT_FILE_EXCLUDED",
   "DOCKERFILE_NOT_FOUND",
   "DOCKERFILE_INVALID",
   "BUILD_POLICY_VIOLATION",
@@ -212,6 +213,9 @@ const failureMessages: Readonly<
 
   BUILD_CONTEXT_INVALID:
     "The build context is invalid or exceeds policy limits.",
+
+  BUILD_CONTEXT_FILE_EXCLUDED:
+    "The Dockerfile copies files that CloudPilot excludes from build contexts for security, such as credential files (.npmrc, .env). Remove those COPY/ADD instructions or keep secrets outside the repository.",
 
   DOCKERFILE_NOT_FOUND:
     "No Dockerfile was found for this deployment.",
