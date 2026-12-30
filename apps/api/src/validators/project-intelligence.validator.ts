@@ -30,6 +30,20 @@ export const repositoryFileQuerySchema = z.object({
 
 const optionalText = (max: number) => z.string().max(max).nullable().optional();
 
+/**
+ * Health-check probe path. Must be a same-origin absolute path:
+ * leading slash, no scheme/host, no query or fragment, no dot
+ * segments, bounded length. Mirrors the worker's isHealthPath
+ * rules so an accepted value can never widen the probe target.
+ */
+export const healthPathSchema = z.string().max(256).nullable().optional().refine(
+  (value) => value == null ||
+    (/^\/(?!\/)[A-Za-z0-9._~/-]*$/u.test(value) &&
+      !value.split("/").some((part) => part === "." || part === "..") &&
+      !/[?#]/u.test(value)),
+  "Health path must be a safe absolute path such as /health or /api/health.",
+);
+
 export const buildConfigurationSchema = z.object({
   framework: optionalText(80),
   runtime: optionalText(80),
@@ -40,6 +54,7 @@ export const buildConfigurationSchema = z.object({
   startCommand: optionalText(2000),
   dockerfilePath: optionalText(500).refine((value) => value == null || isSafeRelativePath(value), "Dockerfile path must be a safe repository-relative path."),
   applicationPort: z.number().int().min(1).max(65535).nullable().optional(),
+  healthPath: healthPathSchema,
   buildTimeoutSeconds: z.number().int().min(30).max(3600).nullable().optional(),
   environment: z.enum(["DEVELOPMENT", "STAGING", "PRODUCTION", "PREVIEW"]).nullable().optional(),
 }).strict();

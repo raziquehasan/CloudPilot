@@ -3,7 +3,7 @@ import {
   type DeploymentHealthStatus, type HealthFailureReason, type HealthLease, type HealthScope,
 } from "@cloudpilot/database";
 import { workerEnv } from "../config/env.js";
-import { isHealthBinding, isHealthPath } from "./http-health.js";
+import { healthPathFromSnapshot, isHealthBinding, isHealthPath } from "./http-health.js";
 import { healthMonitoringExecutorAllowed, isIsolatedRuntimeExecutor, runtimeRemoteProbeHost } from "../runtime/execution-target.js";
 import { healthDefaults, transitionHealth, type HealthEvent } from "./health-state.js";
 import {
@@ -51,7 +51,7 @@ async function readRuntime(db: Database, scope: RuntimeIdentity) {
     select: {
       status: true, containerId: true, imageId: true, hostBindingAddress: true,
       hostPort: true, containerPort: true, runtimeAttempt: true, readyAt: true,
-      deployment: { select: { status: true, project: { select: { repository: { select: { fullName: true } } } } } },
+      deployment: { select: { status: true, buildConfigurationSnapshot: true, project: { select: { repository: { select: { fullName: true } } } } } },
     },
   });
 }
@@ -87,6 +87,7 @@ function verifiedRuntime(runtime: RuntimeRecord | null): HealthRuntime | null {
     runtimeAttempt: runtime.runtimeAttempt, containerId: runtime.containerId, imageId: runtime.imageId,
     host: runtime.hostBindingAddress, port: runtime.hostPort,
     containerPort: runtime.containerPort ?? workerEnv.RUNTIME_CONTAINER_PORT,
+    healthPath: healthPathFromSnapshot(runtime.deployment.buildConfigurationSnapshot),
   };
 }
 
@@ -255,7 +256,8 @@ export async function runRuntimeHealthCheck(
       where: stateKey(scope), select: { version: true, status: true },
     });
     if (!state || signal.aborted) return stale();
-    const observation = await probeRuntime(scope, runtime, inspect, options.path, signal,
+    const probePath = options.path ?? runtime.healthPath;
+    const observation = await probeRuntime(scope, runtime, inspect, probePath, signal,
       (phase) => options.onEvent?.({ kind: "docker_error", phase }));
     if (!observation) return stale();
     const status = await persistObservation(scope, runtime, row.readyAt, state.version, lease, observation, signal);

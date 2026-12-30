@@ -1,4 +1,4 @@
-import { lockRecoveryRuntime, MaintenanceAdmissionUnavailable, prisma, requireMaintenanceAdmission } from "@cloudpilot/database";
+import { lockRecoveryRuntime, MaintenanceAdmissionUnavailable, Prisma, prisma, requireMaintenanceAdmission } from "@cloudpilot/database";
 
 
 import { getPublicGitRepository, PublicGitError } from "@cloudpilot/queue";
@@ -1035,6 +1035,33 @@ async function createDeployment(
           };
         }
 
+        // The health-check path is pinned into the
+        // deployment snapshot so later build-configuration
+        // edits cannot change the probe target of an
+        // already admitted deployment.
+        const buildConfiguration =
+          await tx.projectBuildConfiguration.findUnique({
+            where: {
+              workspaceId_projectId: {
+                workspaceId: scope.workspaceId,
+                projectId: scope.projectId,
+              },
+            },
+            select: { healthPath: true },
+          });
+
+        const snapshot: Record<string, unknown> = {};
+
+        if (requestData.requestedHostPort !== undefined) {
+          snapshot.requestedHostPort =
+            requestData.requestedHostPort;
+        }
+
+        if (buildConfiguration?.healthPath) {
+          snapshot.healthPath =
+            buildConfiguration.healthPath;
+        }
+
         const deployment =
           await createDeploymentWithOutbox(
             tx,
@@ -1064,12 +1091,10 @@ async function createDeployment(
 
               triggeredByUserId: actorId,
 
-              ...(requestData.requestedHostPort !== undefined
+              ...(Object.keys(snapshot).length > 0
                 ? {
-                    buildConfigurationSnapshot: {
-                      requestedHostPort:
-                        requestData.requestedHostPort,
-                    },
+                    buildConfigurationSnapshot:
+                      snapshot as Prisma.InputJsonValue,
                   }
                 : {}),
             },

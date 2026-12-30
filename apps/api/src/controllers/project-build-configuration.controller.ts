@@ -25,6 +25,7 @@ const configSelect = {
   startCommand: true,
   dockerfilePath: true,
   applicationPort: true,
+  healthPath: true,
   buildTimeoutSeconds: true,
   environment: true,
   createdAt: true,

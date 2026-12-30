@@ -9,6 +9,18 @@ export function isHealthPath(value: string): boolean {
     !value.split("/").some((part) => part === "." || part === "..");
 }
 
+/**
+ * Extract a configured health-check path from a deployment
+ * build-configuration snapshot. Values that fail the probe
+ * path rules are ignored so a corrupt snapshot can never
+ * widen the probe target beyond the managed runtime binding.
+ */
+export function healthPathFromSnapshot(snapshot: unknown): string | undefined {
+  if (typeof snapshot !== "object" || snapshot === null) return undefined;
+  const value = (snapshot as Record<string, unknown>).healthPath;
+  return typeof value === "string" && isHealthPath(value) ? value : undefined;
+}
+
 export function isHealthBinding(
   host: string | null,
   port: number | null,

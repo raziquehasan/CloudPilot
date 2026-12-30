@@ -14,6 +14,7 @@ import type { RuntimeExecutor } from "../runtime/runtime-executor.js";
 import { healthProbeBindHosts, isIsolatedRuntimeExecutor, recoveryExecutorAllowed } from "../runtime/execution-target.js";
 import { healthDefaults, transitionHealth } from "./health-state.js";
 import type { HealthRuntime } from "./probe-runtime.js";
+import { healthPathFromSnapshot } from "./http-health.js";
 import { verifyRecoveryRestart, type RecoveryOperationResult } from "./recovery-operations.js";
 
 type Transaction = Prisma.TransactionClient;
@@ -97,6 +98,7 @@ function runtimeTarget(runtime: Awaited<ReturnType<typeof currentRecoveryRuntime
     runtimeAttempt: runtime.runtimeAttempt, containerId: runtime.containerId, imageId: runtime.imageId,
     containerPort: runtime.containerPort ?? workerEnv.RUNTIME_CONTAINER_PORT,
     host: runtime.hostBindingAddress, port: runtime.hostPort,
+    healthPath: healthPathFromSnapshot(runtime.deployment.buildConfigurationSnapshot),
   };
 }
 

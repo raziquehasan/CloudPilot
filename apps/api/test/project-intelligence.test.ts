@@ -35,6 +35,19 @@ test("build configuration validates paths, limits, and maximum PostgreSQL intege
   assert.equal(buildConfigurationSchema.safeParse({ extra: "ignored?" }).success, false);
 });
 
+test("build configuration validates health check paths", () => {
+  for (const healthPath of ["/health", "/api/health", "/", null]) {
+    assert.equal(buildConfigurationSchema.safeParse({ healthPath }).success, true, healthPath);
+  }
+  for (const healthPath of [
+    "health", "//evil.example/", "http://evil.example/", "https://x.test/a",
+    "/a/../b", "/a/./b", "/health?token=1", "/health#frag",
+    `/${"a".repeat(300)}`, 42, {},
+  ]) {
+    assert.equal(buildConfigurationSchema.safeParse({ healthPath }).success, false, String(healthPath));
+  }
+});
+
 test("deployment serialization never exposes a recorded Docker port as an application URL", async (t) => {
   const original = { ...process.env };
   Object.assign(process.env, {

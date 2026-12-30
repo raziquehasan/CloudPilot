@@ -53,7 +53,7 @@ export function currentRecoveryRuntime(db: Transaction, scope: RecoveryScope) {
   const { workspaceId, projectId, deploymentId } = scope;
   return db.deploymentRuntimeInstance.findFirst({
     where: { workspaceId, projectId, deploymentId }, orderBy: { runtimeAttempt: "desc" },
-    include: { deployment: { select: { status: true, project: { select: { repository: { select: {
+    include: { deployment: { select: { status: true, buildConfigurationSnapshot: true, project: { select: { repository: { select: {
       fullName: true, provider: true, installation: { select: { status: true } },
     } } } } } } },
   });
