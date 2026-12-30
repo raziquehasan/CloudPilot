@@ -36,12 +36,15 @@ import {
 
 import {
   parseDockerfileInstructions,
+  parseInstructionFlags,
   validateBuildPolicy,
   validateBuildTarget,
   defaultBuildPolicy,
   type BuildPolicy,
   type DockerfileInstruction,
 } from "./build-policy.js";
+
+import { PRIVATE_ENTRY } from "./build-context.js";
 
 // ==================================================
 // Constants
@@ -555,6 +558,277 @@ function validateRequestedTarget(
 }
 
 // ==================================================
+// Excluded context source validation
+// ==================================================
+
+const COPY_ADD_KEYWORDS = new Set(["COPY", "ADD"]);
+
+const GLOB_CHARACTERS = /[*?[\]{}]/u;
+
+function contextFileExcluded(
+  source: string,
+): boolean {
+  const normalized = source.replace(/^\.\//u, "");
+
+  return normalized
+    .split("/")
+    .some((segment) =>
+      segment.length > 0 && PRIVATE_ENTRY.test(segment),
+    );
+}
+
+function remoteOrDynamicSource(source: string): boolean {
+  return (
+    source.includes("$") ||
+    /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(source) ||
+    source.startsWith("//") ||
+    /^[^/\s]+@[^/\s]+:/u.test(source)
+  );
+}
+
+/**
+ * Extract statically known COPY/ADD sources that are
+ * resolved from the build context.
+ *
+ * Returns null when the source list cannot be
+ * determined safely (quoting, dynamic values,
+ * --from references or glob patterns).
+ */
+function contextSources(
+  rest: string,
+): string[] | null {
+  const parsed = parseInstructionFlags(rest);
+
+  if (
+    parsed.flags.some(
+      (flag) => flag.name === "from",
+    )
+  ) {
+    return null;
+  }
+
+  const args = parsed.arguments.trim();
+
+  let sources: string[];
+
+  if (args.startsWith("[")) {
+    let decoded: unknown;
+
+    try {
+      decoded = JSON.parse(args);
+    } catch {
+      return null;
+    }
+
+    if (
+      !Array.isArray(decoded) ||
+      decoded.length < 2 ||
+      !decoded.every(
+        (item) => typeof item === "string",
+      )
+    ) {
+      return null;
+    }
+
+    sources = decoded.slice(0, -1);
+  } else {
+    if (/["'`\\]/u.test(args)) {
+      return null;
+    }
+
+    const tokens = args.split(/\s+/u);
+
+    if (tokens.length < 2) {
+      return null;
+    }
+
+    sources = tokens.slice(0, -1);
+  }
+
+  const resolved: string[] = [];
+
+  for (const source of sources) {
+    if (
+      remoteOrDynamicSource(source) ||
+      GLOB_CHARACTERS.test(source) ||
+      source.startsWith("/")
+    ) {
+      return null;
+    }
+
+    resolved.push(source);
+  }
+
+  return resolved;
+}
+
+/**
+ * Fail fast with an actionable error when a Dockerfile
+ * stage that will actually be built copies files that
+ * the build context preparation deliberately excludes
+ * (credential files, private keys, VCS metadata, ...).
+ *
+ * Without this check the failure only surfaces as a
+ * generic build error deep inside the builder output.
+ */
+function validateContextExcludedSources(
+  instructions: readonly DockerfileInstruction[],
+  target: string | null | undefined,
+  signal?: AbortSignal,
+): void {
+  interface StageEntry {
+    name: string | null;
+    deps: Set<number>;
+  }
+
+  const stages: StageEntry[] = [];
+  const stageNames = new Map<string, number>();
+  const copyInstructions: {
+    stage: number;
+    sources: string[];
+  }[] = [];
+
+  let currentStage = -1;
+
+  for (const instruction of instructions) {
+    assertNotCancelled(signal);
+
+    if (instruction.keyword === "FROM") {
+      currentStage += 1;
+
+      const match = FROM_PATTERN.exec(
+        instruction.rest.trim(),
+      );
+
+      const stageName = match?.[2];
+
+      stages.push({
+        name: stageName ?? null,
+        deps: new Set<number>(),
+      });
+
+      if (stageName) {
+        stageNames.set(
+          stageName.toLowerCase(),
+          currentStage,
+        );
+      }
+
+      continue;
+    }
+
+    if (currentStage < 0) {
+      continue;
+    }
+
+    if (!COPY_ADD_KEYWORDS.has(instruction.keyword)) {
+      continue;
+    }
+
+    const parsed = parseInstructionFlags(
+      instruction.rest,
+    );
+
+    const fromFlag = parsed.flags.find(
+      (flag) => flag.name === "from",
+    );
+
+    if (fromFlag) {
+      const reference = fromFlag.value;
+
+      if (reference !== null) {
+        const byName = stageNames.get(
+          reference.toLowerCase(),
+        );
+
+        const byIndex = /^[0-9]+$/u.test(reference)
+          ? Number.parseInt(reference, 10)
+          : Number.NaN;
+
+        const dependency =
+          byName ??
+          (Number.isInteger(byIndex) &&
+          byIndex >= 0 &&
+          byIndex < stages.length
+            ? byIndex
+            : null);
+
+        if (dependency !== null && dependency !== undefined) {
+          stages[currentStage]!.deps.add(dependency);
+        }
+      }
+
+      continue;
+    }
+
+    const sources = contextSources(instruction.rest);
+
+    if (sources) {
+      copyInstructions.push({
+        stage: currentStage,
+        sources,
+      });
+    }
+  }
+
+  if (stages.length === 0) {
+    return;
+  }
+
+  /**
+   * Without an explicit target the builder produces the
+   * final stage, so only that stage and its COPY --from
+   * dependencies are reachable. Earlier unused stages are
+   * never built and must not be validated here.
+   */
+  const effectiveTarget =
+    target ?? stages[stages.length - 1]?.name ?? null;
+
+  const targetIndex =
+    effectiveTarget === null
+      ? stages.length - 1
+      : stageNames.get(effectiveTarget.toLowerCase());
+
+  if (targetIndex === undefined) {
+    return;
+  }
+
+  const built = new Set<number>();
+  const pending = [targetIndex];
+
+  while (pending.length > 0) {
+    const index = pending.pop()!;
+
+    if (built.has(index)) {
+      continue;
+    }
+
+    built.add(index);
+
+    for (const dep of stages[index]!.deps) {
+      if (!built.has(dep)) {
+        pending.push(dep);
+      }
+    }
+  }
+
+  for (const entry of copyInstructions) {
+    if (!built.has(entry.stage)) {
+      continue;
+    }
+
+    for (const source of entry.sources) {
+      if (contextFileExcluded(source)) {
+        throw new BuildError(
+          "BUILD_CONTEXT_FILE_EXCLUDED",
+          `Dockerfile copies "${source}" which is excluded from the build context for security.`,
+        );
+      }
+    }
+  }
+}
+
+// ==================================================
 // Public API
 // ==================================================
 
@@ -624,6 +898,16 @@ export async function validateDockerfile(
     options?.target,
     stages,
     policy,
+  );
+
+  // ------------------------------------------
+  // Reject context copies of excluded files
+  // ------------------------------------------
+
+  validateContextExcludedSources(
+    instructions,
+    options?.target,
+    signal,
   );
 
   assertNotCancelled(signal);
