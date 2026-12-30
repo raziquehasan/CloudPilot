@@ -378,8 +378,18 @@ test("dockerfile validator allows excluded names outside built stages", async ()
       validateDockerfile(path, { target: "final" }),
     );
 
-    // Without a target every stage builds, so the same
-    // Dockerfile must be rejected.
+    // Without a target the builder produces the final
+    // stage only, so the unused stage is still skipped.
+    await assert.doesNotReject(validateDockerfile(path));
+
+    // When the excluded COPY is in the stage that is
+    // actually built, validation must reject it.
+    await writeFile(
+      path,
+      "FROM node:20 AS base\nRUN echo ok\n" +
+        "FROM node:20\nCOPY --from=base /app /app\nCOPY .npmrc /app/.npmrc",
+    );
+
     await assert.rejects(
       validateDockerfile(path),
       expectBuildError("BUILD_CONTEXT_FILE_EXCLUDED"),

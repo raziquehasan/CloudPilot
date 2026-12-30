@@ -775,36 +775,39 @@ function validateContextExcludedSources(
     return;
   }
 
-  let built = new Set<number>();
+  /**
+   * Without an explicit target the builder produces the
+   * final stage, so only that stage and its COPY --from
+   * dependencies are reachable. Earlier unused stages are
+   * never built and must not be validated here.
+   */
+  const effectiveTarget =
+    target ?? stages[stages.length - 1]?.name ?? null;
 
-  if (target == null) {
-    built = new Set(
-      stages.map((_, index) => index),
-    );
-  } else {
-    const targetIndex = stageNames.get(
-      target.toLowerCase(),
-    );
+  const targetIndex =
+    effectiveTarget === null
+      ? stages.length - 1
+      : stageNames.get(effectiveTarget.toLowerCase());
 
-    if (targetIndex === undefined) {
-      return;
+  if (targetIndex === undefined) {
+    return;
+  }
+
+  const built = new Set<number>();
+  const pending = [targetIndex];
+
+  while (pending.length > 0) {
+    const index = pending.pop()!;
+
+    if (built.has(index)) {
+      continue;
     }
 
-    const pending = [targetIndex];
+    built.add(index);
 
-    while (pending.length > 0) {
-      const index = pending.pop()!;
-
-      if (built.has(index)) {
-        continue;
-      }
-
-      built.add(index);
-
-      for (const dep of stages[index]!.deps) {
-        if (!built.has(dep)) {
-          pending.push(dep);
-        }
+    for (const dep of stages[index]!.deps) {
+      if (!built.has(dep)) {
+        pending.push(dep);
       }
     }
   }
