@@ -76,7 +76,10 @@ async function overview(req: Request, res: Response) {
   const [projects, deployments, succeeded, failed, recentDeployments, admission, workerAvailable, heartbeats, installations] = await Promise.all([
     prisma.project.count({ where: { workspaceId: member.workspaceId } }),
     prisma.deployment.count({ where: { workspaceId: member.workspaceId } }),
-    prisma.deployment.count({ where: { workspaceId: member.workspaceId, status: "SUCCEEDED" } }),
+    // RUNNING is the steady live state; SUCCEEDED is a terminal status that
+    // no transition currently reaches, so counting only SUCCEEDED always
+    // reports zero for healthy deployments.
+    prisma.deployment.count({ where: { workspaceId: member.workspaceId, status: { in: ["RUNNING", "SUCCEEDED"] } } }),
     prisma.deployment.count({ where: { workspaceId: member.workspaceId, status: "FAILED" } }),
     prisma.deployment.findMany({ where: { workspaceId: member.workspaceId }, orderBy: { createdAt: "desc" }, take: 8, select: { id: true, status: true, environment: true, createdAt: true, project: { select: { name: true } } } }),
     prisma.maintenanceAdmission.findUnique({ where: { singleton: true }, select: { open: true } }).catch(() => null),
