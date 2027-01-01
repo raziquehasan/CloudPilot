@@ -88,9 +88,15 @@ sudo python3 -I "$tool/cloudpilot-release-verify.py" verify "$app" "$inputs/mani
   "$inputs/manifest.sig" "$inputs/signing.pub" "$trusted_key_sha" --immutable --console-release-id "$release_id"
 ```
 
-Prepare the attested backend image and signed receipt for the same protected-main commit as the application. Use the [registry recovery and attested backend runbook](phase6-registry-recovery-runbook.md) to set `receipt_tool` and `receipt_args` on the isolated host. The verifier returns the immutable registry reference `backend_reference`. Record the previous container ID, engine runtime image ID, launch settings, network and volume bindings, and capability responses privately. The old and new images use the same mounted work and state roots, verified BuildKit toolchain, Docker socket and scoped bearer-token configuration. Rollback uses the previously approved image with its original revision and evidence.
+Prepare the attested backend image and signed receipt for the same protected-main commit as the application.
+Record the prior full container ID, signed image reference, engine image ID, launch settings, network and
+volume bindings, and capability responses privately. Preserve the existing backend ID, work and state
+roots, verified BuildKit toolchain, Docker socket and scoped bearer-token configuration.
 
-Prepare the installed Nginx service on the isolated host using the existing host policy. The proxy must bind only the existing private dispatch address and port. Review the old container's effective configuration and its supervisor. Stage `/etc/cloudpilot/submission-backend.args` (root, 0600) with one complete Docker argument per line, using `--flag=value` or separate lines for flags and values. Include all existing runtime security options, network, socket group, env-file, work/state and verified BuildKit mounts, and the existing restart policy. The switch command supplies the name, published port and image. Use the existing private backend env file and preserve every security setting. Where a supervisor owns the container, use its approved equivalent to the commands below and prevent it from restarting the direct-binding container. Confirm the existing private dispatch port from the running Worker configuration.
+Before beginning a window that requires a backend change, resolve the
+[backend supervisor gate](phase6-registry-recovery-runbook.md#backend-supervisor-gate)
+for both candidate handoff and prior-backend rollback. Keep the existing proxy and
+backend state in place until the gate passes.
 
 ## Control plane during the maintenance window
 
@@ -237,41 +243,20 @@ Before restarting the old binaries, confirm their former database and Redis pass
 
 ## Isolated EC2 activation during the sealed window
 
-Run only after the control plane has drained and sealed. With `old_container` and `dispatch_port` supplied from the approved running configuration, replace the direct listener with the loopback-bound backend and the fail-closed proxy. The proxy denies mutating methods and preserves authenticated reads from the previous and current Worker. It streams request and response bodies and allows the PR #57 deadlines to apply at the Worker.
+Use only the existing supervisor procedure verified and separately authorized under the
+[backend supervisor gate](phase6-registry-recovery-runbook.md#backend-supervisor-gate).
+If evidence or authorization is missing, stop before changing the backend or proxy.
+Keep the existing backend and all retained workloads in place. If already in the
+maintenance window, keep ingress, audited admission, database and Redis fences, and
+isolated dispatch sealed. The backend receipt verification alone does not clear this gate.
 
-```bash
-[[ $(hostname -s) == ip-172-31-14-213 ]]
-read -rp 'Approved current backend container name: ' old_container
-read -rp 'Existing private dispatch port: ' dispatch_port
-[[ $old_container =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ && $dispatch_port =~ ^[0-9]{1,5}$ ]]
-(( dispatch_port > 0 && dispatch_port <= 65535 && dispatch_port != 18090 ))
-sudo install -d -o root -g root -m 0755 /var/lib/cloudpilot-submission
-sudo test ! -e /var/lib/cloudpilot-submission/dispatch.open
-previous_backend_image=$(sudo docker inspect --format '{{.Image}}' "$old_container")
-printf '%s\n' "$previous_backend_image" | sudo tee "$stage/previous-backend-image" >/dev/null
-sudo docker inspect --format '{{.Id}}' "$old_container" | sudo tee "$stage/previous-backend-container" >/dev/null
-[[ $(sudo stat -c '%u:%a' /etc/cloudpilot/submission-backend.args) == 0:600 ]]
-mapfile -t backend_args < <(sudo cat /etc/cloudpilot/submission-backend.args)
-(( ${#backend_args[@]} > 0 ))
-candidate="cloudpilot-backend-${commit:0:12}"
-backend_reference=$(sudo python3 -I "$receipt_tool" verify "${receipt_args[@]}")
-sudo docker --host unix:///var/run/docker.sock create --name "$candidate" "${backend_args[@]}" \
-  --publish 127.0.0.1:18090:8090 --platform linux/amd64 --pull never "$backend_reference"
-[[ $(sudo python3 -I "$receipt_tool" verify "${receipt_args[@]}" --container "$candidate") == "$backend_reference" ]]
-sudo docker stop "$old_container"
-sudo docker start "$candidate"
-sudo docker port "$candidate" 8090/tcp | grep -qx '127.0.0.1:18090'
-[[ -z $(sudo ss -Hlt "( sport = :$dispatch_port )") ]]
-sudo sed -e 's/@PRIVATE_ADDRESS@/172.31.14.213/g' -e "s/@DISPATCH_PORT@/$dispatch_port/g" \
-  -e 's/@UPSTREAM_PORT@/18090/g' "$tool/submission-backend.nginx.conf" |
-  sudo tee /etc/nginx/conf.d/cloudpilot-isolated-dispatch.conf >/dev/null
-sudo nginx -t
-sudo systemctl reload nginx
-[[ $(curl -sS -X POST "http://172.31.14.213:$dispatch_port/v1/builds" -w '%{http_code}') == $'cloudpilot isolated dispatch sealed\n503' ]]
-sudo docker inspect --format '{{.Image}} {{.State.Status}}' "$candidate"
-```
-
-Use private curl configuration files for both scoped Bearer credentials and compare the authenticated `GET /healthz` output with the expected backend ID and isolation capabilities. Inspect retained containers without changing them. Verify from the control plane that the backend port serves the proxy and that the upstream `18090` is unreachable over the network. Keep the old direct-binding container stopped.
+Start the approved handoff only after the control plane has drained and sealed. Preserve
+the existing private dispatch address, the loopback-only backend upstream, and the
+fail-closed proxy serving both scoped clients. Before advancing to control-plane cutover,
+record the supervised backend identity, authenticated health, retained runtime evidence
+and sealed mutation probes required by the supervisor gate. For an initial proxy
+transition, require a separately reviewed sealed proxy plan that establishes the same
+bindings and checks without a direct Docker lifecycle fallback.
 
 ## Control-plane release and CDN publication
 
@@ -458,6 +443,12 @@ An approved activation changes only the effective flag value. It does not author
 
 ## Rollback
 
+If rollback requires a backend change, resolve the
+[backend supervisor gate](phase6-registry-recovery-runbook.md#backend-supervisor-gate)
+before the window. If that change was discovered during sealed maintenance, keep
+the barriers sealed while the operator reconciles the verified backend and the
+control-plane rollback dependencies.
+
 Close ingress on the control plane with `sudo rm -f /var/lib/cloudpilot-submission/ingress.open`. If already reopened, use a new recorded UUID and `transition false "$opened_epoch" "$rollback_request"` to obtain the new closed epoch. Keep backend dispatch open only while accepted work settles. Reconfirm queue, lease and recovery drain. Seal Redis and the database using the commands above with the current closed epoch. Close isolated dispatch with `sudo rm -f /var/lib/cloudpilot-submission/dispatch.open` on the isolated host. Refresh rollback evidence and run:
 
 ```bash
@@ -466,35 +457,14 @@ collect rollback
 sudo "$tool/cloudpilot-release.sh" --phase6 "$commit" rollback
 ```
 
-For backend rollback, on the isolated host prefer the original approved container if its recorded image, loopback binding and launch settings still match. Stop the candidate before starting the prior backend so the two services have exclusive access to the registry. Keep Nginx sealed throughout.
-
-```bash
-[[ $(hostname -s) == ip-172-31-14-213 ]]
-previous_backend_image=$(sudo cat "$stage/previous-backend-image")
-previous_backend_container=$(sudo cat "$stage/previous-backend-container")
-[[ $(sudo docker inspect --format '{{.Id}} {{.Image}} {{.State.Running}}' "$previous_backend_container") == \
-  "$previous_backend_container $previous_backend_image false" ]]
-[[ $(sudo docker inspect --format '{{json (index .HostConfig.PortBindings "8090/tcp")}}' "$previous_backend_container") == \
-  '[{"HostIp":"127.0.0.1","HostPort":"18090"}]' ]]
-sudo docker stop "$candidate"
-sudo docker start "$previous_backend_container"
-sudo docker port "$previous_backend_container" 8090/tcp | grep -qx '127.0.0.1:18090'
-```
-
-If the original container cannot be used, recreate the prior backend only from its separately approved signed receipt, with `rollback_receipt_args` set to the prior release's commit, receipt, signature, trusted public key and key digest. Preserve the original container and settings. Use the previously approved arguments for the rollback container and confirm no other backend writer is running before starting it.
-
-```bash
-[[ $(hostname -s) == ip-172-31-14-213 ]]
-sudo test ! -e /var/lib/cloudpilot-submission/dispatch.open
-rollback_reference=$(sudo python3 -I "$receipt_tool" verify "${rollback_receipt_args[@]}")
-rollback_backend="cloudpilot-backend-rollback-${commit:0:12}"
-sudo docker --host unix:///var/run/docker.sock create --name "$rollback_backend" "${rollback_backend_args[@]}" \
-  --publish 127.0.0.1:18090:8090 --platform linux/amd64 --pull never "$rollback_reference"
-[[ $(sudo python3 -I "$receipt_tool" verify "${rollback_receipt_args[@]}" --container "$rollback_backend") == "$rollback_reference" ]]
-[[ $(sudo docker inspect --format '{{.State.Running}}' "$candidate") == false ]]
-sudo docker start "$rollback_backend"
-sudo docker port "$rollback_backend" 8090/tcp | grep -qx '127.0.0.1:18090'
-```
+For backend rollback, keep the admission epoch and all submission barriers sealed.
+Use only the separately authorized existing supervisor after passing the
+[backend supervisor gate](phase6-registry-recovery-runbook.md#backend-supervisor-gate).
+Restore the original verified backend container and signed image with its approved
+bindings and launch settings. Verify exclusive registry ownership and the prior
+backend's authenticated readiness, retained runtime and sealed mutation probes before
+reopening. If the original container or verified rollback path is unavailable, record
+NO-GO and preserve evidence. Do not recreate the prior backend as a fallback.
 
 Keep scoped application credentials, the Docker restriction, DB triggers, and maintenance audit during rollback. Correct or rotate credentials for the same scoped principals in an approved window. If a release transaction has already fingerprinted those files, reconcile that transaction before changing them. Keep previous CDN objects published and validate both scoped backend health endpoints.
 
