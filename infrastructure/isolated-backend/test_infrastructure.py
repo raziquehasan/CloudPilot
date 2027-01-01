@@ -142,6 +142,32 @@ class TestSystemdUnits(unittest.TestCase):
         self.assertIn("After=cloudpilot-buildkit-patched.service", body)
         self.assertIn("-S /run/cloudpilot-buildkit-patched/buildkitd.sock", body)
 
+    def test_backend_socket_readiness_fails_when_socket_never_appears(self):
+        import shlex
+        import shutil
+        import subprocess
+        import tempfile
+
+        shell = shutil.which("sh")
+        if not shell:
+            self.skipTest("POSIX shell unavailable")
+        dropin = read(
+            "systemd/cloudpilot-execution-backend-sealed.service.d/"
+            "10-socket-readiness.conf"
+        )
+        command, = (line.removeprefix("ExecStartPre=") for line in dropin.splitlines()
+                    if line.startswith("ExecStartPre="))
+        executable, option, script = shlex.split(command)
+        self.assertEqual((executable, option), ("/bin/sh", "-c"))
+        script = script.replace("/run/cloudpilot-buildkit-patched/buildkitd.sock", "missing.sock")
+        script = 'sleep() { printf "%s\\n" "$1" >> waits; }\n' + script
+        with tempfile.TemporaryDirectory() as temp:
+            result = subprocess.run([shell, "-c", script], cwd=temp, capture_output=True,
+                                    text=True, timeout=10)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("buildkit socket not ready", result.stderr)
+            self.assertEqual((Path(temp) / "waits").read_text().splitlines(), ["1"] * 90)
+
     def test_docker_boot_generation_hook_observes_exact_shutdown_cohort(self):
         body = read("systemd/docker.service.d/20-cloudpilot-generation.conf")
         self.assertIn("ExecStartPre=-/usr/local/bin/cloudpilot-docker-generation.py prepare", body)
@@ -159,6 +185,21 @@ class TestSystemdUnits(unittest.TestCase):
     def test_watchdog_timer_periodic(self):
         body = read("systemd/cloudpilot-buildkit-health.timer")
         self.assertIn("OnUnitActiveSec", body)
+
+
+class TestBackendHandoffRunbooks(unittest.TestCase):
+    def test_backend_handoff_has_no_direct_docker_lifecycle_fallback(self):
+        commands = re.compile(
+            r"\bdocker(?:\s+--host\s+\S+)?\s+(?:container\s+)?"
+            r"(?:create|run|start|restart|stop|kill|rm|rename|update)\b"
+        )
+        for name in ("phase6-registry-recovery-runbook.md", "production-submission-containment.md"):
+            with self.subTest(runbook=name):
+                text = (HERE.parents[1] / "docs" / name).read_text(encoding="utf-8")
+                shell_blocks = re.findall(r"^```(?:bash|sh|shell)\s*\n(.*?)^```", text, re.M | re.S)
+                self.assertTrue(shell_blocks)
+                for block in shell_blocks:
+                    self.assertNotRegex(block, commands)
 
 
 class TestDockerGenerationRecorder(unittest.TestCase):
