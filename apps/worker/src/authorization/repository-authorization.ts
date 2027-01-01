@@ -16,6 +16,7 @@
 import { prisma } from "@cloudpilot/database";
 import { SourcePreparationError } from "@cloudpilot/queue";
 import { workerLogger } from "../config/logger.js";
+import { verifyWorkerPublicGitSource } from "./public-git-authorization.js";
 
 // ==================================================
 // Blocker codes
@@ -43,6 +44,13 @@ export interface WorkerAuthorizationResult {
   installationId: bigint | null;
 
   repositoryFullName: string | null;
+
+  /**
+   * Upstream-suggested delay before re-verification,
+   * in milliseconds. Set only for AUTHORIZATION_STALE
+   * results caused by GitHub rate limiting or outages.
+   */
+  retryAfterMs: number | null;
 }
 
 // ==================================================
@@ -76,6 +84,8 @@ function notFound(): WorkerAuthorizationResult {
     installationId: null,
 
     repositoryFullName: null,
+
+    retryAfterMs: null,
   };
 }
 
@@ -94,6 +104,8 @@ function installationUnavailable(
     installationId: null,
 
     repositoryFullName: repositoryFullName ?? null,
+
+    retryAfterMs: null,
   };
 }
 
@@ -112,6 +124,8 @@ function installationSuspended(
     installationId: null,
 
     repositoryFullName: repositoryFullName ?? null,
+
+    retryAfterMs: null,
   };
 }
 
@@ -130,10 +144,12 @@ function repositoryAccessDenied(
     installationId: null,
 
     repositoryFullName: repositoryFullName ?? null,
+
+    retryAfterMs: null,
   };
 }
 
-function authorizationStale(): WorkerAuthorizationResult {
+function authorizationStale(retryAfterMs: number | null = null): WorkerAuthorizationResult {
   return {
     authorized: false,
 
@@ -146,12 +162,14 @@ function authorizationStale(): WorkerAuthorizationResult {
     installationId: null,
 
     repositoryFullName: null,
+
+    retryAfterMs,
   };
 }
 
 function authorized(
   repositoryId: bigint,
-  installationId: bigint,
+  installationId: bigint | null,
   repositoryFullName: string | null,
 ): WorkerAuthorizationResult {
   return {
@@ -166,6 +184,8 @@ function authorized(
     installationId,
 
     repositoryFullName: repositoryFullName ?? null,
+
+    retryAfterMs: null,
   };
 }
 
@@ -210,9 +230,9 @@ export async function validateWorkerAuthorization(
         id: true,
 
         externalId: true,
-
         fullName: true,
-
+        sourceType: true,
+        isArchived: true,
         installation: {
           select: {
             id: true,
@@ -238,6 +258,19 @@ export async function validateWorkerAuthorization(
       );
 
       return notFound();
+    }
+
+    if (repository.sourceType === "PUBLIC_GIT") {
+      if (repository.installation) return repositoryAccessDenied(repository.fullName);
+      try {
+        await verifyWorkerPublicGitSource(repository);
+        return authorized(BigInt(repository.externalId), null, repository.fullName);
+      } catch (error) {
+        if (error instanceof SourcePreparationError && error.retryable) {
+          return authorizationStale(error.retryAfterMs ?? null);
+        }
+        return repositoryAccessDenied(repository.fullName);
+      }
     }
 
     if (!repository.installation) {

@@ -1,6 +1,8 @@
 import { lockRecoveryRuntime, MaintenanceAdmissionUnavailable, prisma, requireMaintenanceAdmission } from "@cloudpilot/database";
 
 
+import { getPublicGitRepository, PublicGitError } from "@cloudpilot/queue";
+import { publicGitDeploymentAllowed, publicGitDeploymentDisabled, resolvePublicGitCommit } from "../services/public-git.service.js";
 import { Router } from "express";
 import type { Request, Response } from "express";
 
@@ -595,12 +597,13 @@ async function createDeployment(
   const repository =
     await prisma.repository.findFirst({
       where: repositoryScope,
-
       select: {
         id: true,
         fullName: true,
+        externalId: true,
+        sourceType: true,
+        isArchived: true,
         selectedBranch: true,
-
         installation: {
           select: {
             installationId: true,
@@ -610,10 +613,9 @@ async function createDeployment(
       },
     });
 
-  if (
-    !repository?.fullName ||
-    !repository.installation?.installationId
-  ) {
+  const isPublicGit = repository?.sourceType === "PUBLIC_GIT";
+  const installationId = repository?.installation?.installationId;
+  if (!repository?.fullName || (!isPublicGit && !installationId)) {
     sendError(
       res,
       409,
@@ -624,9 +626,13 @@ async function createDeployment(
     return;
   }
 
-  if (
-    repository.installation.status !== "ACTIVE"
-  ) {
+  if (isPublicGit && !publicGitDeploymentAllowed({ fullName: repository.fullName, id: repository.externalId, archived: repository.isArchived })) {
+    const error = publicGitDeploymentDisabled();
+    sendError(res, error.status, error.code, error.message);
+    return;
+  }
+
+  if (!isPublicGit && repository.installation?.status !== "ACTIVE") {
     sendError(
       res,
       409,
@@ -651,9 +657,6 @@ async function createDeployment(
     return;
   }
 
-  const installationId =
-    repository.installation.installationId;
-
   // ================================================
   // Authorize a fixed host port (if requested)
   // ================================================
@@ -669,6 +672,10 @@ async function createDeployment(
     requestData.requestedHostPort ?? 0;
 
   if (requestedHostPort !== 0) {
+    if (isPublicGit) {
+      sendError(res, 403, "FIXED_PORT_NOT_AUTHORIZED", "Public repository deployments use dynamically assigned host ports.");
+      return;
+    }
     const authorized = isFixedPortAuthorized({
       requestedHostPort,
       role: scope.role,
@@ -733,8 +740,7 @@ async function createDeployment(
   // concern.
   // ================================================
 
-  const authorization =
-    await authorizeRepositoryAccess({
+  const authorization = isPublicGit ? null : await authorizeRepositoryAccess({
       workspaceId: scope.workspaceId,
 
       projectId: scope.projectId,
@@ -746,7 +752,7 @@ async function createDeployment(
       requestedBranch: branch,
     });
 
-  if (!authorization.authorized) {
+  if (authorization && !authorization.authorized) {
     const blocker =
       authorization.blocker ?? "REPOSITORY_ACCESS_DENIED";
 
@@ -775,7 +781,7 @@ async function createDeployment(
 
   try {
     workerAvailable =
-      await hasAvailableDeploymentWorker();
+      await hasAvailableDeploymentWorker(isPublicGit);
   } catch (error) {
     logger.warn(
       {
@@ -793,7 +799,8 @@ async function createDeployment(
       res,
       503,
       "DEPLOYMENT_WORKER_UNAVAILABLE",
-      "Deployment creation is disabled because no compatible deployment worker is registered.",
+      isPublicGit ? "Public repository deployment requires a compatible worker pool." :
+        "Deployment creation is disabled because no compatible deployment worker is registered.",
     );
 
     return;
@@ -808,20 +815,27 @@ async function createDeployment(
   >;
 
   try {
-    resolved = await resolveImmutableCommit({
-      installationId,
-
-      owner: repositoryIdentity.owner,
-
-      repo: repositoryIdentity.repo,
-
-      expectedFullName: repository.fullName,
-
-      requestedBranch: branch,
-
-      requestedCommit,
-    });
+    if (isPublicGit) {
+      const publicRepository = await getPublicGitRepository(repository.fullName, { expectedId: repository.externalId });
+      if (!publicGitDeploymentAllowed(publicRepository)) throw publicGitDeploymentDisabled();
+      const publicBranch = branch ?? repository.selectedBranch;
+      if (!publicBranch) throw new PublicGitError(400, "BRANCH_REQUIRED", "Select the branch that contains the commit.");
+      resolved = { ...await resolvePublicGitCommit(publicRepository, publicBranch, requestedCommit), requestedBranch: branch };
+    } else {
+      resolved = await resolveImmutableCommit({
+        installationId: installationId!,
+        owner: repositoryIdentity.owner,
+        repo: repositoryIdentity.repo,
+        expectedFullName: repository.fullName,
+        requestedBranch: branch,
+        requestedCommit,
+      });
+    }
   } catch (error) {
+    if (error instanceof PublicGitError) {
+      sendError(res, error.status, error.code, error.message);
+      return;
+    }
     if (error instanceof GitHubServiceError) {
       logger.warn(
         {
@@ -902,6 +916,13 @@ async function createDeployment(
   try {
     const result = await prisma.$transaction(
       async (tx) => {
+        if (isPublicGit) {
+          const member = await tx.workspaceMember.findUnique({
+            where: { workspaceId_userId: { workspaceId: scope.workspaceId, userId: actorId } },
+            select: { role: true },
+          });
+          if (!member || !canManage(member.role)) return { kind: "workspace_access_changed" as const };
+        }
         // Recheck idempotency after the external
         // GitHub request has completed.
 
@@ -938,11 +959,13 @@ async function createDeployment(
         const currentRepository =
           await tx.repository.findFirst({
             where: repositoryScope,
-
             select: {
+              id: true,
               fullName: true,
+              externalId: true,
+              sourceType: true,
+              isArchived: true,
               selectedBranch: true,
-
               installation: {
                 select: {
                   installationId: true,
@@ -954,12 +977,12 @@ async function createDeployment(
 
         if (
           !currentRepository ||
-          currentRepository.fullName !==
-            repository.fullName ||
-          currentRepository.installation
-            ?.installationId !== installationId ||
-          currentRepository.installation
-            ?.status !== "ACTIVE"
+          currentRepository.id !== repository.id ||
+          currentRepository.sourceType !== repository.sourceType ||
+          currentRepository.fullName !== repository.fullName ||
+          (isPublicGit
+            ? currentRepository.externalId !== repository.externalId || currentRepository.isArchived || currentRepository.installation !== null
+            : currentRepository.installation?.installationId !== installationId || currentRepository.installation?.status !== "ACTIVE")
         ) {
           return {
             kind: "repository_changed" as const,
@@ -971,8 +994,8 @@ async function createDeployment(
 
         if (
           !requestData.branch &&
-          !requestedCommit &&
-          currentRepository.selectedBranch !== branch
+          (!requestedCommit || isPublicGit) &&
+          currentRepository.selectedBranch !== repository.selectedBranch
         ) {
           return {
             kind: "repository_changed" as const,
@@ -1067,6 +1090,11 @@ async function createDeployment(
       result.kind === "idempotency_conflict"
     ) {
       sendIdempotencyConflict(res);
+      return;
+    }
+
+    if (result.kind === "workspace_access_changed") {
+      sendError(res, 403, "FORBIDDEN", "Workspace administrator access required to deploy this project.");
       return;
     }
 
@@ -2027,6 +2055,15 @@ async function runtimeLifecycle(
     let intent = existing;
     if (!intent) {
       const readiness = await getDeploymentReadiness(scope.workspaceId, scope.projectId, req.userId);
+      if (action !== "stop" && readiness.publicGitDeploymentAllowed === false) {
+        const error = publicGitDeploymentDisabled();
+        sendError(res, error.status, error.code, error.message);
+        return;
+      }
+      if (action !== "stop" && readiness.publicGitDeploymentAllowed === true && !readiness.execution.capabilitiesAvailable) {
+        sendError(res, 503, "DEPLOYMENT_WORKER_UNAVAILABLE", "Starting this public repository requires a compatible worker pool.");
+        return;
+      }
       if (!readiness.runtime.available) {
         sendError(res, 503, "RUNTIME_DISABLED", "Container execution is disabled or unavailable.");
         return;

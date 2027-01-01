@@ -1,3 +1,5 @@
+import { getPublicGitRepository, PublicGitError } from "@cloudpilot/queue";
+import { detectPublicGitFramework, resolvePublicGitCommit } from "../services/public-git.service.js";
 import { Router } from "express";
 import type { Request, Response } from "express";
 import { Prisma, prisma } from "@cloudpilot/database";
@@ -161,6 +163,8 @@ async function detectFramework(req: Request, res: Response): Promise<void> {
     select: {
       id: true,
       fullName: true,
+      externalId: true,
+      sourceType: true,
       selectedBranch: true,
       installation: {
         select: { installationId: true, status: true },
@@ -168,12 +172,10 @@ async function detectFramework(req: Request, res: Response): Promise<void> {
     },
   });
 
-  if (
-    !repository?.fullName ||
-    !repository.installation?.installationId ||
-    repository.installation.status !== "ACTIVE" ||
-    !FULL_NAME_PATTERN.test(repository.fullName)
-  ) {
+  const isPublicGit = repository?.sourceType === "PUBLIC_GIT";
+  const installationId = repository?.installation?.installationId;
+  if (!repository?.fullName || !FULL_NAME_PATTERN.test(repository.fullName) ||
+      (!isPublicGit && (!installationId || repository.installation?.status !== "ACTIVE"))) {
     sendError(
       res,
       409,
@@ -194,7 +196,12 @@ async function detectFramework(req: Request, res: Response): Promise<void> {
     return;
   }
 
-  const authorization = await authorizeRepositoryAccess({
+  if (isPublicGit && !canManage(scope.role)) {
+    sendError(res, 403, "FORBIDDEN", "Workspace administrator access is required to detect and save build configuration.");
+    return;
+  }
+
+  const authorization = isPublicGit ? null : await authorizeRepositoryAccess({
     workspaceId: scope.workspaceId,
     projectId: scope.projectId,
     repositoryId: repository.id,
@@ -202,7 +209,7 @@ async function detectFramework(req: Request, res: Response): Promise<void> {
     requestedBranch: branch,
   });
 
-  if (!authorization.authorized) {
+  if (authorization && !authorization.authorized) {
     sendError(
       res,
       403,
@@ -215,12 +222,14 @@ async function detectFramework(req: Request, res: Response): Promise<void> {
   const [owner, repo] = repository.fullName.split("/");
 
   try {
-    const detection = await detectProjectFramework({
-      installationId: repository.installation.installationId,
-      owner: owner!,
-      repo: repo!,
-      branch,
-    });
+    let detection: Awaited<ReturnType<typeof detectProjectFramework>>;
+    if (isPublicGit) {
+      const source = await getPublicGitRepository(repository.fullName, { expectedId: repository.externalId });
+      const commit = await resolvePublicGitCommit(source, branch, null);
+      detection = await detectPublicGitFramework(source, commit.sha, AbortSignal.timeout(12_000));
+    } else {
+      detection = await detectProjectFramework({ installationId: installationId!, owner: owner!, repo: repo!, branch });
+    }
 
     // Persist detected values only into unset fields.
     // Explicit user configuration always wins.
@@ -292,6 +301,10 @@ async function detectFramework(req: Request, res: Response): Promise<void> {
       },
     });
   } catch (error) {
+    if (error instanceof PublicGitError) {
+      sendError(res, error.status, error.code, error.message);
+      return;
+    }
     if (error instanceof FrameworkDetectionError) {
       const status =
         error.code === "GITHUB_RATE_LIMITED"

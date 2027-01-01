@@ -9,19 +9,20 @@ const transactionLimits = { maxWait: 2_000, timeout: 5_000 };
 
 /** Short database transactions only. Docker inspection never holds a lock. */
 export const runtimeReconciliationStore: ReconciliationStore = {
-  load: (limit) => prisma.$transaction((tx) => tx.$queryRaw<RuntimeCandidate[]>`
+  load: (limit, after) => prisma.$transaction((tx) => tx.$queryRaw<RuntimeCandidate[]>`
     SELECT r."id", r."workspaceId", r."projectId", r."deploymentId", r."runtimeAttempt",
       r.xmin::text AS version, r."status"::text AS status, r."containerId", r."imageId",
       r."containerPort", r."hostPort", r."hostBindingAddress", r."desiredState", r."bootGeneration", r."dockerStartedAt"
     FROM "deployment_runtime_instances" r
-    WHERE (r."status" = 'RUNNING' AND (r."executionLeaseToken" IS NULL
+    WHERE (${after}::uuid IS NULL OR r.id > ${after}::uuid)
+      AND ((r."status" = 'RUNNING' AND (r."executionLeaseToken" IS NULL
          OR r."executionLeaseExpiresAt" <= (clock_timestamp() AT TIME ZONE 'UTC')))
        OR (r."status" IN ('CREATING', 'STARTING')
          AND r."executionLeaseExpiresAt" <= (clock_timestamp() AT TIME ZONE 'UTC'))
        OR (${workerEnv.INFRASTRUCTURE_BOOT_RECOVERY_ENABLED} AND r."status" = 'STOPPED'
          AND r."desiredState" = 'RUNNING' AND r."bootGeneration" IS NOT NULL
          AND (r."executionLeaseToken" IS NULL OR r."executionLeaseExpiresAt" <= (clock_timestamp() AT TIME ZONE 'UTC'))
-         AND NOT EXISTS (SELECT 1 FROM "runtime_lifecycle_intents" i WHERE i."runtimeInstanceId" = r.id AND i.state IN ('PENDING','ISSUING','REVIEW')))
+         AND NOT EXISTS (SELECT 1 FROM "runtime_lifecycle_intents" i WHERE i."runtimeInstanceId" = r.id AND i.state IN ('PENDING','ISSUING','REVIEW'))))
     ORDER BY r."id" LIMIT ${limit}
   `, transactionLimits),
 

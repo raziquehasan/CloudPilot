@@ -107,7 +107,7 @@ const FRAMEWORK_PRIORITY: Record<ApiDetectedFramework, number> = {
 // Tree listing
 // ==================================================
 
-interface TreeEntry {
+export interface TreeEntry {
   path: string;
   type: "blob" | "tree" | "commit";
 }
@@ -580,9 +580,18 @@ export async function detectProjectFramework(input: {
     );
   }
 
+  return detectFrameworkFromTree(tree, (path) => fetchFileContent(octokit, input.owner, input.repo, path, tree.sha),
+    `${input.owner}/${input.repo}`);
+}
+
+export async function detectFrameworkFromTree(
+  tree: { entries: TreeEntry[]; truncated: boolean; sha: string },
+  fetchText: (path: string) => Promise<string | null>,
+  fullName: string,
+): Promise<FrameworkDetection> {
   if (tree.truncated) {
     logger.warn(
-      { repo: `${input.owner}/${input.repo}` },
+      { repo: fullName },
       "Repository tree truncated during framework detection",
     );
   }
@@ -618,15 +627,6 @@ export async function detectProjectFramework(input: {
   }
 
   const roots = ["", ...[...dirSet].sort()];
-
-  const fetchText = (path: string) =>
-    fetchFileContent(
-      octokit,
-      input.owner,
-      input.repo,
-      path,
-      tree.sha,
-    );
 
   const results: Array<{
     root: string;

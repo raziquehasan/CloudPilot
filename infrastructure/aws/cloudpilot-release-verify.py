@@ -29,6 +29,8 @@ RECOVERY_FILES = (
     "cloudpilot-release-verify.py", "cloudpilot-release-console-config.py",
     "cloudpilot-release-evidence.py", "cloudpilot-release-phase6.py",
     "cloudpilot-release-features.py",
+    "submission-database-check.sql", "cloudpilot-submission-redis.py",
+    "cloudpilot-persona-redis-acl.py",
 )
 RECOVERY_MANIFEST = "recovery-toolkit.json"
 RECOVERY_SIGNATURE = "recovery-toolkit.sig"
@@ -118,7 +120,7 @@ def open_root(root, flags):
         raise
 
 
-def scan(root, *, incident=False, immutable=False):
+def scan(root, *, incident=False, immutable=False, include_git=False):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     if incident:
         flags |= os.O_NOATIME
@@ -182,7 +184,7 @@ def scan(root, *, incident=False, immutable=False):
                                 uid=info.st_uid, gid=info.st_gid, size=info.st_size,
                                 device=info.st_dev, inode=info.st_ino, links=info.st_nlink)
         for name in sorted(os.listdir(fd)):
-            if incident or name != ".git":
+            if incident or include_git or name != ".git":
                 add(fd, name, name, info.st_dev)
         check(same_inode(info, os.fstat(fd)), "tree-changed")
     finally:
@@ -352,7 +354,7 @@ def verify_recovery_toolkit(root, application_commit, public_key, key_digest):
         check(status.st_uid == 0 and not status.st_mode & 0o022, "writable-recovery-toolkit-parent")
     finally:
         os.close(parent)
-    entries = scan(root, immutable=True)
+    entries = scan(root, immutable=True, include_git=True)
     check(set(entries) == set(RECOVERY_FILES) | {RECOVERY_MANIFEST, RECOVERY_SIGNATURE}
           and all(entry["type"] == "file" for entry in entries.values()), "unexpected-recovery-toolkit-files")
     raw = (root / RECOVERY_MANIFEST).read_bytes()

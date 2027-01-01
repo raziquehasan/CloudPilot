@@ -6,6 +6,7 @@ import { prisma, type Prisma } from "@cloudpilot/database";
 import { env } from "../config/env.js";
 import { requireAuth, requireCsrf } from "../middlewares/auth.middleware.js";
 import { oauthRateLimiter } from "../middlewares/rate-limit.middleware.js";
+import { createImportedProject } from "../services/project-import.service.js";
 import {
   exchangeGitHubOAuthCode,
   fetchGitHubUser,
@@ -30,7 +31,6 @@ type UserInstallation = UserAuthorizedInstallation;
 const hashState = (state: string) => createHash("sha256").update(state).digest("hex");
 const stateValue = () => randomBytes(32).toString("base64url");
 const canManage = (role: string) => role === "OWNER" || role === "ADMIN";
-const slugify = (value: string) => value.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 48) || "project";
 
 function redirectUri(): string {
   if (env.GITHUB_INSTALLATION_OAUTH_CALLBACK_URL) return env.GITHUB_INSTALLATION_OAUTH_CALLBACK_URL;
@@ -53,7 +53,7 @@ function sendGitHubError(res: Response, error: unknown): void {
   sendError(res, 503, "GITHUB_INTEGRATION_UNAVAILABLE", "GitHub integration is temporarily unavailable.");
 }
 
-async function currentMembership(req: Request): Promise<Membership | null> {
+export async function currentMembership(req: Request): Promise<Membership | null> {
   const session = await prisma.session.findUnique({ where: { id: req.sessionId! }, select: { activeWorkspaceId: true } });
   if (session?.activeWorkspaceId) {
     const active = await prisma.workspaceMember.findUnique({
@@ -351,12 +351,12 @@ async function listRepositories(req: Request, res: Response): Promise<void> {
   try {
     const repositories = await listInstallationRepositories(result.installation.installationId);
     const imported = await prisma.repository.findMany({ where: { workspaceId: result.member.workspaceId, provider: "GITHUB" },
-      select: { externalId: true, installationId: true } });
-    const importedIds = new Map(imported.map(item => [item.externalId, item.installationId]));
+      select: { externalId: true, installationId: true, sourceType: true } });
+    const importedIds = new Map(imported.map(item => [item.externalId, item]));
     res.json({ success: true, data: repositories.map(({ cloneUrl: _cloneUrl, ...repository }) => ({
       ...repository, imported: importedIds.has(String(repository.id)),
-      canReconnect: canManage(result.member.role) && importedIds.has(String(repository.id)) &&
-        importedIds.get(String(repository.id)) !== result.installation.id,
+      canReconnect: canManage(result.member.role) && importedIds.get(String(repository.id))?.sourceType === "GITHUB_APP" &&
+        importedIds.get(String(repository.id))?.installationId !== result.installation.id,
     })) });
   } catch (error) { sendGitHubError(res, error); }
 }
@@ -380,7 +380,7 @@ async function reconnectRepository(req: Request, res: Response): Promise<void> {
       const existing = await tx.repository.findUnique({
         where: { workspaceId_provider_externalId: { workspaceId, provider: "GITHUB", externalId: String(repositoryId) } },
       });
-      if (!installation || !existing) return false;
+      if (!installation || !existing || existing.sourceType !== "GITHUB_APP") return false;
       if (existing.installationId === installation.id) return true;
       const change = await tx.repository.updateMany({
         where: { id: existing.id, workspaceId, installationId: existing.installationId },
@@ -436,17 +436,11 @@ async function importRepository(req: Request, res: Response): Promise<void> {
         select: { id: true },
       });
       if (existing) throw new GitHubServiceError(409, "This repository is already imported into the active workspace.");
-      const base = slugify(parsed.data.projectName);
-      let slug = base;
-      let suffix = 2;
-      while (await tx.project.findUnique({ where: { workspaceId_slug: { workspaceId: result.member.workspaceId, slug } }, select: { id: true } })) slug = `${base}-${suffix++}`;
-      return tx.project.create({
-        data: {
+      return createImportedProject(tx, {
           workspaceId: result.member.workspaceId,
           name: parsed.data.projectName,
-          slug,
           description: `Imported from ${repository.fullName}`,
-          repository: { create: {
+          repository: {
             provider: "GITHUB",
             externalId: String(repository.id),
             name: repository.name,
@@ -456,9 +450,7 @@ async function importRepository(req: Request, res: Response): Promise<void> {
             selectedBranch: parsed.data.branch,
             language: repository.language,
             isPrivate: repository.private,
-          } },
-        },
-        select: { id: true, name: true, slug: true, createdAt: true, repository: { select: { fullName: true, selectedBranch: true, defaultBranch: true, language: true, isPrivate: true } } },
+          },
       });
     });
     res.status(201).json({ success: true, data: project });

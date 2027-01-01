@@ -341,3 +341,44 @@ test("hostingProjectEligible gates API status and publication consistently", () 
   assert.equal(hostingProjectEligible(pilot, project()), false);
   assert.equal(hostingProjectEligible(pilot, project({ approved: true })), true);
 });
+
+test("public HTTPS routing uses dynamic policy on an isolated runtime without project approvals", () => {
+  const config = readHostingConfig({ ...env, WORKLOAD_MULTI_TENANT_ENABLED: "true",
+    WORKLOAD_APPROVED_PROJECTS: `${mtProjectId}:tenant/app:4242`, PUBLIC_GIT_TRUSTED_EXECUTION_ENABLED: "true",
+  })!;
+  const runtime = fakeRuntime({ installationStatus: null });
+  const repo = runtime.deployment.project.repository!;
+  repo.sourceType = "PUBLIC_GIT";
+  repo.isArchived = false;
+  const project = { id: runtime.projectId, repository: repo };
+  assert.equal(hostingProjectEligible(config, project), true);
+  assert.equal(approvedHostingRuntime(config, runtime), true);
+  assert.equal(approvedHostingRuntime({ ...config, publicGitTrustedExecutionEnabled: false }, runtime), false);
+  // Self-service public Git projects need no approval entry.
+  assert.equal(approvedHostingRuntime({ ...config, approvals: new Map() }, runtime), true);
+  assert.equal(approvedHostingRuntime(config, { ...runtime, hostBindingAddress: "127.0.0.1" }), false);
+  assert.equal(approvedHostingRuntime(config, { ...runtime, hostBindingAddress: "10.99.99.999" }), false);
+  // A mismatched legacy approval entry does not restrict the
+  // dynamic policy in multi-tenant mode.
+  repo.externalId = "4243";
+  assert.equal(hostingProjectEligible(config, project), true);
+  assert.equal(approvedHostingRuntime(config, runtime), true);
+  // Archived repositories, installations and invalid ids fail closed.
+  repo.isArchived = true;
+  assert.equal(hostingProjectEligible(config, project), false);
+  assert.equal(approvedHostingRuntime(config, runtime), false);
+  repo.isArchived = false;
+  repo.externalId = "not-an-id";
+  assert.equal(hostingProjectEligible(config, project), false);
+  assert.equal(approvedHostingRuntime(config, runtime), false);
+  repo.externalId = "4243";
+  repo.installation = { status: "ACTIVE" };
+  assert.equal(hostingProjectEligible(config, project), false);
+  assert.equal(approvedHostingRuntime(config, runtime), false);
+  // Without multi-tenant mode and without a matching approval,
+  // public Git projects remain ineligible.
+  const singleTenant = readHostingConfig({ ...env,
+    PUBLIC_GIT_TRUSTED_EXECUTION_ENABLED: "true" })!;
+  assert.equal(singleTenant.multiTenant, false);
+  assert.equal(hostingProjectEligible(singleTenant, project), false);
+});

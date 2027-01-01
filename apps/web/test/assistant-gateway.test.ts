@@ -212,8 +212,28 @@ test("chat forwards only canonical agent, redacted messages, and authorized evid
   assert.equal(forwarded?.agentId, agentId);
   assert.deepEqual(forwarded?.messages, [{ role: "user", content: "password=[redacted]" }]);
   assert.doesNotMatch(JSON.stringify(forwarded), /attacker-agent|provider-secret|fixture-secret|replace system policy|"shell"/);
-  assert.match(String(forwarded?.contextOverride), /"inventory"/);
+  assert.match(String(forwarded?.contextOverride), /"infrastructureInventory"/);
   assert.match(String(forwarded?.contextOverride), /"unavailable"/);
+});
+
+test("chat forwards bounded intent-aware retrieval parameters to the context API", async () => {
+  const fixture = setup();
+  const response = await fixture.handler(request(["chat"], {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(chatBody({
+      context: { workspaceId, intent: "logs", deploymentStatus: "FAILED", deploymentsPage: 2 },
+    })),
+  }), {
+    params: Promise.resolve({ persona: ["workspace", workspaceId, "chat"] }),
+  } as never);
+  assert.equal(response.status, 200);
+  await response.text();
+  const contextCall = fixture.apiCalls.find((call) => call.includes("includeEvidence=true"));
+  assert.ok(contextCall);
+  assert.match(contextCall, /intent=logs/);
+  assert.match(contextCall, /deploymentStatus=FAILED/);
+  assert.match(contextCall, /deploymentsPage=2/);
 });
 
 test("Dashboard chat uses only authorized fresh monitoring samples and redacts evidence strings", async () => {
@@ -387,4 +407,89 @@ test("per-workspace rate limit bounds hosted agent calls", async () => {
   assert.equal(limited.status, 429);
   assert.deepEqual(await limited.json(), { error: "Too many assistant requests. Try again shortly." });
   assert.equal(fixture.runtimeCalls.length, 30);
+});
+
+test("chat requests a bounded evidence budget and never exceeds the upstream contextOverride limit", async () => {
+  const bigEvidence = {
+    scope: "active workspace",
+    deployments: {
+      items: Array.from({ length: 10 }, (_, index) => ({
+        id: `dep-${index}`, projectId: `proj-${index}`, status: "FAILED",
+        error: "e".repeat(400), logExcerpt: "l".repeat(400),
+      })),
+      page: 1, perPage: 10, hasMore: true,
+    },
+    projects: { items: Array.from({ length: 10 }, (_, index) => ({ id: `proj-${index}`, name: `p${index}`.repeat(60) })), total: 10 },
+    logs: { dep1: { excerpts: Array.from({ length: 10 }, () => ({ text: "z".repeat(300) })) } },
+    monitoring: { runningRuntimes: Array.from({ length: 6 }, (_, index) => ({ deploymentId: `dep-${index}`, blob: "m".repeat(200) })) },
+    alerts: { active: Array.from({ length: 6 }, () => ({ rule: "r".repeat(120) })), recentlyResolved: [] },
+    environment: { variables: Array.from({ length: 30 }, (_, index) => ({ key: `KEY_${index}` })) },
+    recovery: { recentAttempts: Array.from({ length: 5 }, () => ({ failureReason: "f".repeat(120) })) },
+    recentActivity: Array.from({ length: 8 }, () => ({ action: "a".repeat(90) })),
+    infrastructure: { scope: "selected project", executionAvailable: true, blob: "i".repeat(1_500) },
+  };
+  const fixture = setup({
+    fetch: async (input) => {
+      const url = new URL(String(input));
+      fixture.apiCalls.push(url.pathname + url.search);
+      if (url.pathname.includes("/assistant/context")) {
+        return Response.json({ data: { ...contextData, evidence: bigEvidence } });
+      }
+      return Response.json({ error: "inventory disabled" }, { status: 503 });
+    },
+  });
+  const response = await fixture.handler(request(["chat"], {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(chatBody({
+      context: { workspaceId, includeInfrastructure: true },
+    })),
+  }), {
+    params: Promise.resolve({ persona: ["workspace", workspaceId, "chat"] }),
+  } as never);
+  assert.equal(response.status, 200);
+  await response.text();
+
+  const contextCall = fixture.apiCalls.find((call) => call.includes("includeEvidence=true"));
+  assert.ok(contextCall);
+  const budget = /evidenceBudget=(\d+)/.exec(contextCall)?.[1];
+  assert.ok(budget, "evidenceBudget must be forwarded to the context API");
+  assert.ok(Number(budget) <= 4_000);
+
+  const forwarded = fixture.runtimeCalls.find((call) => call.method === "POST" && call.path[0] === "chat")?.body;
+  const override = String(forwarded?.contextOverride ?? "");
+  assert.ok(override.length <= 4_000, `contextOverride exceeded upstream limit: ${override.length}`);
+  const prefix = "\nAuthorized evidence: ";
+  assert.ok(override.includes(prefix));
+  const payload = JSON.parse(override.slice(override.indexOf(prefix) + prefix.length)) as Record<string, unknown>;
+  assert.ok("cloudpilotEvidence" in payload);
+  // Workspace evidence is preserved ahead of supplemental metrics.
+  assert.notEqual(payload.cloudpilotEvidence, "unavailable");
+});
+
+test("chat contextOverride degrades to a bounded payload when evidence cannot fit", async () => {
+  const hugeEvidence = { blob: "x".repeat(20_000), nested: { more: "y".repeat(20_000) } };
+  const fixture = setup({
+    fetch: async (input) => {
+      const url = new URL(String(input));
+      fixture.apiCalls.push(url.pathname + url.search);
+      if (url.pathname.includes("/assistant/context")) {
+        return Response.json({ data: { ...contextData, evidence: hugeEvidence } });
+      }
+      return Response.json({ data: { items: [] } });
+    },
+  });
+  const response = await fixture.handler(request(["chat"], {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(chatBody()),
+  }), {
+    params: Promise.resolve({ persona: ["workspace", workspaceId, "chat"] }),
+  } as never);
+  assert.equal(response.status, 200);
+  await response.text();
+  const forwarded = fixture.runtimeCalls.find((call) => call.method === "POST" && call.path[0] === "chat")?.body;
+  const override = String(forwarded?.contextOverride ?? "");
+  assert.ok(override.length <= 4_000, `contextOverride exceeded upstream limit: ${override.length}`);
+  assert.match(override, /"cloudpilotEvidence":"unavailable"|"status":"truncated"/);
 });
