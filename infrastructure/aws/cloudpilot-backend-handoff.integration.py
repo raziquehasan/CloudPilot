@@ -259,9 +259,45 @@ class HandoffIntegration(unittest.TestCase):
 
     def test_same_backend_launch_policy_required(self):
         before, after = self.host.inspect([PRIOR, CANDIDATE])
+        before["HostConfig"]["OomKillDisable"] = False
+        after["HostConfig"]["OomKillDisable"] = None
+        validate(before, after)
+        after["HostConfig"]["OomKillDisable"] = True
+        with self.assertRaisesRegex(Refusal, "backend-launch-settings-changed"):
+            validate(before, after)
+        after["HostConfig"]["OomKillDisable"] = False
         after["Config"]["Env"] = ["BACKEND_ID=different"]
         with self.assertRaisesRegex(Refusal, "backend-launch-settings-changed"):
             validate(before, after)
+
+    def test_pending_restart_requires_unexpired_sealed_exact_target(self):
+        self.grant()
+        self.host.interrupt_pin = True
+        with self.assertRaises(Interrupted):
+            self.execute()
+        guard = module["check_start"]
+        guard(self.host, self.journal, CANDIDATE)
+        with self.assertRaisesRegex(Refusal, "backend-pin-unauthorized"):
+            guard(self.host, self.journal, PRIOR)
+        with patch.object(GLOBALS["time"], "time", return_value=NOW + 901):
+            with self.assertRaisesRegex(Refusal, "pending-backend-handoff-expired"):
+                guard(self.host, self.journal, CANDIDATE)
+
+    def test_readiness_waits_for_simple_service_to_start_container(self):
+        host = module["Host"]()
+        state = {"Running": True, "Paused": False, "Restarting": False, "StartedAt": "fixture-start"}
+        running = {"State": state, "RestartCount": 0,
+                   "Config": {"Env": ["BACKEND_ID=fixture", "BUILD_TOKEN=" + "b" * 48,
+                                      "RUNTIME_TOKEN=" + "r" * 48]}}
+        stopped = dict(running, State=dict(state, Running=False))
+        body = json.dumps({"status": "ok", "backendId": "fixture",
+                           "capabilities": dict.fromkeys(("strongIsolation", "resourceLimits", "networkIsolation"), True)}).encode()
+        with (patch.object(host, "inspect", side_effect=[[stopped], [running], [running]]) as inspect,
+              patch.object(host, "writers"), patch.object(host, "sealed"),
+              patch.dict(GLOBALS, {"probe_http": lambda *args: (200, body)}),
+              patch.object(GLOBALS["time"], "sleep")):
+            host.ready(CANDIDATE, self.scope["transaction"])
+        self.assertEqual(inspect.call_count, 3)
 
 
 @unittest.skipUnless(shutil.which("nginx"), "disposable Nginx is required for the proxy test")

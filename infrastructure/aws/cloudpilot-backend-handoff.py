@@ -186,12 +186,18 @@ def probe_http(port, method, path, token=None):
 
 def configured(container):
     config = container["Config"]
-    return dict(item.split("=", 1) for item in config["Env"])
+    values = dict(item.split("=", 1) for item in config["Env"])
+    check(len(values) == len(config["Env"]), "ambiguous-backend-environment")
+    return values
 
 
 def startup_configuration(row):
+    host = dict(row["HostConfig"])
+    # Docker materializes the unset OOM default as false once a container starts.
+    if host.get("OomKillDisable") is None:
+        host["OomKillDisable"] = False
     return ({key: row["Config"].get(key) for key in ("Env", "User", "WorkingDir", "Entrypoint", "Cmd")},
-            row["HostConfig"], sorted((item["Type"], item["Source"], item["Destination"], item["RW"])
+            host, sorted((item["Type"], item["Source"], item["Destination"], item["RW"])
                                      for item in row["Mounts"]),
             {name: value.get("IPAMConfig") for name, value in row["NetworkSettings"]["Networks"].items()})
 
@@ -209,7 +215,8 @@ def validate_containers(prior, candidate):
         for destination in MOUNTS:
             mount = binds[destination]
             check(mount["Type"] == "bind" and Path(mount["Source"]).resolve() == destination.resolve()
-                  and (destination not in ROOTS or mount["RW"]), "unsafe-backend-state-binding")
+                  and (destination not in ROOTS or (mount["RW"] and destination.resolve() == destination)),
+                  "unsafe-backend-state-binding")
 
 
 def active(row):
@@ -218,7 +225,8 @@ def active(row):
 
 def overlap(source):
     path = Path(source).resolve()
-    return any(path == root or path in root.parents or root in path.parents for root in ROOTS)
+    roots = (root.resolve() for root in ROOTS)
+    return any(path == root or path in root.parents or root in path.parents for root in roots)
 
 
 class Host:
@@ -298,8 +306,13 @@ class Host:
 
     def ready(self, target, tx):
         deadline = time.monotonic() + 30
-        before, = self.inspect([target])
-        check(before["State"]["Running"] and not before["State"]["Paused"], "target-backend-not-running")
+        while True:
+            before, = self.inspect([target])
+            check(not before["State"]["Paused"] and not before["State"]["Restarting"], "target-backend-unstable")
+            if before["State"]["Running"]:
+                break
+            check(time.monotonic() < deadline, "backend-start-readiness-timeout")
+            time.sleep(1)
         env = configured(before)
         check(env.get("BUILD_TOKEN") != env.get("RUNTIME_TOKEN"), "backend-health-credentials-not-isolated")
         for token_key in ("BUILD_TOKEN", "RUNTIME_TOKEN"):
@@ -390,6 +403,7 @@ def advance(host, journal, authorization):
         check(host.unit(scope)[0] == target, "failed-backend-pin-changed")
         host.service("stop")
         raise
+    check(time.time() < authorization["expires"], "handoff-expired-before-completion")
     ledger["last"]["complete"] = True
     journal.save(ledger)
     host.leave(tx)
