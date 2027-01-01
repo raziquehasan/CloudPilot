@@ -162,7 +162,8 @@ readiness or rollback decision.
 
 ## Activate the corrected backend while sealed
 
-Use only the separately approved existing supervisor procedure after the
+Use the [signed handoff transaction](signed-backend-handoff.md) with the existing
+supervisor after the
 [backend supervisor gate](#backend-supervisor-gate) passes. Artifact review under
 the solo-owner governance covers the exact receipt. The supervisor handoff and
 rollback require their own scoped approvals. Preserve the original signed receipt

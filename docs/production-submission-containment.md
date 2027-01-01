@@ -243,7 +243,7 @@ Before restarting the old binaries, confirm their former database and Redis pass
 
 ## Isolated EC2 activation during the sealed window
 
-Use only the existing supervisor procedure verified and separately authorized under the
+Use the [signed handoff transaction](signed-backend-handoff.md) after verifying and separately authorizing the
 [backend supervisor gate](phase6-registry-recovery-runbook.md#backend-supervisor-gate).
 If evidence or authorization is missing, stop before changing the backend or proxy.
 Keep the existing backend and all retained workloads in place. If already in the
@@ -368,10 +368,12 @@ The AWS profile must be available to the authorized publication identity. Keep t
 
 ## Reopen and verify a real portfolio deployment
 
-After independent authorization, reopen backend dispatch on the **isolated host** with:
+After independent authorization and verified handoff completion, reopen backend dispatch on the **isolated host** with:
 
 ```bash
 [[ $(hostname -s) == ip-172-31-14-213 ]]
+sudo test ! -e /var/lib/cloudpilot-submission/backend-handoff.blocked
+sudo test ! -L /var/lib/cloudpilot-submission/backend-handoff.blocked
 sudo install -o root -g root -m 0644 /dev/null /var/lib/cloudpilot-submission/dispatch.open
 ```
 
@@ -458,7 +460,7 @@ sudo "$tool/cloudpilot-release.sh" --phase6 "$commit" rollback
 ```
 
 For backend rollback, keep the admission epoch and all submission barriers sealed.
-Use only the separately authorized existing supervisor after passing the
+Use the separately authorized [signed rollback action](signed-backend-handoff.md#sign-the-exact-action) after passing the
 [backend supervisor gate](phase6-registry-recovery-runbook.md#backend-supervisor-gate).
 Restore the original verified backend container and signed image with its approved
 bindings and launch settings. Verify exclusive registry ownership and the prior
