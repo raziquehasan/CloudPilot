@@ -29,16 +29,13 @@ in place. Never invoke backend lifecycle commands outside this procedure.
    `127.0.0.1:18090`, and the pinned SSH tunnel. The exact handoff-marker route
    must respond locally with the expected status and body. The helper refuses a
    legacy proxy. Other dispatch topologies require their own reviewed support.
-4. Verify and retain the current running container and its signed receipt.
-   Prepare the exact signed candidate as a stopped, non-restarting container
-   through separately approved image staging. Verify it with the existing signed
-   backend verifier before requesting approval. Record the full Docker IDs from
-   the approved inventory. The candidate must have the same effective launch
-   settings, scoped credentials, canonical work/state and socket mounts, backend
-   ID, network and loopback port as the current container. Neither container
-   may have an automatic Docker restart policy. Retain the original container
-   and local image for rollback. The helper cannot create a candidate or
-   substitute a missing prior container.
+4. Verify and retain the current running container, its signed receipt, and the
+   previously retained rollback container. Use the [production preparation
+   procedure](production-backend-preparation.md) for a separately authorized
+   stopped candidate. It records the full Docker ID only after verifying the
+   actual container against the signed receipt. Preserve that ID and receipt
+   digest for the later signed handoff. The handoff cannot substitute a missing
+   prior container or start an unapproved candidate.
 
 Perform the existing control-plane [containment and drain procedure](production-submission-containment.md)
 for the transaction's approved closed epoch. Record fresh signed release and

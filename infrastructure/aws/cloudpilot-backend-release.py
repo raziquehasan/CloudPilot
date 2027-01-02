@@ -31,7 +31,7 @@ def read_json(raw):
 
 
 def run(*args):
-    return subprocess.run(args, check=True, timeout=90, stdout=subprocess.PIPE).stdout
+    return subprocess.run(args, check=True, timeout=90, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
 
 
 def matches(pattern, value):

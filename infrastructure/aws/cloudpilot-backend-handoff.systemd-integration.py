@@ -91,11 +91,17 @@ def main():
         image = run(*DOCKER, "image", "inspect", "--format", "{{.Id}}", "node:22-alpine")
         binds = [part for path in sorted(roots) for part in ("--mount", f"type=bind,src={path},dst={path}")]
         names, ids = [], []
+        staged_image = "cloudpilot-disposable-staging:" + secrets.token_hex(6)
+        run(*DOCKER, "tag", image, staged_image)
+        close.callback(cleanup, *DOCKER, "image", "rm", staged_image)
         for _ in range(2):
             name = "cloudpilot-backend-" + secrets.token_hex(6)
             identifier = run(*DOCKER, "create", "--pull", "never", "--name", name, *binds,
                 "--publish", "127.0.0.1:18090:8090", "--env", "BACKEND_ID=fixture",
                 "--env", "BUILD_TOKEN=" + "b" * 48, "--env", "RUNTIME_TOKEN=" + "r" * 48,
+                "--env", "RELEASE_OBSERVER_TOKEN=" + "o" * 48,
+                "--memory", "128m", "--security-opt", "no-new-privileges", "--read-only",
+                "--restart", "no", "--network", "bridge",
                 image, "node", "-e", HTTP_BACKEND)
             close.callback(cleanup, *DOCKER, "rm", "-f", identifier)
             names.append(name)
@@ -145,6 +151,19 @@ def main():
             time.sleep(.1)
         else:
             raise RuntimeError("disposable initial backend did not become active")
+        staging_scope = dict(scope, candidate={"commit": "d" * 40, "receipt_sha256": "e" * 64},
+                             rollback=ids[1], launch_sha256=state["launch_pin"](prior))
+        staging = {"scope": staging_scope, "expires": int(time.time()) + 600}
+        staged_name = "cloudpilot-backend-" + "d" * 40
+        close.callback(cleanup, *DOCKER, "rm", "-f", staged_name)
+        # The receipt and action signature paths are tested in the signed fixture suite.
+        # Exercise actual Docker inspection, create, configuration and writer checks here.
+        with patch.dict(globals_, {"receipt_image": lambda *args, **kwargs: staged_image}), journal.locked():
+            result = state["stage"](host, journal, staging, None, None)
+            assert result == state["stage"](host, journal, staging, None, None)
+        assert host.inspect([ids[0], ids[1], result["container"]])[2]["State"]["Status"] == "created"
+        ids[1] = result["container"]
+        scope["candidate"]["container"] = ids[1]
         ship(state, "apply", scope, journal, host)
         candidate = host.inspect(ids)[1]
         assert candidate["State"]["Running"]
@@ -155,7 +174,7 @@ def main():
         assert prior["State"]["Running"] and not candidate["State"]["Running"]
         assert host.unit(scope)[:2] == (ids[0], "active")
         assert not settings["BLOCK"].exists() and not settings["OPEN"].exists()
-        print("Verified disposable real-systemd apply, idempotent replay, exact-container rollback and sealed Nginx.")
+        print("Verified disposable Docker staging, systemd handoff, idempotent replay, rollback and sealed Nginx.")
 
 
 if __name__ == "__main__":

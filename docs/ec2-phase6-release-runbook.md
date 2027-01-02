@@ -224,6 +224,15 @@ curl --noproxy '*' --fail --silent --show-error http://127.0.0.1:8101/api/v1/hea
 
 Verify authenticated console access and signed browser assets. Stage feature changes individually using the [Phase 2 activation runbook](phase2-production-activation-runbook.md), beginning with read-only monitoring. Verify fresh CPU, RAM and network metrics and workspace isolation. Keep automatic recovery disabled and keep manual recovery disabled until its separate approval.
 
+Before general admission, require the exact signed [Persona activation](production-persona-activation.md)
+for both Dashboard and Public and their audience-specific canary results. Check
+the signed console access mode from the appropriate external vantage points.
+For PUBLIC, verify the login and signup routes succeed and an unauthenticated
+dashboard request redirects to login. For CLOSED or RESTRICTED, verify denial
+from outside the authorized network and check the expected access from the
+approved operator network. If a route or either Persona check fails, keep
+general admission closed and follow the containment procedure.
+
 With separate authorization for the live canary, follow the [production containment reopening commands](production-submission-containment.md#reopen-and-verify-a-real-portfolio-deployment). Open dispatch on the isolated host, restore the approved Redis permissions, unseal the database at the pinned closed epoch, and verify the active Worker commit and queue readiness. Advance the audited epoch with the maintenance operator and verify the returned OPEN epoch equals the prior epoch plus one. Restore submission ingress last with the operator-approved canary access restriction in place. Use the approved test workspace to import a Dockerfile-free public repository, build through the isolated backend, verify deployment logs, confirm the privately bound workload and its public `https://<slug>.cpapps.xyz` route return HTTP 200, and check the original retained workload still has its approved ID and start timestamp. If a canary check fails, close admission and reseal all producers before collecting rollback evidence. General admission requires a separate approval after the canary passes. Record the deployment IDs, both runtime identities, status codes, effective flags, epoch and evidence references privately.
 
 ## Console CDN asset publication gate (mandatory)
