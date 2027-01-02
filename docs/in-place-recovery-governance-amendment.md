@@ -1,8 +1,9 @@
 # Proposed amendment for solo-owner in-place recovery acceptance
 
-PR #92 requires independent human residual-risk review before in-place
-acceptance. While this amendment is under review, apply that requirement.
-If no qualified reviewer is available, record the decision as `BLOCKED`.
+Independent human residual-risk review remains the default. While this
+proposal is under review, record the decision as `BLOCKED` if a qualified
+reviewer is unavailable. Any adopted exception must appear in the protected
+main policy and in the authorization for the specific release.
 
 | Decision | Authority and evidence |
 | --- | --- |
@@ -22,14 +23,16 @@ following are true.
    change. Use the normal PR review process for this policy change. If
    adoption cannot receive its applicable review, the exception stays
    unavailable.
-2. The owner documents reviewer unavailability, independent signer trust,
+2. The owner documents the attempts to obtain an independent reviewer and
+   why one is unavailable for this window, independent signer trust,
    exact signed candidate, both existing instance identities, operator,
    private evidence location, closed epoch, impact, downtime ceiling, and
    explicit risk acceptance. Record how the operator will stop, preserve
    evidence and request signed rollback. Give the authorization one named
    maintenance window and a defined expiry. Changing its release, scope or
    window requires another decision.
-3. Independently check the backup and restore record, pinned signed toolkit
+3. Check the backup and restore record against the independently
+   authenticated artifact and evidence pins, the pinned signed toolkit
    and backend receipts, the prior rollback pin, and reviewed workload and
    route inventory. Limit any acceptance claim to the workload identities,
    HTTPS routes and planned recovery behavior actually observed in that
@@ -59,7 +62,8 @@ or to claim live recovery.
 
 ## Adoption record
 
-Before a production operator can use this provision, record the approved
-policy commit and exact language in the main recovery runbook. Keep the
-applicable approval record with the signed release evidence. Until then,
-PR #92's independent human requirement and all existing release gates apply.
+Before a production operator can use this provision, record the adoption
+decision, protected-main policy commit, reviewed scope and effective date with
+the signed release evidence. Until then, independent human review and all
+existing release gates apply. Record every in-place scenario as `NOT RUN`
+until the approved window has produced its actual evidence.

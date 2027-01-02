@@ -6,10 +6,8 @@
 
 This policy proposes a release-specific alternative to the disposable two-host
 boot recovery drill for one graceful stop/start maintenance window on the
-existing EC2 pair in `ap-southeast-2`:
-
-- Control plane `i-038f11658a88e46ba`
-- Isolated execution plane `i-0872e23fb2ed9c4be`
+existing control and execution EC2 pair. Record the actual account, region
+and instance IDs in the private release authorization.
 
 The goal is to show that eligible retained applications recover through their
 normal boot lifecycle, intentionally stopped workloads stay stopped, data
@@ -46,9 +44,11 @@ the authenticated owner/operator channel. The record must contain:
   identity, the approved workload and route inventory, outage and recovery
   deadlines, stop conditions, and the evidence and authorization references
   for containment, backup/restore, rollback and feature activation.
-- The independent human reviewer, review time, reviewed evidence and scope,
-  disposition of each residual risk, and the owner's explicit acceptance of
-  the remaining risk. Record the specific scenarios that will be NOT RUN.
+- The applicable risk review path, reviewer and review time, reviewed evidence
+  and scope, disposition of each residual risk, and the owner's explicit
+  acceptance of the remaining risk. For an adopted solo-owner exception,
+  include the formal adoption revision and the release-specific exception
+  record. Record the specific scenarios that will be NOT RUN.
 
 Verify the original signed bytes and all pins using the applicable signed
 release procedures and independently authenticated digest and trust sources.
@@ -62,26 +62,22 @@ evidence or action approvals must be refreshed through their existing gates.
 An acceptance authorization does not replace a separate activation, admission,
 maintenance, rollback or reopening authorization.
 
-### Independent human residual-risk review
+### Residual-risk review
 
-See the [draft solo-owner governance amendment](in-place-recovery-governance-amendment.md)
-for a policy proposal if the reviewer is unavailable. Apply the requirement
-below until a reviewed amendment is adopted.
-
-Razique Hasan (`raziquehasan`) is the sole owner and maintainer. The
+The
 [routine release approval policy](release-approval-governance.md) permits
 documented solo-owner risk acceptance for eligible routine artifact review.
-The production exposure, verification gaps, affected workloads, outage and
-rollback plan for this exception require a separate independent human review.
-Record a review of the exact candidate, scope, exclusions and mitigations by
-an identified human independent of the owner and the planned execution. The
-owner may record their own risk decision. CI, Codex, other automated reviews
-and owner self-review do not satisfy independent human review. If an
-independent human is unavailable or
-any required risk disposition remains unresolved, record the unmet requirement
-and keep the in-place path blocked. Trust rotation, signer-compromise recovery,
-credential remediation and required GitHub or environment approvals retain
-their existing requirements.
+For in-place recovery, the default is independent human review of the exact
+candidate, production exposure, verification gaps, workload inventory, outage,
+exclusions, mitigations and rollback plan. Record the identified reviewer,
+who must be independent of the owner and the planned execution. If that
+reviewer is unavailable, the separate [solo-owner exception](in-place-recovery-governance-amendment.md)
+requires formal adoption and a fresh, explicit decision for the exact
+scope and window. Record an unmet requirement and keep the path blocked
+until one of the adopted review paths is satisfied. Independent signer
+authentication, trust rotation, signer-compromise recovery, credential
+remediation and required GitHub or environment approvals retain their
+existing requirements.
 
 ## Gate compatibility and preconditions
 
@@ -157,8 +153,8 @@ runbooks. Retain their existing freshness and verification requirements.
    runtime state and audit events. Apply the criteria below with timestamped
    evidence per workload. Keep general admission and ongoing feature use
    subject to the existing approval procedures after the result is reviewed.
-   Report the actual outcomes and remaining gaps to the owner and independent
-   reviewer before seeking those approvals.
+   Report the actual outcomes and remaining gaps to the owner and, under
+   independent review, to the named reviewer before seeking those approvals.
 
 | Scenario | Evidence required for PASS | Current result |
 | --- | --- | --- |
