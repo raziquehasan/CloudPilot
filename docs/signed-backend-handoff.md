@@ -21,7 +21,10 @@ in place. Never invoke backend lifecycle commands outside this procedure.
    Keep the directory and files root-owned with no group or other write
    permission. Check the anchor through the existing trust procedure. A bundle
    may not supply its own key. Signer changes require the existing separate
-   trust procedure.
+   trust procedure. After a rotation, retired public keys live under
+   `historical/<sha256>.pub` and may verify only digest-pinned historical
+   receipts; they never authorize new work. See
+   [backend-trust-rotation.md](backend-trust-rotation.md).
 3. Review and stage the matching signed proxy config from
    `infrastructure/aws/submission-backend.nginx.conf` through the existing
    approved sealed ingress procedure. Preserve the current loopback dispatch

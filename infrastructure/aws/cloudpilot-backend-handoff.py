@@ -139,13 +139,39 @@ def valid_scope(scope):
           "identical-handoff-targets")
 
 
-def signed_authorization(bundle, trust, now):
-    directory(bundle, private=True)
-    directory(trust.parent)
+def active_signer(trust):
+    """The single active release signer. Authorizations and new receipts
+    are accepted only under this pin."""
     directory(trust)
     pub = trust / "signing.pub"
     pin = regular(trust / "signing.sha256", 65).decode("ascii").strip()
     check(matches(HEX, pin) and sha(regular(pub, 8192)) == pin, "untrusted-handoff-signer")
+    return pub, pin
+
+
+def historical_signers(trust):
+    """Retired signers retained solely to verify previously issued,
+    digest-pinned receipts. They can never authorize anything."""
+    directory(trust)
+    folder = trust / "historical"
+    if not exists(folder):
+        return []
+    directory(folder)
+    keys = []
+    for entry in sorted(folder.iterdir()):
+        check(entry.name.endswith(".pub") and matches(HEX, entry.name[:-4])
+              and entry.is_file() and not entry.is_symlink(), "unsafe-historical-signer")
+        raw = regular(entry, 8192)
+        pin = sha(raw)
+        check(entry.name == pin + ".pub", "historical-signer-pin-mismatch")
+        keys.append((entry, pin))
+    return keys
+
+
+def signed_authorization(bundle, trust, now):
+    directory(bundle, private=True)
+    directory(trust.parent)
+    pub, pin = active_signer(trust)
     raw = regular(bundle / "authorization.json", 8192)
     signature = bundle / "authorization.sig"
     regular(signature, 8192)
@@ -164,18 +190,39 @@ def signed_authorization(bundle, trust, now):
     return doc, pub, pin
 
 
-def receipt_image(bundle, trust, side, target, *, container=None, reference_only=False):
-    pub, pin = trust
+def receipt_image(bundle, trust, side, target, *, container=None, reference_only=False,
+                  allow_historical=None):
+    check(side in {"prior", "candidate"}, "invalid-handoff-receipt-side")
+    if allow_historical is None:
+        allow_historical = side == "prior"
     receipt, sig = bundle / (side + ".json"), bundle / (side + ".sig")
-    check(sha(regular(receipt, 4096)) == target["receipt_sha256"], "handoff-receipt-digest-mismatch")
+    raw = regular(receipt, 4096)
+    check(sha(raw) == target["receipt_sha256"], "handoff-receipt-digest-mismatch")
     regular(sig, 8192)
+    # Receipts are provenance evidence pinned by digest inside an
+    # active-signer authorization, not authorizations themselves. A receipt
+    # issued before a trust rotation may verify under a pinned historical
+    # signer; this is what keeps rollback to a pre-rotation backend possible.
+    # New staging candidates always require the active signer (see below).
+    keys = [active_signer(trust)]
+    if allow_historical:
+        keys += historical_signers(trust)
+    pub = pin = None
+    for candidate_pub, candidate_pin in keys:
+        try:
+            backend["release"]["verify_signature"](raw, sig, candidate_pub, candidate_pin)
+        except Refusal:
+            continue
+        pub, pin = candidate_pub, candidate_pin
+        break
+    check(pub is not None, "untrusted-handoff-receipt-signer")
     if reference_only:
         return backend["approved_image"](target["commit"], receipt, sig, pub, pin, reference_only=True)
     return backend["approved_image"](target["commit"], receipt, sig, pub, pin, container=container)
 
 
 def authorize(bundle, trust, host, now):
-    doc, pub, pin = signed_authorization(bundle, trust, now)
+    doc, _, _ = signed_authorization(bundle, trust, now)
     check(doc["format"] == "cloudpilot-backend-handoff-v1" and doc["action"] in {"apply", "rollback"},
           "invalid-handoff-authorization")
     scope = doc["scope"]
@@ -183,7 +230,16 @@ def authorize(bundle, trust, host, now):
     check(scope["host"] == host, "wrong-handoff-host")
     for side in ("prior", "candidate"):
         target = scope[side]
-        receipt_image(bundle, (pub, pin), side, target, container=target["container"])
+        # Receipt digests are pinned by this active-signer authorization, so a
+        # receipt is provenance evidence, not an authorization. The running
+        # prior backend may be from either signer generation. An apply
+        # candidate is new work and must carry an active-signer receipt; a
+        # rollback candidate is a retained historical backend whose receipt
+        # may verify under a pinned historical signer. Staging independently
+        # requires the active signer for its candidate, so retired keys can
+        # never mint new containers.
+        receipt_image(bundle, trust, side, target, container=target["container"],
+                      allow_historical=side == "prior" or doc["action"] == "rollback")
     return doc
 
 
@@ -512,7 +568,7 @@ def launch_pin(row):
 
 
 def authorize_staging(bundle, trust, identity, now):
-    doc, pub, pin = signed_authorization(bundle, trust, now)
+    doc, _, _ = signed_authorization(bundle, trust, now)
     check(doc["format"] == "cloudpilot-backend-staging-v1" and doc["action"] == "stage",
           "invalid-staging-authorization")
     scope = doc["scope"]
@@ -528,10 +584,10 @@ def authorize_staging(bundle, trust, identity, now):
         fields = {"commit", "receipt_sha256"} | ({"container"} if side == "prior" else set())
         check(isinstance(target, dict) and set(target) == fields and matches(COMMIT, target["commit"])
               and matches(HEX, target["receipt_sha256"]), "invalid-staging-target")
-        receipt_image(bundle, (pub, pin), side, target, reference_only=True)
+        receipt_image(bundle, trust, side, target, reference_only=True)
     check(matches(HEX, scope["prior"]["container"]) and scope["prior"]["container"] != scope["rollback"]
           and scope["prior"]["commit"] != scope["candidate"]["commit"], "invalid-staging-baseline")
-    return doc, (pub, pin)
+    return doc, trust
 
 
 def staging_baseline(host, scope):

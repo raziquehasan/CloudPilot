@@ -287,6 +287,8 @@ jobs:
           sudo python3 -B infrastructure/aws/cloudpilot-console-access.test.py -v
       - name: Rehearse signed backend handoff and rollback with disposable state and Nginx
         run: python3 -B infrastructure/aws/cloudpilot-backend-handoff.integration.py -v
+      - name: Rehearse backend trust rotation with disposable journal and trust state
+        run: sudo python3 -B infrastructure/aws/cloudpilot-trust-rotation.test.py -v
       - name: Rehearse backend handoff and rollback on disposable systemd and Docker
         run: |
           docker pull node:22-alpine
