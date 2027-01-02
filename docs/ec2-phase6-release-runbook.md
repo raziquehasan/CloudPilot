@@ -87,6 +87,24 @@ for file in baseline.json migration.json api.env worker.env web.env; do
   sudo test -f "$INPUTS/$file" && sudo stat -c '%u:%a' "$INPUTS/$file" | grep -qx '0:600' \
     || { echo "missing or unsafe $file"; exit 1; }
 done
+# Stage the candidate-specific feature-activations.json (root, 0600) BEFORE
+# requesting the window whenever the running units enable any gated flag, such
+# as MANUAL_RECOVERY_ENABLED or HEALTH_MONITORING_ENABLED. It is operator
+# authored, is not produced by ConsoleRelease.ps1, and its "release" field must
+# equal $PHASE6_COMMIT, so it cannot be reused from an earlier candidate.
+# Omitting it makes the release require every gated flag disabled and fails
+# the feature-policy preflight before any interruption.
+sudo test -f "$INPUTS/feature-activations.json" && \
+  sudo stat -c '%u:%a' "$INPUTS/feature-activations.json" | grep -qx '0:600' \
+  || { echo "missing or unsafe feature-activations.json"; exit 1; }
+sudo python3 -I - "$TOOL/cloudpilot-release-features.py" "$INPUTS" "$PHASE6_COMMIT" <<'PY'
+import runpy, sys
+features = runpy.run_path(sys.argv[1])
+approved = features['activations'](sys.argv[2], sys.argv[3])
+assert approved, 'feature-activations.json approves no flags'
+assert 'AUTO_RECOVERY_ENABLED' not in {f for flags in approved.values() for f in flags}
+print('approved feature activations:', approved)
+PY
 # Verify the approved operational overlay is intact before cutover.
 sudo test -f /etc/cloudpilot/operational-overlays
 sudo stat -c '%u:%a %n' /etc/cloudpilot/operational-overlays /etc/cloudpilot/multitenant-hosting.env
@@ -104,7 +122,7 @@ sudo systemctl show cloudpilot-api.service cloudpilot-web.service cloudpilot-wor
 systemctl list-jobs --no-pager
 ```
 
-The operational manifest and env file must remain root-owned `0600`, the drop-ins must still sort after the release overlay, and no unexpected trailing `EnvironmentFile` may exist. Any drift here fails `record-settings` later — resolve it before requesting the window.
+The operational manifest and env file must remain root-owned `0600`, the drop-ins must still sort after the release overlay, and no unexpected trailing `EnvironmentFile` may exist. Any drift here fails `record-settings` later — resolve it before requesting the window. The `deploy` and `preflight` modes also run `check-effective` against the live units and the candidate overlays before any interruption and stop with `NO-GO [feature-policy-preflight]` when an enabled flag lacks approval in `feature-activations.json`.
 
 ### Worker workspace storage prerequisite
 
