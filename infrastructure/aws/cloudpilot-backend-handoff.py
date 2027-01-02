@@ -27,6 +27,7 @@ DROPINS = SYSTEMD / (UNIT + ".d")
 SOCKET_CHECK = DROPINS / "10-socket-readiness.conf"
 PIN = DROPINS / "90-cloudpilot-signed-handoff.conf"
 STATE = Path("/var/lib/cloudpilot-backend-handoff")
+ROTATION_STATE = Path("/var/lib/cloudpilot-backend-trust-rotation/state.json")
 SUBMISSION = Path("/var/lib/cloudpilot-submission")
 BLOCK = SUBMISSION / "backend-handoff.blocked"
 OPEN = SUBMISSION / "dispatch.open"
@@ -139,13 +140,54 @@ def valid_scope(scope):
           "identical-handoff-targets")
 
 
-def signed_authorization(bundle, trust, now):
-    directory(bundle, private=True)
-    directory(trust.parent)
+def active_signer(trust):
+    """The single active release signer. Authorizations and new receipts
+    are accepted only under this pin."""
     directory(trust)
     pub = trust / "signing.pub"
     pin = regular(trust / "signing.sha256", 65).decode("ascii").strip()
     check(matches(HEX, pin) and sha(regular(pub, 8192)) == pin, "untrusted-handoff-signer")
+    return pub, pin
+
+
+def historical_signers(trust):
+    """Retired signers retained solely to verify previously issued,
+    digest-pinned receipts. They can never authorize anything."""
+    directory(trust)
+    folder = trust / "historical"
+    if not exists(folder):
+        return []
+    directory(folder)
+    keys = []
+    for entry in sorted(folder.iterdir()):
+        check(entry.name.endswith(".pub") and matches(HEX, entry.name[:-4])
+              and entry.is_file() and not entry.is_symlink(), "unsafe-historical-signer")
+        raw = regular(entry, 8192)
+        pin = sha(raw)
+        check(entry.name == pin + ".pub", "historical-signer-pin-mismatch")
+        keys.append((entry, pin))
+    return keys
+
+
+def rotation_pending():
+    """Fail closed while a trust rotation journal records an incomplete swap.
+
+    The rotation journal is replaced atomically, so a reader always sees a
+    consistent snapshot. A missing journal means no rotation has run; a
+    corrupt one raises and is refused by the caller's error boundary.
+    """
+    if not exists(ROTATION_STATE):
+        return False
+    ledger = read_json(regular(ROTATION_STATE, 1_048_576))
+    last = ledger.get("last") if isinstance(ledger, dict) else None
+    return not (last is None or last.get("complete") is True)
+
+
+def signed_authorization(bundle, trust, now):
+    directory(bundle, private=True)
+    directory(trust.parent)
+    check(not rotation_pending(), "trust-rotation-in-progress")
+    pub, pin = active_signer(trust)
     raw = regular(bundle / "authorization.json", 8192)
     signature = bundle / "authorization.sig"
     regular(signature, 8192)
@@ -164,18 +206,39 @@ def signed_authorization(bundle, trust, now):
     return doc, pub, pin
 
 
-def receipt_image(bundle, trust, side, target, *, container=None, reference_only=False):
-    pub, pin = trust
+def receipt_image(bundle, trust, side, target, *, container=None, reference_only=False,
+                  allow_historical=None):
+    check(side in {"prior", "candidate"}, "invalid-handoff-receipt-side")
+    if allow_historical is None:
+        allow_historical = side == "prior"
     receipt, sig = bundle / (side + ".json"), bundle / (side + ".sig")
-    check(sha(regular(receipt, 4096)) == target["receipt_sha256"], "handoff-receipt-digest-mismatch")
+    raw = regular(receipt, 4096)
+    check(sha(raw) == target["receipt_sha256"], "handoff-receipt-digest-mismatch")
     regular(sig, 8192)
+    # Receipts are provenance evidence pinned by digest inside an
+    # active-signer authorization, not authorizations themselves. A receipt
+    # issued before a trust rotation may verify under a pinned historical
+    # signer; this is what keeps rollback to a pre-rotation backend possible.
+    # New staging candidates always require the active signer (see below).
+    keys = [active_signer(trust)]
+    if allow_historical:
+        keys += historical_signers(trust)
+    pub = pin = None
+    for candidate_pub, candidate_pin in keys:
+        try:
+            backend["release"]["verify_signature"](raw, sig, candidate_pub, candidate_pin)
+        except Refusal:
+            continue
+        pub, pin = candidate_pub, candidate_pin
+        break
+    check(pub is not None, "untrusted-handoff-receipt-signer")
     if reference_only:
         return backend["approved_image"](target["commit"], receipt, sig, pub, pin, reference_only=True)
     return backend["approved_image"](target["commit"], receipt, sig, pub, pin, container=container)
 
 
 def authorize(bundle, trust, host, now):
-    doc, pub, pin = signed_authorization(bundle, trust, now)
+    doc, _, _ = signed_authorization(bundle, trust, now)
     check(doc["format"] == "cloudpilot-backend-handoff-v1" and doc["action"] in {"apply", "rollback"},
           "invalid-handoff-authorization")
     scope = doc["scope"]
@@ -183,7 +246,16 @@ def authorize(bundle, trust, host, now):
     check(scope["host"] == host, "wrong-handoff-host")
     for side in ("prior", "candidate"):
         target = scope[side]
-        receipt_image(bundle, (pub, pin), side, target, container=target["container"])
+        # Receipt digests are pinned by this active-signer authorization, so a
+        # receipt is provenance evidence, not an authorization. The running
+        # prior backend may be from either signer generation. An apply
+        # candidate is new work and must carry an active-signer receipt; a
+        # rollback candidate is a retained historical backend whose receipt
+        # may verify under a pinned historical signer. Staging independently
+        # requires the active signer for its candidate, so retired keys can
+        # never mint new containers.
+        receipt_image(bundle, trust, side, target, container=target["container"],
+                      allow_historical=side == "prior" or doc["action"] == "rollback")
     return doc
 
 
@@ -401,6 +473,7 @@ def pin_bytes(target):
 
 
 def advance(host, journal, authorization):
+    check(not rotation_pending(), "trust-rotation-in-progress")
     action, scope = authorization["action"], authorization["scope"]
     tx, prior, candidate = scope["transaction"], scope["prior"]["container"], scope["candidate"]["container"]
     source, target = (prior, candidate) if action == "apply" else (candidate, prior)
@@ -467,6 +540,8 @@ def advance(host, journal, authorization):
 
 def check_start(host, journal, target):
     # The supervisor calls this while the operator process holds the transaction lock.
+    # It deliberately takes no lock itself; the rotation fence is read-only.
+    check(not rotation_pending(), "trust-rotation-in-progress")
     last = journal.load()["last"]
     check(last is not None and last["target"] == target, "backend-pin-unauthorized")
     target_row, = host.inspect([target])
@@ -512,7 +587,7 @@ def launch_pin(row):
 
 
 def authorize_staging(bundle, trust, identity, now):
-    doc, pub, pin = signed_authorization(bundle, trust, now)
+    doc, _, _ = signed_authorization(bundle, trust, now)
     check(doc["format"] == "cloudpilot-backend-staging-v1" and doc["action"] == "stage",
           "invalid-staging-authorization")
     scope = doc["scope"]
@@ -528,10 +603,10 @@ def authorize_staging(bundle, trust, identity, now):
         fields = {"commit", "receipt_sha256"} | ({"container"} if side == "prior" else set())
         check(isinstance(target, dict) and set(target) == fields and matches(COMMIT, target["commit"])
               and matches(HEX, target["receipt_sha256"]), "invalid-staging-target")
-        receipt_image(bundle, (pub, pin), side, target, reference_only=True)
+        receipt_image(bundle, trust, side, target, reference_only=True)
     check(matches(HEX, scope["prior"]["container"]) and scope["prior"]["container"] != scope["rollback"]
           and scope["prior"]["commit"] != scope["candidate"]["commit"], "invalid-staging-baseline")
-    return doc, (pub, pin)
+    return doc, trust
 
 
 def staging_baseline(host, scope):
@@ -629,15 +704,19 @@ def main():
             print(json.dumps(scope, sort_keys=True))
         elif args.command == "stage":
             identity = sha(Path("/etc/machine-id").read_bytes().strip())
-            doc, trust = authorize_staging(args.bundle, TRUST, identity, int(time.time()))
+            # Authorization verification and staging share the transaction
+            # lock, so a trust rotation (which needs the same lock) cannot
+            # swap the signer between verification and use.
             with journal.locked():
+                doc, trust = authorize_staging(args.bundle, TRUST, identity, int(time.time()))
                 result = stage(host, journal, doc, args.bundle, trust)
             print(json.dumps(result, sort_keys=True))
         else:
             identity = sha(Path("/etc/machine-id").read_bytes().strip())
-            # Reject bad signatures, wrong hosts and mixed receipts before creating state.
-            authorization = authorize(args.bundle, TRUST, identity, int(time.time()))
+            # Reject bad signatures, wrong hosts and mixed receipts before
+            # creating state, all inside the transaction lock.
             with journal.locked():
+                authorization = authorize(args.bundle, TRUST, identity, int(time.time()))
                 check(time.time() < authorization["expires"], "handoff-expired-before-transaction")
                 advance(host, journal, authorization)
             print("Verified backend handoff. Keep admission sealed until the control-plane gates pass.")

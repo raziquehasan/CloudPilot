@@ -163,6 +163,10 @@ class HandoffIntegration(unittest.TestCase):
         subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072",
                         "-out", str(cls.key)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
         cls.public = subprocess.check_output(["openssl", "pkey", "-in", str(cls.key), "-pubout"])
+        cls.key2 = Path(cls.signing.name) / "key2.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072",
+                        "-out", str(cls.key2)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        cls.public2 = subprocess.check_output(["openssl", "pkey", "-in", str(cls.key2), "-pubout"])
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -187,14 +191,25 @@ class HandoffIntegration(unittest.TestCase):
             self.scope[side] = {"commit": letter * 40, "container": container,
                                 "receipt_sha256": hashlib.sha256(raw).hexdigest()}
         self.host = FixtureHost(self)
+        self.auth_key = self.key
         for manager in (patch.dict(GLOBALS, {"BLOCK": self.block, "OPEN": self.open}),
                         patch.dict(module["backend"], {"approved_image": self.verify_fixture_receipt})):
             manager.start()
             self.addCleanup(manager.stop)
 
-    def sign(self, name):
-        subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(self.key), "-out",
+    def sign(self, name, key=None):
+        subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(key or self.key), "-out",
                         str(self.bundle / (name + ".sig")), str(self.bundle / (name + ".json"))], check=True)
+
+    def rotate_trust(self):
+        """Simulate a completed trust rotation: public2 active, public1 retired."""
+        pin1 = hashlib.sha256(self.public).hexdigest()
+        pin2 = hashlib.sha256(self.public2).hexdigest()
+        (self.trust / "signing.pub").write_bytes(self.public2)
+        (self.trust / "signing.sha256").write_text(pin2 + "\n")
+        historical = self.trust / "historical"
+        historical.mkdir(mode=0o755)
+        (historical / (pin1 + ".pub")).write_bytes(self.public)
 
     def verify_fixture_receipt(self, commit, path, sig, pub, pin, *, container=None, reference_only=False):
         # Real signatures and ordering. OCI verification itself has its own Docker integration suite.
@@ -207,7 +222,7 @@ class HandoffIntegration(unittest.TestCase):
                    "issued": NOW - 1, "expires": expires, "scope": self.scope,
                    "barrier": {"epoch": epoch, "reference": f"REVIEWED-SEALED-EPOCH-{epoch}"}}
         (self.bundle / "authorization.json").write_text(json.dumps(payload))
-        self.sign("authorization")
+        self.sign("authorization", self.auth_key)
 
     def execute(self, host=None):
         doc = authorize(self.bundle, self.trust, "b" * 64, NOW)
@@ -247,7 +262,7 @@ class HandoffIntegration(unittest.TestCase):
 
     def sign_staging(self):
         (self.bundle / "authorization.json").write_text(json.dumps(self.stage_doc))
-        self.sign("authorization")
+        self.sign("authorization", self.auth_key)
 
     def stage(self, identity="b" * 64):
         doc, trust = module["authorize_staging"](self.bundle, self.trust, identity, NOW)
@@ -437,6 +452,123 @@ class HandoffIntegration(unittest.TestCase):
         with patch.object(GLOBALS["time"], "time", return_value=NOW + 901):
             with self.assertRaisesRegex(Refusal, "pending-backend-handoff-expired"):
                 guard(self.host, self.journal, CANDIDATE)
+
+    def test_rotated_trust_apply_and_rollback_preserve_boundary(self):
+        self.rotate_trust()
+        self.auth_key = self.key2
+        # The new candidate receipt must be issued under the active signer.
+        self.sign("candidate", self.key2)
+        self.grant()
+        self.execute()
+        self.assertEqual(self.host.running, {CANDIDATE})
+        # Rollback targets the retained historical backend; its receipt was
+        # issued under the retired signer and still verifies via historical/.
+        self.grant("rollback", epoch=21)
+        self.execute()
+        self.assertEqual(self.host.running, {PRIOR})
+        self.assertTrue(self.journal.load()["last"]["complete"])
+
+    def test_apply_candidate_receipt_requires_active_signer(self):
+        self.rotate_trust()
+        self.auth_key = self.key2
+        # candidate.sig is still signed by the retired key from setUp.
+        self.grant()
+        with self.assertRaisesRegex(Refusal, "untrusted-handoff-receipt-signer"):
+            self.execute()
+        self.assertEqual(self.host.trace, [])
+
+    def test_retired_signer_cannot_authorize_after_rotation(self):
+        self.rotate_trust()
+        self.auth_key = self.key  # retired signer attempts a new authorization
+        self.sign("candidate", self.key2)
+        self.grant()
+        with self.assertRaises(Refusal):
+            self.execute()
+        self.assertEqual(self.host.trace, [])
+        self.assertFalse(self.journal.path.exists())
+
+    def test_staging_accepts_historical_prior_but_requires_active_candidate(self):
+        self.prepare_staging()
+        self.rotate_trust()
+        self.auth_key = self.key2
+        self.sign_staging()
+        # prior.json is signed by the retired key (accepted via historical/);
+        # candidate.sig is also retired-key -> refused for new work.
+        with self.assertRaisesRegex(Refusal, "untrusted-handoff-receipt-signer"):
+            self.stage()
+        self.assertEqual(self.host.creates, 0)
+        self.sign("candidate", self.key2)
+        result = self.stage()
+        self.assertEqual(result["container"], CANDIDATE)
+        self.assertEqual(self.host.creates, 1)
+
+    def test_missing_historical_key_breaks_prior_receipt_verification(self):
+        self.rotate_trust()
+        (self.trust / "historical" / (hashlib.sha256(self.public).hexdigest() + ".pub")).unlink()
+        self.auth_key = self.key2
+        self.sign("candidate", self.key2)
+        self.grant()
+        with self.assertRaisesRegex(Refusal, "untrusted-handoff-receipt-signer"):
+            self.execute()
+        self.assertEqual(self.host.trace, [])
+
+    def write_rotation_journal(self, complete):
+        state = self.root / "rotation-state.json"
+        state.write_text(json.dumps({"used": [], "last": {"complete": complete}}))
+        return state
+
+    def test_pending_rotation_fences_authorize_stage_execute_and_start(self):
+        # An interrupted rotation before the live-key swap leaves the old
+        # pair valid on disk; the durable journal must fence every
+        # authorization path until reconciliation completes.
+        self.grant()
+        state = self.write_rotation_journal(complete=False)
+        with patch.dict(GLOBALS, {"ROTATION_STATE": state}):
+            with self.assertRaisesRegex(Refusal, "trust-rotation-in-progress"):
+                self.execute()
+            self.assertEqual(self.host.trace, [])
+            self.assertFalse(self.journal.path.exists())
+            guard = module["check_start"]
+            with self.assertRaisesRegex(Refusal, "trust-rotation-in-progress"):
+                guard(self.host, self.journal, CANDIDATE)
+            self.prepare_staging()
+            with self.assertRaisesRegex(Refusal, "trust-rotation-in-progress"):
+                self.stage()
+            self.assertEqual(self.host.creates, 0)
+
+    def test_pending_rotation_blocks_preverified_authorization(self):
+        # Authorization verified before the rotation journal appeared must
+        # not execute under retired authority afterward.
+        self.grant()
+        doc = authorize(self.bundle, self.trust, "b" * 64, NOW)
+        state = self.write_rotation_journal(complete=False)
+        with patch.dict(GLOBALS, {"ROTATION_STATE": state}):
+            with self.journal.locked():
+                with self.assertRaisesRegex(Refusal, "trust-rotation-in-progress"):
+                    advance(self.host, self.journal, doc)
+        self.assertEqual(self.host.trace, [])
+        self.assertFalse(self.block.exists())
+
+    def test_rotation_fence_lifts_only_after_reconciliation(self):
+        self.grant()
+        state = self.write_rotation_journal(complete=False)
+        manager = patch.dict(GLOBALS, {"ROTATION_STATE": state})
+        manager.start()
+        self.addCleanup(manager.stop)
+        with self.assertRaisesRegex(Refusal, "trust-rotation-in-progress"):
+            self.execute()
+        # resume() reconciles and marks the journal complete; only then can
+        # the same signed authorization proceed.
+        state.write_text(json.dumps({"used": ["x"], "last": {"complete": True}}))
+        self.execute()
+        self.assertEqual(self.host.running, {CANDIDATE})
+
+    def test_completed_rotation_journal_does_not_fence(self):
+        self.grant()
+        state = self.write_rotation_journal(complete=True)
+        with patch.dict(GLOBALS, {"ROTATION_STATE": state}):
+            self.execute()
+        self.assertEqual(self.host.running, {CANDIDATE})
 
     def test_readiness_waits_for_simple_service_to_start_container(self):
         host = module["Host"]()

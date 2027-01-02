@@ -70,6 +70,13 @@ if ($needsRelease) {
     Require ($config.TrustEvidenceReference -match $reference) 'independently authenticated signer evidence required'
     $digestKeys += @('SignerSha256', 'ManifestSha256', 'ToolkitArchiveSha256', 'BackendReceiptSha256',
         'PriorReceiptSha256', 'BackupSha256')
+    if ($config.PriorSignerSha256) {
+        # Retired-signer pin for the running prior backend's receipt. Required
+        # only for a trust rotation; omit when the prior receipt uses the
+        # active signer. The matching public PEM must be staged as
+        # prior-signing.pub inside ExecutionInputs.
+        $digestKeys += 'PriorSignerSha256'
+    }
     $pathKeys += @('ReleaseStage', 'Materialized', 'ControlTrustKey', 'MigrationConfig', 'ExecutionInputs', 'StageBundle', 'ProxyPath')
     Require ($config.ProxyPath -match '^/etc/nginx/(?:conf\.d|sites-available)/[A-Za-z0-9_.-]+$') 'unexpected Nginx config path'
     foreach ($file in $files) {
@@ -216,8 +223,8 @@ set -euo pipefail
 umask 077
 action=$1 candidate=$2 prior=$3 rollback=$4 machine=$5 base_sha=$6 socket_sha=$7
 source=$8 signer=$9 bundle=${10} receipt=${11} proxy=${12} old_proxy=${13} barrier=${14} epoch=${15}
-prior_commit=${16} prior_receipt=${17} private_ip=${18}
-shift 18
+prior_commit=${16} prior_receipt=${17} private_ip=${18} prior_signer=${19}
+shift 19
 tools=/usr/local/libexec/cloudpilot/backend-handoff
 trust=/etc/cloudpilot/backend-handoff-trust
 state=/var/lib/cloudpilot-backend-handoff
@@ -242,6 +249,17 @@ echo EXECUTION_BASELINE_PASSED
 
 [[ $(stat -c '%u:%a' -- "$source") == 0:700 && -d "$source" && ! -L "$source" ]]
 check_file "$signer" "$source/signing.pub"
+# The running prior backend may carry a receipt issued under the retired
+# signer. Its public key travels in the reviewed inputs as prior-signing.pub
+# and must hash to the independently pinned PriorSignerSha256.
+if [[ $prior_signer == unused ]]; then
+  prior_pin=$signer
+  prior_key="$source/signing.pub"
+else
+  prior_pin=$prior_signer
+  prior_key="$source/prior-signing.pub"
+  check_file "$prior_pin" "$prior_key"
+fi
 files=(cloudpilot-backend-handoff.py cloudpilot-backend-release.py cloudpilot-release-verify.py)
 for i in "${!files[@]}"; do
   check_file "${@:i+1:1}" "$source/${files[$i]}"
@@ -249,7 +267,7 @@ done
 check_file "$4" "$source/submission-backend.nginx.conf"
 check_file "$prior_receipt" "$source/prior.json"
 python3 -I "$source/cloudpilot-backend-release.py" verify "$prior_commit" "$source/prior.json" \
-  "$source/prior.sig" "$source/signing.pub" "$signer" --container "$prior" >/dev/null
+  "$source/prior.sig" "$prior_key" "$prior_pin" --container "$prior" >/dev/null
 python3 -I "$source/cloudpilot-backend-handoff.py" stage --help >/dev/null
 [[ ! -e /var/lib/cloudpilot-submission/dispatch.open && ! -L /var/lib/cloudpilot-submission/dispatch.open
    && ! -e /var/lib/cloudpilot-submission/backend-handoff.blocked && ! -L /var/lib/cloudpilot-submission/backend-handoff.blocked ]]
@@ -284,6 +302,10 @@ if [[ $action == Enroll ]]; then
     install_once "${@:i+1:1}" "$source/${files[$i]}" "$tools/${files[$i]}"
   done
   install_once "$signer" "$source/signing.pub" "$trust/signing.pub"
+  if [[ $prior_signer != unused && $prior_signer != "$signer" ]]; then
+    install -d -o root -g root -m 0755 -- "$trust/historical"
+    install_once "$prior_signer" "$source/prior-signing.pub" "$trust/historical/$prior_signer.pub"
+  fi
   if [[ ! -e "$trust/signing.sha256" && ! -L "$trust/signing.sha256" ]]; then
     pinfile=$(mktemp --tmpdir="$trust" .pin.XXXXXXXX)
     printf '%s\n' "$signer" >"$pinfile"
@@ -332,6 +354,10 @@ for i in "${!files[@]}"; do
   check_file "${@:i+1:1}" "$tools/${files[$i]}"
 done
 check_file "$signer" "$trust/signing.pub"
+if [[ $prior_signer != unused && $prior_signer != "$signer" ]]; then
+  # Receipt verification for the running prior backend depends on this pin.
+  check_file "$prior_signer" "$trust/historical/$prior_signer.pub"
+fi
 check_file "$receipt" "$bundle/candidate.json"
 check_file "$prior_receipt" "$bundle/prior.json"
 # Authenticate the host-bound staging authorization before any registry access.
@@ -371,17 +397,18 @@ if (!$needsRelease) {
     Invoke-Node $config.ExecutionSsh 'cloudpilot-execution' $executionCheck @(
         'Boot', 'unused', $config.PriorContainer, $config.RollbackContainer, $config.ExecutionMachineSha256,
         $config.BaseUnitSha256, $config.SocketDropinSha256, 'unused', 'unused', 'unused', 'unused',
-        'unused', 'unused', 'unused', 'unused', 'unused', 'unused', $config.ExecutionPrivateIp)
+        'unused', 'unused', 'unused', 'unused', 'unused', 'unused', $config.ExecutionPrivateIp, 'unused')
     return
 }
 $controlArgs = @($Action, $release, $config.ReleaseId, $config.ReleaseStage, $config.Materialized, $config.ControlTrustKey,
     $config.SignerSha256, $config.ManifestSha256, $config.MigrationConfig, $config.BackupPath, $config.BackupSha256,
     $epoch, $config.ToolkitArchiveSha256, $config.ControlPrivateIp) + $pins
 $proxyPin = if ($Action -eq 'Enroll') { $config.PreviousProxySha256 } else { 'unused' }
+$priorSigner = if ($config.PriorSignerSha256) { $config.PriorSignerSha256 } else { 'unused' }
 $executionArgs = @($Action, $release, $config.PriorContainer, $config.RollbackContainer, $config.ExecutionMachineSha256,
     $config.BaseUnitSha256, $config.SocketDropinSha256, $config.ExecutionInputs, $config.SignerSha256,
     $config.StageBundle, $config.BackendReceiptSha256, $config.ProxyPath, $proxyPin, $barrierRef, $epoch,
-    $config.PriorCommit, $config.PriorReceiptSha256, $config.ExecutionPrivateIp) + $pins
+    $config.PriorCommit, $config.PriorReceiptSha256, $config.ExecutionPrivateIp, $priorSigner) + $pins
 
 Invoke-Node $config.ControlSsh 'cloudpilot-control' $controlCheck $controlArgs
 Invoke-Node $config.ExecutionSsh 'cloudpilot-execution' $executionCheck $executionArgs
