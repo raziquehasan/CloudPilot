@@ -27,6 +27,7 @@ DROPINS = SYSTEMD / (UNIT + ".d")
 SOCKET_CHECK = DROPINS / "10-socket-readiness.conf"
 PIN = DROPINS / "90-cloudpilot-signed-handoff.conf"
 STATE = Path("/var/lib/cloudpilot-backend-handoff")
+ROTATION_STATE = Path("/var/lib/cloudpilot-backend-trust-rotation/state.json")
 SUBMISSION = Path("/var/lib/cloudpilot-submission")
 BLOCK = SUBMISSION / "backend-handoff.blocked"
 OPEN = SUBMISSION / "dispatch.open"
@@ -168,9 +169,24 @@ def historical_signers(trust):
     return keys
 
 
+def rotation_pending():
+    """Fail closed while a trust rotation journal records an incomplete swap.
+
+    The rotation journal is replaced atomically, so a reader always sees a
+    consistent snapshot. A missing journal means no rotation has run; a
+    corrupt one raises and is refused by the caller's error boundary.
+    """
+    if not exists(ROTATION_STATE):
+        return False
+    ledger = read_json(regular(ROTATION_STATE, 1_048_576))
+    last = ledger.get("last") if isinstance(ledger, dict) else None
+    return not (last is None or last.get("complete") is True)
+
+
 def signed_authorization(bundle, trust, now):
     directory(bundle, private=True)
     directory(trust.parent)
+    check(not rotation_pending(), "trust-rotation-in-progress")
     pub, pin = active_signer(trust)
     raw = regular(bundle / "authorization.json", 8192)
     signature = bundle / "authorization.sig"
@@ -457,6 +473,7 @@ def pin_bytes(target):
 
 
 def advance(host, journal, authorization):
+    check(not rotation_pending(), "trust-rotation-in-progress")
     action, scope = authorization["action"], authorization["scope"]
     tx, prior, candidate = scope["transaction"], scope["prior"]["container"], scope["candidate"]["container"]
     source, target = (prior, candidate) if action == "apply" else (candidate, prior)
@@ -523,6 +540,8 @@ def advance(host, journal, authorization):
 
 def check_start(host, journal, target):
     # The supervisor calls this while the operator process holds the transaction lock.
+    # It deliberately takes no lock itself; the rotation fence is read-only.
+    check(not rotation_pending(), "trust-rotation-in-progress")
     last = journal.load()["last"]
     check(last is not None and last["target"] == target, "backend-pin-unauthorized")
     target_row, = host.inspect([target])
@@ -685,15 +704,19 @@ def main():
             print(json.dumps(scope, sort_keys=True))
         elif args.command == "stage":
             identity = sha(Path("/etc/machine-id").read_bytes().strip())
-            doc, trust = authorize_staging(args.bundle, TRUST, identity, int(time.time()))
+            # Authorization verification and staging share the transaction
+            # lock, so a trust rotation (which needs the same lock) cannot
+            # swap the signer between verification and use.
             with journal.locked():
+                doc, trust = authorize_staging(args.bundle, TRUST, identity, int(time.time()))
                 result = stage(host, journal, doc, args.bundle, trust)
             print(json.dumps(result, sort_keys=True))
         else:
             identity = sha(Path("/etc/machine-id").read_bytes().strip())
-            # Reject bad signatures, wrong hosts and mixed receipts before creating state.
-            authorization = authorize(args.bundle, TRUST, identity, int(time.time()))
+            # Reject bad signatures, wrong hosts and mixed receipts before
+            # creating state, all inside the transaction lock.
             with journal.locked():
+                authorization = authorize(args.bundle, TRUST, identity, int(time.time()))
                 check(time.time() < authorization["expires"], "handoff-expired-before-transaction")
                 advance(host, journal, authorization)
             print("Verified backend handoff. Keep admission sealed until the control-plane gates pass.")

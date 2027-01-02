@@ -43,6 +43,8 @@ TRUST = Path("/etc/cloudpilot/backend-handoff-trust")
 STATE = Path("/var/lib/cloudpilot-backend-trust-rotation")
 SUBMISSION = Path("/var/lib/cloudpilot-submission")
 HANDOFF_STATE = Path("/var/lib/cloudpilot-backend-handoff/state.json")
+HANDOFF_DIR = Path("/var/lib/cloudpilot-backend-handoff")
+HANDOFF_LOCK = HANDOFF_DIR / "lock"
 HANDOFF_BLOCK = SUBMISSION / "backend-handoff.blocked"
 HEX = r"[a-f0-9]{64}"
 TX = r"[a-f0-9]{32}"
@@ -168,6 +170,38 @@ def machine_host():
     return sha(Path("/etc/machine-id").read_bytes().strip())
 
 
+@contextlib.contextmanager
+def handoff_locked():
+    """Exclude the backend handoff operator for the whole rotation.
+
+    Shares /var/lib/cloudpilot-backend-handoff/lock with the handoff
+    journal's own lock, so authorization verification, signer selection
+    and execution on the handoff side cannot interleave with a trust
+    swap. Lock ordering is rotation-journal lock first, then this lock;
+    the handoff never acquires the rotation lock, so no cycle can form.
+    Both sides use LOCK_NB: contention is an immediate refusal, never a
+    wait, so no deadlock is possible.
+    """
+    check(os.geteuid() == 0, "trust-rotation-requires-root")
+    parent = HANDOFF_DIR.parent.lstat()
+    check(stat.S_ISDIR(parent.st_mode) and parent.st_uid == 0 and not parent.st_mode & 0o022,
+          "unsafe-handoff-parent")
+    HANDOFF_DIR.mkdir(mode=0o700, exist_ok=True)
+    info = HANDOFF_DIR.lstat()
+    check(stat.S_ISDIR(info.st_mode) and info.st_uid == 0
+          and stat.S_IMODE(info.st_mode) == 0o700, "unsafe-handoff-state")
+    fd = os.open(HANDOFF_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "rb") as lock:
+        meta = os.fstat(lock.fileno())
+        check(stat.S_ISREG(meta.st_mode) and meta.st_uid == 0 and meta.st_nlink == 1
+              and not meta.st_mode & 0o077, "unsafe-handoff-lock")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refusal("backend-handoff-in-progress") from None
+        yield
+
+
 def dispatch_sealed():
     check(not os.path.lexists(SUBMISSION / "dispatch.open"), "dispatch-open")
     check(not os.path.lexists(HANDOFF_BLOCK), "backend-handoff-in-progress")
@@ -225,12 +259,19 @@ def begin(journal, record, approval, new_key, phase):
 
 
 def stage_swap(trust, new_key, new_pin):
-    for path, raw in ((trust / "signing.pub.next", new_key),
-                      (trust / "signing.sha256.next", (new_pin + "\n").encode("ascii"))):
+    # The public key stays world-readable (0644); the pin file must be
+    # 0600 to match the production enrollment checks in
+    # Prepare-ProductionBackend.ps1.
+    for path, raw, mode in (
+        (trust / "signing.pub.next", new_key, 0o644),
+        (trust / "signing.sha256.next", (new_pin + "\n").encode("ascii"), 0o600),
+    ):
         if os.path.lexists(path):
             check(path.read_bytes() == raw, "conflicting-staged-trust")
+            if stat.S_IMODE(path.lstat().st_mode) != mode:
+                os.chmod(path, mode)
         else:
-            install(path, raw, 0o644)
+            install(path, raw, mode)
     sync_dir(trust)
 
 
@@ -283,27 +324,36 @@ def finish(journal, trust):
 
 
 def activate(journal, trust, package, approved, now):
-    host = machine_host()
-    record, new_key = verify_package(package, approved, host, now)
-    _, old_pin, old_key = active_signer(trust)
-    check(record["current_signer_sha256"] == old_pin, "rotation-current-signer-mismatch")
-    check(record["new_signer_sha256"] != old_pin, "rotation-signer-must-change")
-    dispatch_sealed()
-    ledger = journal.load()
-    check(approved not in ledger["used"], "rotation-authorization-replayed")
-    check(ledger["last"] is None or ledger["last"]["complete"], "rotation-transaction-pending")
-    historical_signers(trust)  # refuse to build on corrupt historical state
-    begin(journal, record, approved, new_key, "historical")
-    retire_current(trust, old_key, old_pin)
-    begin(journal, record, approved, new_key, "staged")
-    stage_swap(trust, new_key, record["new_signer_sha256"])
-    begin(journal, record, approved, new_key, "swapped")
-    swap(trust)
-    finish(journal, trust)
+    # The caller holds the rotation journal lock. This shared handoff lock
+    # is always acquired second (rotation -> handoff ordering); the
+    # handoff never takes the rotation lock, so no cycle can form.
+    with handoff_locked():
+        host = machine_host()
+        record, new_key = verify_package(package, approved, host, now)
+        _, old_pin, old_key = active_signer(trust)
+        check(record["current_signer_sha256"] == old_pin, "rotation-current-signer-mismatch")
+        check(record["new_signer_sha256"] != old_pin, "rotation-signer-must-change")
+        dispatch_sealed()
+        ledger = journal.load()
+        check(approved not in ledger["used"], "rotation-authorization-replayed")
+        check(ledger["last"] is None or ledger["last"]["complete"], "rotation-transaction-pending")
+        historical_signers(trust)  # refuse to build on corrupt historical state
+        begin(journal, record, approved, new_key, "historical")
+        retire_current(trust, old_key, old_pin)
+        begin(journal, record, approved, new_key, "staged")
+        stage_swap(trust, new_key, record["new_signer_sha256"])
+        begin(journal, record, approved, new_key, "swapped")
+        swap(trust)
+        finish(journal, trust)
     return approved, record["new_signer_sha256"]
 
 
 def resume(journal, trust):
+    with handoff_locked():
+        _resume(journal, trust)
+
+
+def _resume(journal, trust):
     ledger = journal.load()
     last = ledger["last"]
     check(last is not None and last.get("complete") is False, "no-pending-rotation")

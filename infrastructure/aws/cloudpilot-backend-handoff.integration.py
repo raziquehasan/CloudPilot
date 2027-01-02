@@ -512,6 +512,64 @@ class HandoffIntegration(unittest.TestCase):
             self.execute()
         self.assertEqual(self.host.trace, [])
 
+    def write_rotation_journal(self, complete):
+        state = self.root / "rotation-state.json"
+        state.write_text(json.dumps({"used": [], "last": {"complete": complete}}))
+        return state
+
+    def test_pending_rotation_fences_authorize_stage_execute_and_start(self):
+        # An interrupted rotation before the live-key swap leaves the old
+        # pair valid on disk; the durable journal must fence every
+        # authorization path until reconciliation completes.
+        self.grant()
+        state = self.write_rotation_journal(complete=False)
+        with patch.dict(GLOBALS, {"ROTATION_STATE": state}):
+            with self.assertRaisesRegex(Refusal, "trust-rotation-in-progress"):
+                self.execute()
+            self.assertEqual(self.host.trace, [])
+            self.assertFalse(self.journal.path.exists())
+            guard = module["check_start"]
+            with self.assertRaisesRegex(Refusal, "trust-rotation-in-progress"):
+                guard(self.host, self.journal, CANDIDATE)
+            self.prepare_staging()
+            with self.assertRaisesRegex(Refusal, "trust-rotation-in-progress"):
+                self.stage()
+            self.assertEqual(self.host.creates, 0)
+
+    def test_pending_rotation_blocks_preverified_authorization(self):
+        # Authorization verified before the rotation journal appeared must
+        # not execute under retired authority afterward.
+        self.grant()
+        doc = authorize(self.bundle, self.trust, "b" * 64, NOW)
+        state = self.write_rotation_journal(complete=False)
+        with patch.dict(GLOBALS, {"ROTATION_STATE": state}):
+            with self.journal.locked():
+                with self.assertRaisesRegex(Refusal, "trust-rotation-in-progress"):
+                    advance(self.host, self.journal, doc)
+        self.assertEqual(self.host.trace, [])
+        self.assertFalse(self.block.exists())
+
+    def test_rotation_fence_lifts_only_after_reconciliation(self):
+        self.grant()
+        state = self.write_rotation_journal(complete=False)
+        manager = patch.dict(GLOBALS, {"ROTATION_STATE": state})
+        manager.start()
+        self.addCleanup(manager.stop)
+        with self.assertRaisesRegex(Refusal, "trust-rotation-in-progress"):
+            self.execute()
+        # resume() reconciles and marks the journal complete; only then can
+        # the same signed authorization proceed.
+        state.write_text(json.dumps({"used": ["x"], "last": {"complete": True}}))
+        self.execute()
+        self.assertEqual(self.host.running, {CANDIDATE})
+
+    def test_completed_rotation_journal_does_not_fence(self):
+        self.grant()
+        state = self.write_rotation_journal(complete=True)
+        with patch.dict(GLOBALS, {"ROTATION_STATE": state}):
+            self.execute()
+        self.assertEqual(self.host.running, {CANDIDATE})
+
     def test_readiness_waits_for_simple_service_to_start_container(self):
         host = module["Host"]()
         state = {"Running": True, "Paused": False, "Restarting": False, "StartedAt": "fixture-start"}

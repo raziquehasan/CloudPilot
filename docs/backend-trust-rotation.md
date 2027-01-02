@@ -32,6 +32,19 @@ All commands require root on the execution host and hold a non-blocking
 journal lock (`/var/lib/cloudpilot-backend-trust-rotation/lock`), so two
 operators cannot rotate concurrently.
 
+`activate` and `resume` additionally hold the backend handoff lock
+(`/var/lib/cloudpilot-backend-handoff/lock`) for the whole transaction.
+Lock ordering is always rotation-journal lock first, then handoff lock;
+the handoff never acquires the rotation lock, so no cycle can form. Both
+sides use `LOCK_NB`: contention is an immediate `Refusal`, never a wait,
+so no deadlock is possible. While the rotation journal records an
+incomplete transaction, `cloudpilot-backend-handoff.py` refuses every
+authorization path (`authorize`, `authorize_staging`, `advance`,
+`check-start`) with `trust-rotation-in-progress`, so an interrupted
+rotation before the live-key swap cannot leave the retired signer
+authorizing new work. The fence lifts only when `resume` marks the
+journal complete.
+
 ```bash
 sudo python3 -I /usr/local/libexec/cloudpilot/backend-trust-rotation/cloudpilot-trust-rotation.py context
 sudo python3 -I /usr/local/libexec/cloudpilot/backend-trust-rotation/cloudpilot-trust-rotation.py \

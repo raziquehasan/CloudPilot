@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Disposable trust-rotation journal, package and fail-closed swap tests."""
+import fcntl
 import hashlib
 import json
 import os
@@ -60,6 +61,7 @@ class TrustRotationTests(unittest.TestCase):
         self.package.mkdir(mode=0o700)
         self.submission = self.root / "submission"
         self.handoff_state = self.root / "handoff-state.json"
+        self.handoff_dir = self.root / "handoff"
         self.state.mkdir(mode=0o700)
         # Old signer is the live trust; new signer signs its own enrollment.
         self.old_key, self.old_public = rsa_key(self.root, "old.pem")
@@ -78,6 +80,8 @@ class TrustRotationTests(unittest.TestCase):
         for manager in (
             patch.dict(GLOBALS, {"SUBMISSION": self.submission,
                                  "HANDOFF_STATE": self.handoff_state,
+                                 "HANDOFF_DIR": self.handoff_dir,
+                                 "HANDOFF_LOCK": self.handoff_dir / "lock",
                                  "HANDOFF_BLOCK": self.submission / "backend-handoff.blocked",
                                  "machine_host": lambda: HOST}),
         ):
@@ -267,6 +271,62 @@ class TrustRotationTests(unittest.TestCase):
         os.chmod(self.package / "release-private.pem", 0o600)
         with self.assertRaises(Refusal):
             activate(self.journal, self.trust, self.package, self.approval, NOW)
+
+    def hold_handoff_lock(self):
+        """Simulate a backend handoff operator holding the shared lock."""
+        self.handoff_dir.mkdir(mode=0o700, exist_ok=True)
+        fd = os.open(self.handoff_dir / "lock",
+                     os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        handle = os.fdopen(fd, "rb")
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.addCleanup(handle.close)
+        return handle
+
+    def test_handoff_lock_contention_refuses_rotation(self):
+        self.hold_handoff_lock()
+        with self.assertRaisesRegex(Refusal, "backend-handoff-in-progress"):
+            activate(self.journal, self.trust, self.package, self.approval, NOW)
+        # Trust untouched and no journal transaction recorded.
+        self.assertEqual((self.trust / "signing.pub").read_bytes(), self.old_public)
+        self.assertIsNone(self.journal.load()["last"])
+
+    def test_rotation_holds_handoff_lock_through_activation(self):
+        real_finish = GLOBALS["finish"]
+
+        def guarded_finish(journal_, trust_):
+            # While the rotation holds the shared lock, a handoff operator
+            # must be unable to take it (non-blocking, immediate refusal).
+            fd = os.open(self.handoff_dir / "lock", os.O_RDWR | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as probe:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            real_finish(journal_, trust_)
+
+        with patch.dict(GLOBALS, {"finish": guarded_finish}):
+            activate(self.journal, self.trust, self.package, self.approval, NOW)
+        self.assertEqual((self.trust / "signing.pub").read_bytes(), self.new_public)
+
+    def test_resume_refuses_while_handoff_lock_held(self):
+        def boom(trust, key, pin):
+            raise RuntimeError("simulated crash")
+
+        with patch.dict(GLOBALS, {"stage_swap": boom}):
+            with self.assertRaises(RuntimeError):
+                activate(self.journal, self.trust, self.package, self.approval, NOW)
+        self.assertFalse(self.journal.load()["last"]["complete"])
+        self.hold_handoff_lock()
+        with self.assertRaisesRegex(Refusal, "backend-handoff-in-progress"):
+            resume(self.journal, self.trust)
+        # Still pending: resume remains fail-closed, never half-applied.
+        self.assertFalse(self.journal.load()["last"]["complete"])
+
+    def test_post_rotation_modes_match_enrollment(self):
+        activate(self.journal, self.trust, self.package, self.approval, NOW)
+        # Prepare-ProductionBackend.ps1 asserts pin == 0:600, pub == 0:644.
+        self.assertEqual((self.trust / "signing.sha256").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.trust / "signing.pub").stat().st_mode & 0o777, 0o644)
+        self.assertEqual((self.trust / "historical" /
+                          (sha(self.old_public) + ".pub")).stat().st_mode & 0o777, 0o644)
 
     def test_context_reports_active_and_historical(self):
         activate(self.journal, self.trust, self.package, self.approval, NOW)
