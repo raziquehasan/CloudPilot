@@ -1,0 +1,14 @@
+# This table is only for the production BuildKit CNI bridge. Reapply atomically.
+destroy table inet cloudpilot_buildkit_ingress
+
+table inet cloudpilot_buildkit_ingress {
+    chain forward {
+        type filter hook forward priority -20; policy accept;
+
+        # Preserve replies to connections initiated by the builder.
+        oifname "br-cp-bk-patch" iifname != "br-cp-bk-patch" ct state { established, related } ct direction reply return
+
+        # Block unsolicited routed ingress from every other interface.
+        oifname "br-cp-bk-patch" iifname != "br-cp-bk-patch" counter drop
+    }
+}

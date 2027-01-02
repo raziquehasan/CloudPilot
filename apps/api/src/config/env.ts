@@ -436,6 +436,7 @@ const envSchema = z.object({
   RUNTIME_TRUSTED_LOCAL_ONLY: booleanEnv(true),
 
   BUILD_TRUSTED_REPOSITORIES: csvEnv([]),
+  PUBLIC_GIT_TRUSTED_EXECUTION_ENABLED: booleanEnv(false),
 
   // Operator-configured isolated execution host, mirrored
   // from the worker so recovery eligibility accepts the

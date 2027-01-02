@@ -238,6 +238,9 @@ export function redisObservations(info) {
   }
   if (values.memory_used_bytes === undefined || values.connected_clients === undefined ||
       values.commands_processed_total === undefined || values.uptime_seconds === undefined) throw Error("Missing Redis statistics");
+  // Redis reports maxmemory=0 when no limit is configured; that is "unlimited",
+  // not a zero-byte limit, so the gauge stays absent rather than reading 0.
+  if (values.max_memory_bytes === 0) delete values.max_memory_bytes;
   return [{ values }];
 }
 

@@ -17,6 +17,7 @@
 export const buildFailureCodes = Object.freeze([
   "BUILDER_UNAVAILABLE",
   "BUILD_CONTEXT_INVALID",
+  "BUILD_CONTEXT_FILE_EXCLUDED",
   "DOCKERFILE_NOT_FOUND",
   "DOCKERFILE_INVALID",
   "BUILD_POLICY_VIOLATION",
@@ -30,6 +31,7 @@ export const buildFailureCodes = Object.freeze([
   "IMAGE_ARTIFACT_UNAVAILABLE",
   "IMAGE_VERIFICATION_FAILED",
   "BUILD_LEASE_LOST",
+  "AUTHORIZATION_STALE",
   "UNEXPECTED_BUILD_FAILURE",
 ] as const);
 
@@ -115,11 +117,17 @@ export function isRetryableBuildFailure(
 export class BuildError extends Error {
   readonly code: BuildFailureCode;
   readonly retryable: boolean;
+  /**
+   * Upstream-suggested delay before the next attempt,
+   * in milliseconds. Present only for failures that
+   * carry explicit rate-limit/reset guidance.
+   */
+  readonly retryAfterMs: number | null;
 
   constructor(
     code: BuildFailureCode,
     message?: string,
-    options?: ErrorOptions,
+    options?: ErrorOptions & { retryAfterMs?: number },
   ) {
     const normalizedCode =
       normalizeBuildFailureCode(code);
@@ -133,6 +141,7 @@ export class BuildError extends Error {
     this.code = normalizedCode;
     this.retryable =
       isRetryableBuildFailure(normalizedCode);
+    this.retryAfterMs = options?.retryAfterMs ?? null;
 
     Error.captureStackTrace?.(this, BuildError);
   }
@@ -205,6 +214,9 @@ const failureMessages: Readonly<
   BUILD_CONTEXT_INVALID:
     "The build context is invalid or exceeds policy limits.",
 
+  BUILD_CONTEXT_FILE_EXCLUDED:
+    "The Dockerfile copies files that CloudPilot excludes from build contexts for security, such as credential files (.npmrc, .env). Remove those COPY/ADD instructions or keep secrets outside the repository.",
+
   DOCKERFILE_NOT_FOUND:
     "No Dockerfile was found for this deployment.",
 
@@ -243,6 +255,9 @@ const failureMessages: Readonly<
 
   BUILD_LEASE_LOST:
     "Build execution ownership was lost.",
+
+  AUTHORIZATION_STALE:
+    "Source authorization could not be verified and will be retried.",
 
   UNEXPECTED_BUILD_FAILURE:
     "The build failed unexpectedly.",

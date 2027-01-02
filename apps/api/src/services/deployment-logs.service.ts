@@ -815,6 +815,24 @@ export async function getLogHistory(
   scope: LogScope,
   params: LogHistoryParams,
 ): Promise<LogHistoryResponse> {
+  const { history } = await readLogHistory(scope, params);
+  return history;
+}
+
+// Replay needs the allocator from the same snapshot as the retained rows.
+// The REST contract exposes retained bounds only.
+export async function getLogReplaySnapshot(
+  scope: LogScope,
+  after: bigint,
+  limit: number,
+) {
+  return readLogHistory(scope, { after: after.toString(10), limit });
+}
+
+async function readLogHistory(
+  scope: LogScope,
+  params: LogHistoryParams,
+): Promise<{ history: LogHistoryResponse; allocatedSequence: bigint }> {
   const safeScope =
     validateScope(scope);
 
@@ -983,7 +1001,7 @@ export async function getLogHistory(
         }
       }
 
-      return {
+      const history: LogHistoryResponse = {
         items: items.map(toDto),
 
         nextCursor,
@@ -1002,6 +1020,8 @@ export async function getLogHistory(
 
         retentionTruncated,
       };
+
+      return { history, allocatedSequence: bounds.allocated };
     },
     {
       isolationLevel: "RepeatableRead",

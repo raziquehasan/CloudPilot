@@ -70,8 +70,62 @@ class TestWatchdogSafety(unittest.TestCase):
         self.assertNotIn("docker.service", self.body)
         self.assertNotIn("application", self.body.lower().split("restart")[0])
 
+    def test_uses_systemd_failure_state_and_never_restarts(self):
+        for condition in ("ActiveState=failed", "MainPID=0", "ControlPID=0", "Job="):
+            self.assertIn(f"grep -qx '{condition}'", self.body)
+        self.assertIn('failed_and_idle || exit 0', self.body)
+        self.assertIn('systemctl --job-mode=fail start "$unit"', self.body)
+        self.assertNotRegex(self.body, r"systemctl\s+restart")
+
     def test_structured_logging(self):
         self.assertIn("cloudpilot-buildkit-watchdog", self.body)
+
+    def test_failed_idle_daemon_is_started_once_and_live_builds_are_left_running(self):
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash unavailable")
+        harness = r'''
+set -euo pipefail
+script=$1
+fixture=$2
+mkdir -p "$fixture/state"
+cat > "$fixture/settings" <<EOF
+BUILDKIT_STATE_DIR="$fixture/state"
+BUILDKIT_SOCKET="$fixture/missing-socket"
+WATCHDOG_ACTIVITY_WINDOW_SECONDS=120
+WATCHDOG_RESTART_COOLDOWN_SECONDS=300
+WATCHDOG_MAX_RESTARTS_PER_HOUR=3
+EOF
+systemctl() {
+    if [[ $1 != show ]]; then
+        [[ $* == '--job-mode=fail start cloudpilot-buildkit-patched.service' ]]
+        printf '%s\n' "$mode" >> "$fixture/actions"
+        return
+    fi
+    case $mode in
+        active) printf 'MainPID=47\nControlPID=0\nActiveState=active\nJob=\n' ;;
+        transition) printf 'MainPID=0\nControlPID=0\nActiveState=failed\nJob=62\n' ;;
+        *) printf 'MainPID=0\nControlPID=0\nActiveState=failed\nJob=\n' ;;
+    esac
+}
+pgrep() { [[ $mode == workers ]]; }
+logger() { :; }
+for mode in active transition workers failed failed; do
+    (source "$script" "$fixture/settings")
+done
+[[ $(cat "$fixture/actions") == failed ]]
+'''
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as fixture:
+            script = Path(os.path.relpath(HERE / "bin/cloudpilot-buildkit-health.sh")).as_posix()
+            fixture_path = Path(fixture).relative_to(Path.cwd()).as_posix()
+            result = subprocess.run([bash, "-c", harness, "watchdog-test", script, fixture_path],
+                                    capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class TestSystemdUnits(unittest.TestCase):
@@ -87,6 +141,32 @@ class TestSystemdUnits(unittest.TestCase):
         )
         self.assertIn("After=cloudpilot-buildkit-patched.service", body)
         self.assertIn("-S /run/cloudpilot-buildkit-patched/buildkitd.sock", body)
+
+    def test_backend_socket_readiness_fails_when_socket_never_appears(self):
+        import shlex
+        import shutil
+        import subprocess
+        import tempfile
+
+        shell = shutil.which("sh")
+        if not shell:
+            self.skipTest("POSIX shell unavailable")
+        dropin = read(
+            "systemd/cloudpilot-execution-backend-sealed.service.d/"
+            "10-socket-readiness.conf"
+        )
+        command, = (line.removeprefix("ExecStartPre=") for line in dropin.splitlines()
+                    if line.startswith("ExecStartPre="))
+        executable, option, script = shlex.split(command)
+        self.assertEqual((executable, option), ("/bin/sh", "-c"))
+        script = script.replace("/run/cloudpilot-buildkit-patched/buildkitd.sock", "missing.sock")
+        script = 'sleep() { printf "%s\\n" "$1" >> waits; }\n' + script
+        with tempfile.TemporaryDirectory() as temp:
+            result = subprocess.run([shell, "-c", script], cwd=temp, capture_output=True,
+                                    text=True, timeout=10)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("buildkit socket not ready", result.stderr)
+            self.assertEqual((Path(temp) / "waits").read_text().splitlines(), ["1"] * 90)
 
     def test_docker_boot_generation_hook_observes_exact_shutdown_cohort(self):
         body = read("systemd/docker.service.d/20-cloudpilot-generation.conf")
@@ -105,6 +185,21 @@ class TestSystemdUnits(unittest.TestCase):
     def test_watchdog_timer_periodic(self):
         body = read("systemd/cloudpilot-buildkit-health.timer")
         self.assertIn("OnUnitActiveSec", body)
+
+
+class TestBackendHandoffRunbooks(unittest.TestCase):
+    def test_backend_handoff_has_no_direct_docker_lifecycle_fallback(self):
+        commands = re.compile(
+            r"\bdocker(?:\s+--host\s+\S+)?\s+(?:container\s+)?"
+            r"(?:create|run|start|restart|stop|kill|rm|rename|update)\b"
+        )
+        for name in ("phase6-registry-recovery-runbook.md", "production-submission-containment.md"):
+            with self.subTest(runbook=name):
+                text = (HERE.parents[1] / "docs" / name).read_text(encoding="utf-8")
+                shell_blocks = re.findall(r"^```(?:bash|sh|shell)\s*\n(.*?)^```", text, re.M | re.S)
+                self.assertTrue(shell_blocks)
+                for block in shell_blocks:
+                    self.assertNotRegex(block, commands)
 
 
 class TestDockerGenerationRecorder(unittest.TestCase):

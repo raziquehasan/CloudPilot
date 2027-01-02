@@ -102,6 +102,10 @@ Isolated: Prometheus 0.58% CPU, 29.93 MiB / 512 MiB, head series 812→872 after
 - Docker access relies on the host process's existing Docker Desktop named-pipe permission; on a different host/trust boundary, private connectivity and transport protection must be re-verified.
 - Activation is process-local and does not survive a collector restart unless the environment is persisted (a separately approved change).
 
+## 10a. Production follow-up (two-EC2 repair)
+
+On the production two-EC2 topology the collector configuration makes `containers` optional: omitting it disables the Docker listener entirely so PostgreSQL (`127.0.0.1:9471`) and Redis (`127.0.0.1:9472`) collectors start independently, while `"auto"` and explicit static inventories keep the Docker listener on `9470`. The control-plane service is installed persistently by `infrastructure/infra-metrics-control/install.sh` (dedicated unprivileged account, no Docker access). Prometheus configuration is managed through `infrastructure/monitoring/prometheus-config.py` and `docker-compose.persistent.yml`. See `docs/production-infrastructure-monitoring.md` for the operator runbook and `infrastructure/infra-metrics-control/README.md` for the service contract.
+
 ## 11. Primary activation procedure (requires explicit approval)
 1. Create a private 32-byte base64url scrape token file and a private JSON config (`containers` inventory, `postgres`, `redis`) outside the repository; ACL-restrict both.
 2. Create the least-privilege PostgreSQL role (`CONNECT` only) and the Redis ACL user (`+info` only) using separately approved statements.

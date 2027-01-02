@@ -68,6 +68,12 @@ docker compose -f $base -f $app -f $infra up -d --wait --wait-timeout 90 prometh
 
 Rollback removes only the infrastructure overlay: `docker compose -f $base -f $app up -d --force-recreate --wait prometheus` (retains the application overlay and the TSDB volume). Do not use `down --volumes` on the primary project. See the [Phase 5.9.3 infrastructure metrics report](../../docs/phase-5.9.3-infrastructure-metrics.md) for the security model, metric inventory, PromQL and activation/rollback procedure. Primary activation requires explicit approval.
 
+## Persistent configuration lifecycle
+
+`docker-compose.persistent.yml` serves the entire Prometheus configuration from an operator-managed directory (default `/etc/cloudpilot/monitoring/prometheus`, override with `CLOUDPILOT_MONITORING_CONFIG_DIR`) instead of the immutable release checkout. The directory must contain `prometheus.yml` plus `optional/application-targets.yml` and `optional/infrastructure-targets.yml` (copy them from `prometheus/`). It requires Docker Compose >= 2.24.4 (`!override`) and must be passed **last** on the compose command line; the named `prometheus_data` TSDB volume is re-declared and is never recreated.
+
+`prometheus-config.py` manages that directory: `validate` checks a candidate with `promtool` inside the pinned image using stub credentials; `deploy` validates, snapshots the current directory to `--backup-dir`, installs the candidate atomically (content-level replacement — the bind-mounted directory inode is preserved), reloads Prometheus with SIGHUP and verifies the loaded runtime jobs match the intended set, restoring the snapshot on any failure; `rollback` restores the snapshot the same way; `verify` compares running jobs to the directory. The TSDB volume and all historical samples are preserved across every operation. See `docs/production-infrastructure-monitoring.md` for the production activation runbook.
+
 ## Grafana operator dashboards
 
 Phase 5.9.4 provides a separate Grafana overlay and seven provisioned dashboards. Grafana is a local operator service on `http://127.0.0.1:3001`, and it queries Prometheus over the monitoring bridge. The dashboard JSON in `grafana/dashboards` is authoritative. Edit those files to update panels.

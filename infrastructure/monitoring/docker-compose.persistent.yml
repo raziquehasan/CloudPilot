@@ -1,0 +1,14 @@
+# Production overlay: serve the entire Prometheus configuration from the
+# persistent operator-managed directory instead of the immutable release
+# checkout. The directory must contain prometheus.yml plus optional/
+# scrape-config files (see infrastructure/monitoring/README.md).
+#
+# Requires Docker Compose >= 2.24.4 for the !override tag, and this file must
+# be passed LAST on the docker compose command line so it replaces the file
+# bind mounts contributed by the base and target overlays. The named TSDB
+# volume is re-declared explicitly and is never recreated.
+services:
+  prometheus:
+    volumes: !override
+      - ${CLOUDPILOT_MONITORING_CONFIG_DIR:-/etc/cloudpilot/monitoring/prometheus}:/etc/prometheus:ro
+      - prometheus_data:/prometheus

@@ -18,7 +18,8 @@ APP_PASSWORD = "fixture-app-only"
 WORKSPACE = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"
 PROJECT = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb"
 DEPLOYMENT = "cccccccc-cccc-4ccc-accc-cccccccccccc"
-REDIS_USERS = ("fixture_operator", "cloudpilot-api", "cloudpilot-worker", "fixture_observer", "fixture_persona")
+REDIS_USERS = ("fixture_operator", "cloudpilot-api", "cloudpilot-worker",
+               "fixture_observer", "fixture_persona", "fixture_metrics")
 
 
 @unittest.skipUnless(FIXTURE, "disposable services required")
@@ -176,15 +177,45 @@ class SubmissionRedis(unittest.TestCase):
 
         self.assertEqual(call("ACL", "SETUSER", "default", "reset"), "OK")
         config = {"observer": "fixture_observer", "persona": "fixture_persona",
+                  "metrics": "fixture_metrics",
                   "queue_prefix": "fixture-submission", "log_prefix": "fixture-submission-logs"}
+
+        def verify_metrics():
+            for section in ("server", "clients", "memory", "stats"):
+                self.assertEqual(self.call(administrator, "ACL", "DRYRUN",
+                                           "fixture_metrics", "INFO", section), "OK")
+            for command in (("INFO",), ("GET", "fixture-submission:deployment:wait"),
+                            ("SET", "fixture-submission:deployment:wait", "probe"),
+                            ("EVAL", "return 1", "0"), ("FLUSHALL",),
+                            ("CONFIG", "GET", "maxmemory"), ("ACL", "LIST")):
+                self.assertNotEqual(self.call(administrator, "ACL", "DRYRUN",
+                                              "fixture_metrics", *command), "OK")
+            self.assertFalse(self.call("fixture_metrics", "GET",
+                                       "fixture-submission:deployment:wait"))
+            self.assertFalse(self.call("fixture_metrics", "PING"))
+
+        def verify_log_topics():
+            pattern = f"{config['log_prefix']}:deployment:*"
+            channel = f"{config['log_prefix']}:deployment:fixture"
+            self.assertEqual(call("ACL", "DRYRUN", "cloudpilot-api", "PSUBSCRIBE", pattern), "OK")
+            self.assertEqual(call("ACL", "DRYRUN", "cloudpilot-worker", "PUBLISH", channel, "fixture"), "OK")
+            self.assertNotEqual(call("ACL", "DRYRUN", "cloudpilot-api", "PSUBSCRIBE", "other:deployment:*"), "OK")
+            self.assertNotEqual(call("ACL", "DRYRUN", "cloudpilot-worker", "PSUBSCRIBE", pattern), "OK")
+            self.assertNotEqual(call("ACL", "DRYRUN", "fixture_observer", "PSUBSCRIBE", pattern), "OK")
+            self.assertNotEqual(call("ACL", "DRYRUN", "fixture_persona", "PSUBSCRIBE", pattern), "OK")
+
         with tempfile.TemporaryDirectory() as scratch:
             receipt = Path(scratch) / "state.sha256"
             with patch.dict(tool["ACL"], secret=lambda path: path.read_text().strip()):
                 tool["apply"](call, config, administrator, "open", receipt)
+                verify_log_topics()
+                verify_metrics()
                 self.queue("drain")
                 tool["apply"](call, config, administrator, "sealed", receipt)
                 self.assertEqual(call("ACL", "LOAD"), "OK")
                 tool["verify"](call, config, administrator, "sealed", receipt)
+                verify_log_topics()
+                verify_metrics()
                 self.queue("sealed")
                 self.assertEqual(self.call("fixture_observer", "LLEN", "fixture-submission:deployment:wait"), 0)
                 persona_acl = tool["ACL"]["verify_acl"]

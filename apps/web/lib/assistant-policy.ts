@@ -36,6 +36,18 @@ export function redactAssistantText(input: string) {
     .replace(/(\b[\w.-]*(?:password|passwd|secret|token|api[_-]?key|credential|authorization)[\w.-]*\s*["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)/gi, "$1[redacted]");
 }
 
+const ASSISTANT_INTENTS = new Set([
+  "overview", "projects", "deployments", "deployment", "build", "runtime",
+  "logs", "monitoring", "networking", "configuration", "recovery",
+  "alerts", "github", "infrastructure",
+]);
+
+const DEPLOYMENT_STATUSES = new Set([
+  "QUEUED", "PENDING", "PREPARING", "SOURCE_PREPARED", "CLONING", "BUILDING",
+  "BUILD_SUCCEEDED", "DEPLOYING", "HEALTH_CHECKING", "RUNNING", "SUCCEEDED",
+  "FAILED", "CANCELLING", "CANCELLED", "STOPPED", "ROLLED_BACK",
+]);
+
 export function assistantTurn(body: Record<string, unknown>, workspaceId: string) {
   if (!Array.isArray(body.messages) || !body.messages.length || body.resume !== undefined) return null;
   if (typeof body.threadId !== "string" || !remoteId.test(body.threadId)) return null;
@@ -50,11 +62,24 @@ export function assistantTurn(body: Record<string, unknown>, workspaceId: string
       messages.reduce((total, item) => total + (item?.content.length ?? 0), 0) > 24_000) return null;
   const context = body.context;
   if (context !== undefined && (!context || typeof context !== "object" || Array.isArray(context))) return null;
-  const { workspaceId: expected, projectId, deploymentId, includeInfrastructure } =
-    (context ?? {}) as Record<string, unknown>;
+  const {
+    workspaceId: expected, projectId, deploymentId, includeInfrastructure,
+    intent, deploymentStatus, deploymentsPage,
+  } = (context ?? {}) as Record<string, unknown>;
   if (expected !== undefined && expected !== workspaceId) return null;
   if (projectId !== undefined && (typeof projectId !== "string" || !workspaceIdPattern.test(projectId))) return null;
   if (deploymentId !== undefined && (!projectId || typeof deploymentId !== "string" || !workspaceIdPattern.test(deploymentId))) return null;
   if (includeInfrastructure !== undefined && typeof includeInfrastructure !== "boolean") return null;
-  return { messages, threadId: body.threadId, projectId, deploymentId, includeInfrastructure };
+  if (intent !== undefined && (typeof intent !== "string" || !ASSISTANT_INTENTS.has(intent))) return null;
+  if (deploymentStatus !== undefined &&
+      (typeof deploymentStatus !== "string" || !DEPLOYMENT_STATUSES.has(deploymentStatus))) return null;
+  if (deploymentsPage !== undefined &&
+      (typeof deploymentsPage !== "number" || !Number.isInteger(deploymentsPage) ||
+       deploymentsPage < 1 || deploymentsPage > 20)) return null;
+  return {
+    messages, threadId: body.threadId, projectId, deploymentId, includeInfrastructure,
+    intent: intent as string | undefined,
+    deploymentStatus: deploymentStatus as string | undefined,
+    deploymentsPage: deploymentsPage as number | undefined,
+  };
 }

@@ -45,7 +45,7 @@ import {
 
 import {
   getEntriesInRange,
-  getLogHistory,
+  getLogReplaySnapshot,
   type LogScope,
 } from "../services/deployment-logs.service.js";
 
@@ -116,6 +116,8 @@ interface Subscription {
   scope: LogScope;
 
   lastSent: bigint;
+
+  needsInitialBatch: boolean;
 
   dirty: boolean;
 
@@ -1224,6 +1226,7 @@ export class LogGateway {
       },
 
       lastSent: cursor,
+      needsInitialBatch: true,
 
       dirty: true,
 
@@ -1285,7 +1288,6 @@ export class LogGateway {
       data,
       key,
       subscription,
-      true,
     );
 
     const active =
@@ -1423,7 +1425,6 @@ export class LogGateway {
     key: string,
     subscription: Subscription,
     entries: DeploymentLogEntryDto[],
-    gapDetected: boolean,
   ): Promise<boolean> {
     if (
       !this.isSubscriptionActive(
@@ -1487,6 +1488,8 @@ export class LogGateway {
 
     let cursor =
       subscription.lastSent;
+
+    let gapDetected = false;
 
     for (const entry of entries) {
       const sequence =
@@ -1559,6 +1562,7 @@ export class LogGateway {
     // last successfully received cursor.
 
     subscription.lastSent = cursor;
+    subscription.needsInitialBatch = false;
 
     return true;
   }
@@ -1572,7 +1576,6 @@ export class LogGateway {
     data: SocketData,
     key: string,
     subscription: Subscription,
-    initial = false,
   ): Promise<void> {
     const startedAt =
       performance.now();
@@ -1612,14 +1615,10 @@ export class LogGateway {
       return;
     }
 
-    const history = await getLogHistory(
+    const { history, allocatedSequence } = await getLogReplaySnapshot(
       scope,
-      {
-        after:
-          subscription.lastSent.toString(10),
-
-        limit: MAX_HISTORY_REPLAY,
-      },
+      subscription.lastSent,
+      MAX_HISTORY_REPLAY,
     );
 
     if (
@@ -1649,10 +1648,9 @@ export class LogGateway {
       );
     }
 
-    if (
-      newest !== null &&
-      subscription.lastSent > newest
-    ) {
+    // Retention can remove even the newest row without rewinding the
+    // allocator. A previously delivered cursor remains valid in that case.
+    if (subscription.lastSent > allocatedSequence) {
       this.emitResync(
         socket,
         subscription,
@@ -1668,30 +1666,9 @@ export class LogGateway {
       return;
     }
 
-    // When every retained row has been deleted,
-    // there is no retained cursor to advance to.
-
-    if (newest === null) {
-      if (
-        initial ||
-        history.retentionTruncated
-      ) {
-        await this.deliverBatch(
-          socket,
-          data,
-          key,
-          subscription,
-          [],
-          history.retentionTruncated,
-        );
-      }
-
-      return;
-    }
-
     if (
       history.items.length > 0 ||
-      initial
+      subscription.needsInitialBatch
     ) {
       const delivered =
         await this.deliverBatch(
@@ -1700,7 +1677,6 @@ export class LogGateway {
           key,
           subscription,
           history.items,
-          history.retentionTruncated,
         );
 
       if (!delivered) {
@@ -1708,6 +1684,10 @@ export class LogGateway {
 
         return;
       }
+    }
+
+    if (newest === null) {
+      return;
     }
 
     // Capture a fixed upper bound for this replay.
@@ -1822,7 +1802,7 @@ export class LogGateway {
           newest,
         );
 
-        subscription.dirty = true;
+        this.removeSubscription(data, key);
 
         return;
       }
@@ -1834,7 +1814,6 @@ export class LogGateway {
           key,
           subscription,
           entries,
-          false,
         );
 
       if (!delivered) {

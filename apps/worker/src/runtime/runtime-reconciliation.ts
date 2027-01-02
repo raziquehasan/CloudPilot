@@ -29,7 +29,7 @@ type RuntimeFinding = Actionable | { kind: "matched" } | { kind: "unavailable" }
 type Inspector = Pick<RuntimeExecutor, "probe" | "inspectBootEvidence"> & Required<Pick<RuntimeExecutor, "inspectOwnedContainer">>;
 
 export interface ReconciliationStore {
-  load(limit: number): Promise<RuntimeCandidate[]>;
+  load(limit: number, after: string | null): Promise<RuntimeCandidate[]>;
   settle(candidate: RuntimeCandidate, finding: Actionable, signal: AbortSignal): Promise<boolean>;
 }
 
@@ -104,35 +104,47 @@ export async function reconcileRuntimeState(options: {
     return { complete: false, counts: { ...counts, unavailable: 1 }, scanned: 0, overflow: false };
   }
   if (signal.aborted) return { complete: false, counts, scanned: 0, overflow: false };
-  const candidates = await store.load(limit + 1);
-  // Do not present a partial inventory as authoritative or starve later rows.
-  if (candidates.length > limit) return { complete: false, counts, scanned: 0, overflow: true };
-  const scoped = options.bindHost === undefined
-    ? candidates
-    : candidates.filter((candidate) =>
-        typeof candidate.hostBindingAddress !== "string" ||
-        candidate.hostBindingAddress.length === 0 ||
-        candidate.hostBindingAddress === options.bindHost);
-  let next = 0;
+  let after: string | null = null;
+  let overflow = false;
   let scanned = 0;
-  await Promise.all(Array.from({ length: Math.min(options.concurrency, scoped.length) }, async () => {
-    while (!signal.aborted && next < scoped.length) {
-      const candidate = scoped[next++]!;
-      scanned++;
-      try {
-        const finding = await observe(candidate, executor, signal, options.bootRecovery === true, options.dispatchAllowed === true);
-        if (signal.aborted) return;
-        if (finding.kind === "matched" || finding.kind === "unavailable") {
-          counts[finding.kind]++;
-        } else if (await store.settle(candidate, finding, signal)) {
-          counts[finding.kind]++;
-        } else {
-          counts.stale++;
+  while (!signal.aborted) {
+    const candidates = await store.load(limit + 1, after);
+    overflow = candidates.length > limit;
+    if (overflow && !options.bootRecovery) return { complete: false, counts, scanned, overflow };
+
+    // The extra row only indicates another page. Every admitted row in this
+    // page must be processed before its last ID can advance the scan.
+    const page = overflow ? candidates.slice(0, limit) : candidates;
+    const scoped = options.bindHost === undefined
+      ? page
+      : page.filter((candidate) =>
+          typeof candidate.hostBindingAddress !== "string" ||
+          candidate.hostBindingAddress.length === 0 ||
+          candidate.hostBindingAddress === options.bindHost);
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(options.concurrency, scoped.length) }, async () => {
+      while (!signal.aborted && next < scoped.length) {
+        const candidate = scoped[next++]!;
+        scanned++;
+        try {
+          const finding = await observe(candidate, executor, signal, options.bootRecovery === true, options.dispatchAllowed === true);
+          if (signal.aborted) return;
+          if (finding.kind === "matched" || finding.kind === "unavailable") {
+            counts[finding.kind]++;
+          } else if (await store.settle(candidate, finding, signal)) {
+            counts[finding.kind]++;
+          } else {
+            counts.stale++;
+          }
+        } catch {
+          if (!signal.aborted) counts.unavailable++;
         }
-      } catch {
-        if (!signal.aborted) counts.unavailable++;
       }
-    }
-  }));
-  return { complete: !signal.aborted && counts.unavailable === 0, counts, scanned, overflow: false };
+    }));
+    if (signal.aborted || !overflow) break;
+    const nextPage = page.at(-1)?.id;
+    if (!nextPage || (after !== null && nextPage <= after)) break;
+    after = nextPage;
+  }
+  return { complete: !signal.aborted && !overflow && counts.unavailable === 0, counts, scanned, overflow };
 }

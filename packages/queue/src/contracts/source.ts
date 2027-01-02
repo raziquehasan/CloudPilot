@@ -169,17 +169,23 @@ export function isRetryableSourceFailure(
 export class SourcePreparationError extends Error {
   readonly code: SourceFailureCode;
   readonly retryable: boolean;
+  /**
+   * Upstream-suggested delay before the next attempt,
+   * in milliseconds. Undefined when no guidance exists.
+   */
+  readonly retryAfterMs: number | undefined;
 
   constructor(
     code: SourceFailureCode,
     message?: string,
-    options?: ErrorOptions,
+    options?: ErrorOptions & { retryAfterMs?: number | undefined },
   ) {
     super(message ?? code, options);
 
     this.name = "SourcePreparationError";
     this.code = code;
     this.retryable = isRetryableSourceFailure(code);
+    this.retryAfterMs = options?.retryAfterMs;
 
     Error.captureStackTrace?.(
       this,

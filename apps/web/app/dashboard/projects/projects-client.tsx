@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   FolderKanban, Plus, Search, LayoutGrid, List, MoreHorizontal, Pencil, Trash2,
   GitBranch, RefreshCw, LoaderCircle, LockKeyhole, Globe2, CircleCheck,
@@ -12,6 +12,8 @@ import { apiFetch, API_BASE } from "@/lib/api";
 import { useDashboard } from "@/components/dashboard/dashboard-provider";
 import { GitHubIcon } from "@/components/shared/github-icon";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { PublicRepositoryImport } from "./public-repository-import";
 
 type Project = {
   id: string; name: string; description: string | null; slug: string; updatedAt: string;
@@ -24,7 +26,7 @@ type GitHubRepository = { id: number; name: string; fullName: string; private: b
 type Branch = { name: string; protected: boolean; commitSha: string };
 
 export default function ProjectsPage() {
-  const { activeWorkspace } = useDashboard();
+  const { activeWorkspace, switchingWorkspace, workspaceVersion } = useDashboard();
   const [projects, setProjects] = useState<Project[]>([]);
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState("updated");
@@ -32,6 +34,9 @@ export default function ProjectsPage() {
   const [projectDialogOpen, setProjectDialogOpen] = useState(false);
   const [manageDialogOpen, setManageDialogOpen] = useState(false);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
+  const [importSource, setImportSource] = useState("provider");
+  const [publicImportPending, setPublicImportPending] = useState(false);
+  const providerImportPending = useRef(false);
   const [editing, setEditing] = useState<Project | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -175,6 +180,7 @@ export default function ProjectsPage() {
   }
 
   async function openImporter() {
+    setImportSource("provider");
     setImportDialogOpen(true);
     setImportError("");
     setRepositorySearch("");
@@ -208,12 +214,17 @@ export default function ProjectsPage() {
   }
 
   async function importRepository() {
-    if (!selectedRepository || (!selectedRepository.canReconnect && (!selectedBranch || !projectName.trim()))) return;
+    const workspaceId = activeWorkspace?.id;
+    const version = workspaceId ? workspaceVersion(workspaceId) : undefined;
+    if (!workspaceId || version === undefined || providerImportPending.current || !selectedRepository ||
+      (!selectedRepository.canReconnect && (!selectedBranch || !projectName.trim()))) return;
+    providerImportPending.current = true;
     setImportLoading(true);
     setImportError("");
     try {
       if (selectedRepository.canReconnect) {
         await apiFetch(`/github/installations/${encodeURIComponent(installationId)}/repositories/${selectedRepository.id}/reconnect`, { method: "POST" });
+        if (workspaceVersion(workspaceId) !== version) return;
         setImportDialogOpen(false);
         setNotice(`${selectedRepository.fullName} reconnected.`);
         await loadProjects();
@@ -222,11 +233,16 @@ export default function ProjectsPage() {
       await apiFetch(`/github/installations/${encodeURIComponent(installationId)}/repositories/${selectedRepository.id}/import`, {
         method: "POST", body: JSON.stringify({ projectName: projectName.trim(), branch: selectedBranch }),
       });
+      if (workspaceVersion(workspaceId) !== version) return;
       setImportDialogOpen(false);
       setNotice(`${selectedRepository.fullName} imported as ${projectName.trim()}.`);
       await loadProjects();
-    } catch (cause) { setImportError(cause instanceof Error ? cause.message : "Could not import this repository."); }
-    finally { setImportLoading(false); }
+    } catch (cause) {
+      if (workspaceVersion(workspaceId) === version) setImportError(cause instanceof Error ? cause.message : "Could not import this repository.");
+    } finally {
+      providerImportPending.current = false;
+      setImportLoading(false);
+    }
   }
 
   function beginAuthorization() { window.open(`${API_BASE}/github/installations/start`, "_self"); }
@@ -279,7 +295,23 @@ export default function ProjectsPage() {
         <div className="flex flex-wrap gap-2"><button onClick={() => void refreshConnections()} className="inline-flex h-9 items-center gap-2 rounded-md border px-3 text-xs"><RefreshCw className="size-3.5" />Refresh status</button><button onClick={beginAuthorization} className="inline-flex h-9 items-center gap-2 rounded-md border px-3 text-xs"><Cable className="size-3.5" />Connect existing installation</button><button onClick={installGitHubApp} className="inline-flex h-9 items-center gap-2 rounded-md bg-zinc-950 px-3 text-xs text-white dark:bg-white dark:text-zinc-950"><ArrowUpRight className="size-3.5" />Install a new App</button></div>
       </DialogContent></Dialog>
 
-      <Dialog open={importDialogOpen} onOpenChange={setImportDialogOpen}><DialogContent className="flex max-h-[calc(100dvh-1rem)] w-[calc(100vw-1rem)] max-w-[760px] flex-col gap-0 overflow-hidden p-0 sm:max-w-[760px]"><DialogHeader className="shrink-0 border-b p-4 pr-12 sm:p-5"><DialogTitle className="flex items-center gap-2"><GitHubIcon className="size-5" />Import a GitHub repository</DialogTitle><DialogDescription>Repositories are fetched from GitHub using the selected, verified App installation.</DialogDescription></DialogHeader><div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4 sm:p-5">
+      <Dialog open={importDialogOpen} onOpenChange={(next) => {
+        if (!providerImportPending.current && !publicImportPending) setImportDialogOpen(next);
+      }}>
+        <DialogContent className="flex max-h-[calc(100dvh-1rem)] w-[calc(100vw-1rem)] max-w-[760px] flex-col gap-0 overflow-hidden p-0 sm:max-w-[760px]">
+          <DialogHeader className="shrink-0 border-b p-4 pr-12 sm:p-5">
+            <DialogTitle className="flex items-center gap-2"><GitHubIcon className="size-5" />Import a GitHub repository</DialogTitle>
+            <DialogDescription>Choose a repository to import into {activeWorkspace?.name ?? "your workspace"}.</DialogDescription>
+          </DialogHeader>
+          <Tabs value={importSource} onValueChange={setImportSource} className="min-h-0 flex-1 gap-0">
+            <div className="shrink-0 border-b px-4 py-3 sm:px-5">
+              <TabsList aria-label="Repository source" className="grid w-full grid-cols-2 sm:w-fit">
+                <TabsTrigger value="provider" disabled={importLoading || publicImportPending}><GitHubIcon />Git Provider</TabsTrigger>
+                <TabsTrigger value="public" disabled={importLoading || publicImportPending}><Globe2 />Public Git Repository</TabsTrigger>
+              </TabsList>
+            </div>
+            <TabsContent value="provider" forceMount className="flex min-h-0 flex-col data-[state=inactive]:hidden">
+              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4 sm:p-5">
         {connectionLoading ? <div className="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground"><LoaderCircle className="size-4 animate-spin" />Loading GitHub connection status…</div>
           : connectionError ? <div className="space-y-3 rounded-xl border border-red-200 bg-red-50 p-5 text-center text-sm text-red-800"><p>{connectionError}</p><button onClick={() => void openImporter()} className="h-9 rounded-md border border-red-300 px-3 text-xs">Retry</button></div>
             : !usableInstallations.length ? <div className="rounded-xl border border-dashed p-8 text-center"><GitHubIcon className="mx-auto size-8 text-muted-foreground" /><p className="mt-3 text-sm font-medium">{installations.length ? "Authorize the existing installation" : "No connected GitHub installation"}</p><p className="mx-auto mt-1 max-w-sm text-xs text-muted-foreground">{installations.length ? "Connect with the GitHub identity that has access to this installation. The App will not be reinstalled." : "Connect an App already installed for your GitHub account, or install a new App."}</p><div className="mt-4 flex flex-wrap justify-center gap-2"><button onClick={beginAuthorization} className="h-9 rounded-md bg-zinc-950 px-3 text-xs text-white dark:bg-white dark:text-zinc-950">Connect GitHub App</button><button onClick={installGitHubApp} className="h-9 rounded-md border px-3 text-xs">Install a new App</button></div></div>
@@ -290,8 +322,24 @@ export default function ProjectsPage() {
                 {selectedRepository && !selectedRepository.canReconnect && <div className="grid gap-3 border-t pt-4 sm:grid-cols-2"><label className="text-xs font-medium">Project name<input aria-label="Project name" value={projectName} maxLength={80} onChange={(event) => setProjectName(event.target.value)} className="mt-1.5 h-10 w-full rounded-md border bg-background px-3 text-sm" /></label><label className="text-xs font-medium">Branch{branchLoading ? <span className="mt-1.5 flex h-10 items-center gap-2 rounded-md border px-3 font-normal text-muted-foreground"><LoaderCircle className="size-3 animate-spin" />Loading branches…</span> : <select aria-label="Branch" value={selectedBranch} onChange={(event) => setSelectedBranch(event.target.value)} className="mt-1.5 h-10 w-full rounded-md border bg-background px-3 text-sm">{branches.map((branch) => <option key={branch.name} value={branch.name}>{branch.name}{branch.protected ? " · protected" : ""}</option>)}</select>}</label></div>}
               </div>}
         {importError && <p role="alert" className="rounded-md border border-red-200 bg-red-50 p-3 text-xs text-red-800">{importError}</p>}
-        </div><DialogFooter className="!mx-0 !mb-0 sticky bottom-0 z-10 shrink-0 flex-col-reverse gap-2 border-t bg-background/95 px-4 py-3 backdrop-blur sm:flex-row sm:px-5"><button type="button" onClick={() => setImportDialogOpen(false)} className="h-9 rounded-md border px-4 text-xs">Cancel</button>{usableInstallations.length > 0 && <button type="button" disabled={!selectedRepository || importLoading || (!selectedRepository.canReconnect && (!selectedBranch || branchLoading || !projectName.trim()))} onClick={() => void importRepository()} className="h-9 rounded-md bg-zinc-950 px-4 text-xs text-white disabled:opacity-50 dark:bg-white dark:text-zinc-950">{selectedRepository?.canReconnect ? importLoading ? "Reconnecting…" : "Reconnect repository" : importLoading ? "Importing…" : "Import project"}</button>}</DialogFooter>
-      </DialogContent></Dialog>
+              </div>
+              <DialogFooter className="!mx-0 !mb-0 shrink-0 flex-col-reverse gap-2 border-t bg-background px-4 py-3 sm:flex-row sm:px-5"><button type="button" disabled={importLoading} onClick={() => setImportDialogOpen(false)} className="h-9 rounded-md border px-4 text-xs disabled:opacity-50">Cancel</button>{usableInstallations.length > 0 && <button type="button" disabled={!selectedRepository || importLoading || switchingWorkspace || (!selectedRepository.canReconnect && (!selectedBranch || branchLoading || !projectName.trim()))} onClick={() => void importRepository()} className="h-9 rounded-md bg-zinc-950 px-4 text-xs text-white disabled:opacity-50 dark:bg-white dark:text-zinc-950">{selectedRepository?.canReconnect ? importLoading ? "Reconnecting…" : "Reconnect repository" : importLoading ? "Importing…" : "Import project"}</button>}</DialogFooter>
+            </TabsContent>
+            <TabsContent value="public" forceMount className="flex min-h-0 flex-col data-[state=inactive]:hidden">
+              <PublicRepositoryImport
+                key={activeWorkspace?.id}
+                onCancel={() => setImportDialogOpen(false)}
+                onImporting={setPublicImportPending}
+                onImported={(repository, name) => {
+                  setImportDialogOpen(false);
+                  setNotice(`${repository} imported as ${name}.`);
+                  void loadProjects();
+                }}
+              />
+            </TabsContent>
+          </Tabs>
+        </DialogContent>
+      </Dialog>
     </DashboardPageShell>
   );
 }

@@ -157,6 +157,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Exercise BuildKit ingress in disposable Linux network namespaces
+        run: |
+          if ! command -v nft >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y nftables
+          fi
+          systemd-analyze verify infrastructure/isolated-backend/firewall/cloudpilot-buildkit-ingress.service
+          sudo python3 -B infrastructure/isolated-backend/firewall/test_ingress.py --disposable-linux-runner
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
@@ -234,6 +242,9 @@ jobs:
           agent-browser install --with-deps
           node --test apps/web/test/application-hosting.browser.mjs
 
+      - name: Verify live log recovery in Chromium
+        run: node --test apps/web/test/log-terminal.browser.mjs
+
       - name: Lint frontend
         run: npm run lint -w web
 
@@ -273,6 +284,14 @@ jobs:
           fi
           python3 -B infrastructure/nginx/test-routing.py "$RUNNER_TEMP/public-release/landing.tar.gz"
           python3 -B infrastructure/nginx/test-workload-routing.py
+          sudo python3 -B infrastructure/aws/cloudpilot-console-access.test.py -v
+      - name: Rehearse signed backend handoff and rollback with disposable state and Nginx
+        run: python3 -B infrastructure/aws/cloudpilot-backend-handoff.integration.py -v
+      - name: Rehearse backend handoff and rollback on disposable systemd and Docker
+        run: |
+          docker pull node:22-alpine
+          sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            python3 -B infrastructure/aws/cloudpilot-backend-handoff.systemd-integration.py
 
   deployment-regression:
     name: Deployment regression
@@ -297,6 +316,10 @@ jobs:
       - name: Test feature activation policy validation
         if: success() || failure()
         run: sudo python3 -B infrastructure/aws/cloudpilot-release-features.test.py -v
+
+      - name: Test previous release feature policy integrity
+        if: success() || failure()
+        run: sudo python3 -B infrastructure/aws/cloudpilot-release-previous-policy.test.py -v
       - name: Test target migration and rollback gates
         if: success() || failure()
         run: python3 -B infrastructure/aws/cloudpilot-release-migrate.test.py -v
@@ -430,6 +453,25 @@ jobs:
           sudo env CLOUDPILOT_DISPOSABLE_FIXTURE=yes FIXTURE_POSTGRES_PORT="$FIXTURE_POSTGRES_PORT" \
             python3 -B infrastructure/aws/cloudpilot-release-verify.test.py -v
 
+      - name: Test the signed recovery package against sealed PostgreSQL and Redis
+        env:
+          FIXTURE_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          set -euo pipefail
+          redis=cloudpilot-recovery-package-fixture
+          docker run -d --name "$redis" -p 127.0.0.1::6379 redis:7.4 \
+            sh -c 'touch /data/users.acl && exec redis-server --aclfile /data/users.acl'
+          trap 'docker rm -fv "$redis"' EXIT
+          for attempt in {1..15}; do
+            if docker exec "$redis" redis-cli ping | grep -qx PONG; then break; fi
+            sleep 1
+          done
+          docker exec "$redis" redis-cli ping | grep -qx PONG
+          binding=$(docker port "$redis" 6379/tcp)
+          sudo env CLOUDPILOT_DISPOSABLE_FIXTURE=yes FIXTURE_POSTGRES_PORT="$FIXTURE_POSTGRES_PORT" \
+            FIXTURE_SUBMISSION_REDIS_PORT="${binding##*:}" python3 -B infrastructure/aws/cloudpilot-release-verify.test.py \
+            VerificationTests.test_signed_package_observes_real_submission_barrier -v
+
       - name: Test record reconciliation against disposable PostgreSQL
         env:
           FIXTURE_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
@@ -457,6 +499,9 @@ jobs:
         run: |
           env CLOUDPILOT_DISPOSABLE_FIXTURE=yes FIXTURE_POSTGRES_PORT="$FIXTURE_POSTGRES_PORT" \
             FIXTURE_REDIS_PORT="$FIXTURE_REDIS_PORT" python3 -B infrastructure/aws/cloudpilot-durable-dispatch.test.py -v
+
+      - name: Test disposable-acceptance cleanup verification fail-closed behavior
+        run: bash infrastructure/terraform/disposable-acceptance/scripts/test-verify-clean.sh
 
   submission-containment:
     name: Submission containment PG ${{ matrix.postgres }} Redis ${{ matrix.redis }}

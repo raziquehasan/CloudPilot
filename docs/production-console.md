@@ -1,5 +1,7 @@
 # Signed production console release for 7403edc
 
+For permanent public access on a current Phase 6 release, follow the [signed console access mode procedure](production-console-access.md). The older restricted pilot below remains historical deployment guidance for the pinned 7403edc release.
+
 The application pin is **7403edcf92e6aeb40fd39f9ea3f44d0d64864c8e**. The reviewed rollback pin is **b41e226c7605e6431f2116c01ad250b690537789** at /home/ubuntu/CloudPilot. A host already running a different baseline needs separate pin and ledger review. The console runner uses its own state and input directories and refuses an unrecognized baseline. The original 0a4afa1 tunnel runner remains available by omitting the console option.
 
 ## Prepare and sign off-host

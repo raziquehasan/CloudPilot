@@ -72,7 +72,7 @@ export interface SourcePreparationLimits {
   maxRetries: number;
 }
 
-export interface PrepareSourceInput {
+interface SourcePreparationInput {
   deploymentId: string;
 
   repositoryFullName: string;
@@ -80,10 +80,6 @@ export interface PrepareSourceInput {
   requestedBranch: string | null;
 
   resolvedCommitSha: string;
-
-  installationId: bigint;
-
-  auth: WorkerGitHubAuth;
 
   workspace: WorkspaceManager;
 
@@ -459,6 +455,11 @@ async function cleanupFailedAttempt(
 // Source preparation orchestration
 // ==================================================
 
+export type PrepareSourceInput = SourcePreparationInput & (
+  { installationId: bigint; auth: WorkerGitHubAuth; verifyPublicSource?: never } |
+  { verifyPublicSource: () => Promise<void>; installationId?: never; auth?: never }
+);
+
 export async function prepareSource(
   input: PrepareSourceInput,
 ): Promise<PrepareSourceResult> {
@@ -466,7 +467,6 @@ export async function prepareSource(
     signal,
     shouldCancel,
     limits,
-    auth,
     workspace,
   } = input;
 
@@ -501,19 +501,18 @@ export async function prepareSource(
       input.requestedBranch,
     );
 
-    validateInstallationId(
-      input.installationId,
-    );
-
     validateLimits(limits);
 
     // ==============================================
-    // 2. Revalidate GitHub installation
+    // 2. Revalidate source authorization
     // ==============================================
 
-    await auth.verifyInstallation(
-      input.installationId,
-    );
+    if (input.verifyPublicSource) {
+      await input.verifyPublicSource();
+    } else {
+      validateInstallationId(input.installationId);
+      await input.auth.verifyInstallation(input.installationId);
+    }
 
     assertActive(
       signal,
@@ -543,22 +542,12 @@ export async function prepareSource(
     );
 
     // ==============================================
-    // 4. Mint short-lived installation token
+    // 4. Mint short-lived credentials for GitHub App sources
     // ==============================================
 
-    const minted =
-      await auth.mintInstallationToken(
-        input.installationId,
-      );
-
-    if (
-      typeof minted.token !== "string" ||
-      minted.token.length === 0
-    ) {
-      throw new SourcePreparationError(
-        "INSTALLATION_UNAVAILABLE",
-        "GitHub installation token is unavailable.",
-      );
+    const minted = input.auth ? await input.auth.mintInstallationToken(input.installationId) : null;
+    if (minted && (typeof minted.token !== "string" || minted.token.length === 0)) {
+      throw new SourcePreparationError("INSTALLATION_UNAVAILABLE", "GitHub installation token is unavailable.");
     }
 
     assertActive(
@@ -572,7 +561,7 @@ export async function prepareSource(
 
     const download =
       await downloadGitHubArchive({
-        token: minted.token,
+        ...(minted ? { token: minted.token } : { publicSource: true as const }),
 
         owner,
 
@@ -602,10 +591,8 @@ export async function prepareSource(
           : {}),
       });
 
-    validateDownloadResult(
-      download.downloadedBytes,
-      limits,
-    );
+    validateDownloadResult(download.downloadedBytes, limits);
+    await input.verifyPublicSource?.();
 
     assertActive(
       signal,

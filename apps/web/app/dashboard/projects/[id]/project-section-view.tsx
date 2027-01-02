@@ -14,7 +14,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { GitHubIcon } from "@/components/shared/github-icon";
 import { apiFetch } from "@/lib/api";
-import type { Project, ProjectDeployment } from "./project-types";
+import { usePublicRepositoryRefs } from "@/lib/public-repository";
+import type { Project, ProjectDeployment, ProjectRepository } from "./project-types";
 import { ApplicationHostingCard } from "@/components/dashboard/application-hosting";
 import { useDashboard } from "@/components/dashboard/dashboard-provider";
 import { useBuildConfiguration, useBranches, useChangeProjectBranch, useCommitDetail, useCommits, useLatestCommit, useRefreshRepository, useRepository, useRepositoryDetection, useRepositoryFiles, useRepositoryLanguages, useResetBuildConfiguration, useSaveBuildConfiguration, type BuildConfiguration, type Commit, type RepositoryDetection } from "@/lib/repository-intelligence";
@@ -68,6 +69,7 @@ function Timestamp({ value, relative = false }: { value: string; relative?: bool
 }
 
 interface ProjectDeploymentReadiness {
+  publicGitDeploymentAllowed?: boolean;
   deploymentQueue: { available: boolean };
   workers: { deployment: { connected: boolean; available: boolean } };
   repository: {
@@ -100,10 +102,12 @@ function Readiness({ project, workspaceId, branch, branchStatus, framework, save
     return () => { active = false; };
   }, [project.id, workspaceId]);
 
+  const branchReady = branchStatus === "success" || (branchStatus === "stored" && readiness?.repository.authorized === true);
+  const publicDeploymentBlocked = readiness?.publicGitDeploymentAllowed === false;
   const rows = [
     { label: "Repository connection", value: readinessLoading ? "Checking connection" : readiness?.repository.connected ? "Connected" : "Not connected", ready: readiness?.repository.connected ?? false },
     { label: "Repository authorization", value: readinessLoading ? "Checking authorization" : readiness?.repository.authorized ? "Authorized" : readiness?.repository.authorizationBlocker === "INSTALLATION_SUSPENDED" ? "GitHub App installation suspended" : readiness?.repository.authorizationBlocker === "INSTALLATION_REVOKED" || readiness?.repository.authorizationBlocker === "REPOSITORY_ACCESS_DENIED" ? "GitHub access revoked" : readiness?.repository.authorizationBlocker === "BRANCH_NOT_FOUND" ? "Selected branch unavailable" : readiness?.repository.connected ? "Not authorized" : "Connect a repository first", ready: readiness?.repository.authorized ?? false },
-    { label: "Selected branch", value: branchStatus === "success" ? branch : branchStatus === "error" ? "Repository access failed" : branchStatus === "missing" ? "No commit available on this branch" : branch ? "Checking access" : "Select a branch", ready: branchStatus === "success" },
+    { label: "Selected branch", value: branchReady || (branchStatus === "stored" && branch) ? branch : branchStatus === "error" ? "Repository access failed" : branchStatus === "missing" ? "No commit available on this branch" : branch ? "Checking access" : "Select a branch", ready: branchReady },
     { label: "Framework", value: framework ?? "Detect or configure a framework", ready: Boolean(framework) },
     { label: "Build configuration", value: readinessLoading ? (configPending ? "Checking configuration" : "Checking readiness") : readiness?.buildConfiguration.configured ? "Configured" : readiness?.buildConfiguration.autoConfigurable ? "Auto-detect on deploy" : saved ? "Saved but incomplete" : "Missing or incomplete", ready: (readiness?.buildConfiguration.configured ?? false) || (readiness?.buildConfiguration.autoConfigurable ?? false) },
     { label: "Environment variables", value: project._count.environmentVariables ? `${project._count.environmentVariables} configured · review application requirements` : "Configure only if your application requires them", ready: null },
@@ -113,7 +117,7 @@ function Readiness({ project, workspaceId, branch, branchStatus, framework, save
     { label: "Source retrieval", value: readinessLoading ? "Checking capability" : readiness?.sourceRetrieval.available ? "Available" : readiness?.sourceRetrieval.workerCapable ? "Worker ready, storage unavailable" : "Unavailable", ready: readiness?.sourceRetrieval.available ?? false },
     { label: "Workspace storage", value: readinessLoading ? "Checking storage" : readiness?.workspaceStorage.available ? "Available" : "Unavailable", ready: readiness?.workspaceStorage.available ?? false },
     { label: "Deployment engine", value: readinessLoading ? "Checking capabilities" : readiness?.execution.capabilitiesAvailable ? "Configured" : "Not configured", ready: readiness?.execution.capabilitiesAvailable ?? false },
-    { label: "Execution capability", value: readinessLoading ? "Checking availability" : readiness?.execution.available ? "Available" : "Unavailable (build/runtime disabled)", ready: readiness?.execution.available ?? false },
+    { label: "Execution capability", value: readinessLoading ? "Checking availability" : publicDeploymentBlocked ? "Public repository deployment disabled by policy" : readiness?.execution.available ? "Available" : "Unavailable (build/runtime disabled)", ready: readiness?.execution.available ?? false },
     { label: "Isolated execution", value: readinessLoading ? "Checking backend" : readiness?.repository.isolatedExecutionEligible ? "Verified isolated backend available" : readiness?.repository.trustedLocalEligible ? "Trusted-local only" : "No verified execution backend", ready: readiness?.repository.isolatedExecutionEligible ?? false },
   ];
   return <Card size="sm">
@@ -138,11 +142,13 @@ function DeploymentRows({ rows }: { rows: ProjectDeployment[] }) {
 function Overview({ project }: { project: Project }) {
   const { activeWorkspace } = useDashboard();
   const workspaceId = activeWorkspace?.id;
-  const repository = useRepository(project.id, project.repository ? workspaceId : undefined);
-  const languages = useRepositoryLanguages(project.id, project.repository ? workspaceId : undefined);
+  const publicRepository = project.repository?.sourceType === "PUBLIC_GIT" ? project.repository : null;
+  const githubWorkspace = project.repository && !publicRepository ? workspaceId : undefined;
+  const repository = useRepository(project.id, githubWorkspace);
+  const languages = useRepositoryLanguages(project.id, githubWorkspace);
   const branch = repository.data?.selectedBranch ?? project.repository?.selectedBranch ?? repository.data?.defaultBranch ?? project.repository?.defaultBranch ?? "";
-  const latest = useLatestCommit(project.id, branch, workspaceId);
-  const detection = useRepositoryDetection(project.id, branch, workspaceId);
+  const latest = useLatestCommit(project.id, branch, githubWorkspace);
+  const detection = useRepositoryDetection(project.id, branch, githubWorkspace);
   const refresh = useRefreshRepository(project.id, workspaceId);
   const build = useBuildConfiguration(project.id, workspaceId);
   const commit = latest.data;
@@ -150,7 +156,7 @@ function Overview({ project }: { project: Project }) {
 
   return <div className="space-y-4">
     <ApplicationHostingCard projectId={project.id} />
-    {project.repository && <Card size="sm">
+    {project.repository && !publicRepository && <Card size="sm">
       <CardHeader className="border-b">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
@@ -177,7 +183,7 @@ function Overview({ project }: { project: Project }) {
       </CardContent>
     </Card>}
     <div className="grid min-w-0 items-start gap-4 xl:grid-cols-2">
-      {project.repository && <Card size="sm">
+      {publicRepository ? <PublicRepositoryConnection repository={publicRepository} /> : project.repository && <Card size="sm">
         <CardHeader className="border-b"><CardTitle className="text-sm">Repository profile</CardTitle></CardHeader>
         <CardContent className="space-y-3">
           <dl className="grid gap-2 text-sm sm:grid-cols-[auto_minmax(0,1fr)]">
@@ -193,7 +199,7 @@ function Overview({ project }: { project: Project }) {
           </div>
         </CardContent>
       </Card>}
-      <Readiness project={project} workspaceId={workspaceId} branch={branch} branchStatus={latest.isSuccess && !latest.data ? "missing" : latest.status} framework={build.data?.configuration?.framework ?? detection.data?.primaryFramework} saved={build.data?.saved} configPending={build.isPending} />
+      <Readiness project={project} workspaceId={workspaceId} branch={branch} branchStatus={publicRepository ? "stored" : latest.isSuccess && !latest.data ? "missing" : latest.status} framework={build.data?.configuration?.framework ?? detection.data?.primaryFramework} saved={build.data?.saved} configPending={build.isPending} />
     </div>
     <Card size="sm">
       <CardHeader className="border-b"><CardTitle className="text-sm">Deployment activity</CardTitle></CardHeader>
@@ -209,12 +215,17 @@ function Deployments({ project }: { project: Project }) {
 function BuildConfiguration({ project }: { project: Project }) {
   const { activeWorkspace } = useDashboard();
   const saved = useBuildConfiguration(project.id, activeWorkspace?.id);
-  const repository = useRepository(project.repository ? project.id : "", activeWorkspace?.id);
-  const detect = useRepositoryDetection(project.id, repository.data?.selectedBranch ?? project.repository?.selectedBranch ?? project.repository?.defaultBranch ?? "", activeWorkspace?.id);
+  const publicSource = project.repository?.sourceType === "PUBLIC_GIT";
+  const githubWorkspace = publicSource ? undefined : activeWorkspace?.id;
+  const repository = useRepository(project.repository ? project.id : "", githubWorkspace);
+  const branch = repository.data?.selectedBranch ?? project.repository?.selectedBranch ?? project.repository?.defaultBranch ?? "";
+  const detect = useRepositoryDetection(project.id, branch, githubWorkspace);
+  const publicRefs = usePublicRepositoryRefs(project.id, activeWorkspace?.id, branch, publicSource);
   if (saved.isLoading) return <div className="h-72 animate-pulse rounded-xl border bg-muted/30" aria-label="Loading saved build configuration" />;
   if (saved.isError) return <Card><CardContent className="space-y-3 py-8 text-center"><p role="alert" className="text-sm text-destructive">Could not load saved configuration. {saved.error.message}</p><Button variant="outline" onClick={() => void saved.refetch()}>Retry</Button></CardContent></Card>;
   if (!saved.data) return <div className="h-72 animate-pulse rounded-xl border bg-muted/30" aria-label="Loading saved build configuration" />;
-  return <BuildConfigurationEditor key={`${project.id}:${saved.data.configuration?.updatedAt ?? "new"}`} project={project} workspaceId={activeWorkspace?.id} saved={saved.data.saved} configuration={saved.data.configuration} suggestion={detect.data?.suggestions} detectedFramework={detect.data?.primaryFramework ?? null} detectedRuntime={detect.data?.runtime ?? null} detectedManager={detect.data?.packageManager ?? null} monorepo={detect.data?.monorepo ?? false} detectionError={detect.isError} />;
+  const publicFramework = publicRefs.data?.framework === "unknown" ? null : publicRefs.data?.framework;
+  return <BuildConfigurationEditor key={`${project.id}:${saved.data.configuration?.updatedAt ?? "new"}`} project={project} workspaceId={activeWorkspace?.id} saved={saved.data.saved} configuration={saved.data.configuration} suggestion={detect.data?.suggestions} detectedFramework={publicFramework ?? detect.data?.primaryFramework ?? null} detectedRuntime={detect.data?.runtime ?? null} detectedManager={detect.data?.packageManager ?? null} monorepo={detect.data?.monorepo ?? false} detectionError={publicSource ? publicRefs.isError : detect.isError} />;
 }
 
 function BuildConfigurationEditor({ project, workspaceId, saved, configuration, suggestion, detectedFramework, detectedRuntime, detectedManager, monorepo, detectionError }: { project: Project; workspaceId?: string; saved: boolean; configuration: BuildConfiguration | null; suggestion?: RepositoryDetection["suggestions"]; detectedFramework: string | null; detectedRuntime: string | null; detectedManager: string | null; monorepo: boolean; detectionError: boolean }) {
@@ -384,6 +395,58 @@ function GitIntegration({ project }: { project: Project }) {
   return <div className="space-y-5"><Card><CardHeader className="border-b"><div className="flex flex-wrap items-start justify-between gap-3"><div><CardTitle>GitHub connection</CardTitle><CardDescription>Live repository data is verified through the authorized GitHub App installation.</CardDescription></div>{repo && canManage && <Button variant="outline" size="sm" disabled={refresh.isPending} onClick={() => refresh.mutate()}><RefreshCw className={`size-3.5 ${refresh.isPending ? "animate-spin" : ""}`} />{refresh.isPending ? "Refreshing…" : "Refresh from GitHub"}</Button>}</div></CardHeader>{refresh.isError && <p role="alert" className="border-b px-4 py-2 text-sm text-destructive">{refresh.error.message}</p>}{repo ? <CardContent className="pt-4"><div className="grid min-w-0 gap-5 sm:grid-cols-2 xl:grid-cols-3"><Info label="GitHub account" value={repository.data?.installation.accountLogin ?? repo.installation?.accountLogin ?? "Account unavailable"} /><Info label="Repository" value={repository.data?.fullName ?? repo.fullName ?? repo.name} href={repository.data?.repositoryUrl ?? (repo.fullName ? `https://github.com/${repo.fullName}` : undefined)} />{canManage ? <div className="min-w-0"><p className="text-xs text-muted-foreground">Connected branch</p><select aria-label="Set connected branch" value={connectedBranch} disabled={changeBranch.isPending || branches.isLoading} onChange={(event) => changeBranch.mutate(event.target.value)} className="mt-1 h-9 max-w-full rounded-md border bg-background px-2 font-mono text-sm">{connectedBranch && !branches.data?.items.some((item) => item.name === connectedBranch) && <option value={connectedBranch}>{connectedBranch}</option>}{(branches.data?.items ?? []).map((branch) => <option key={branch.name} value={branch.name}>{branch.name}{branch.isDefault ? " · default" : ""}</option>)}</select></div> : <Info label="Connected branch" value={connectedBranch || "Unknown"} mono />}<Info label="Default branch" value={repository.data?.defaultBranch ?? repo.defaultBranch ?? "Unknown"} mono /><Info label="Visibility" value={repository.data?.visibility ?? (repo.isPrivate ? "private" : "public")} /><Info label="Primary language" value={repository.data?.language ?? repo.language ?? "Not reported by GitHub"} /><Info label="Stars / forks" value={repository.data ? `${repository.data.stars.toLocaleString()} / ${repository.data.forks.toLocaleString()}` : "Loading live statistics…"} /><Info label="Open issues" value={repository.data ? repository.data.openIssuesCount.toLocaleString() : "—"} /><Info label="Owner type" value={repository.data?.owner.type ?? "Unknown"} /><Info label="Installation status" value={repository.data?.installation.status ?? repo.installation?.status ?? "Unavailable"} /><Info label="Repository access" value={repository.data?.installation.repositorySelection.toLowerCase() ?? repo.installation?.repositorySelection?.toLowerCase() ?? "Unknown"} /><Info label="Last pushed" value={repository.data?.lastPushedAt ? new Date(repository.data.lastPushedAt).toLocaleString() : "Not reported"} /><Info label="Last refreshed" value={repository.data?.lastRefreshedAt ? new Date(repository.data.lastRefreshedAt).toLocaleString() : "Not refreshed yet"} /></div>{repository.isError && <p role="alert" className="mt-4 text-sm text-destructive">Live GitHub metadata is unavailable. {repository.error.message}</p>}{languages.data?.languages.length ? <div className="mt-6 border-t pt-4"><p className="mb-3 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Language breakdown</p><div className="flex flex-wrap gap-2">{languages.data.languages.map((item) => <Badge variant="outline" key={item.name}>{item.name} · {item.percentage}%</Badge>)}</div></div> : null}{detection.data && <div className="mt-5 border-t pt-4"><p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Read-only framework analysis</p><p className="mt-2 text-sm">{detection.data.frameworks.length ? detection.data.frameworks.map((item) => item.name).join(", ") : "No supported framework evidence found."}</p></div>}{changeBranch.isError && <p role="alert" className="mt-4 text-sm text-destructive">Branch was not changed: {changeBranch.error.message}</p>}</CardContent> : <CardContent className="pt-4"><EmptyPanel icon={GitHubIcon} title="Repository not connected" description="Import a GitHub repository to attach a source connection to this project." /></CardContent>}</Card><div className="grid min-w-0 gap-3 md:grid-cols-3"><FutureControl icon={RefreshCw} title="Automatic deployments" detail="Not enabled" /><FutureControl icon={Webhook} title="Webhook delivery" detail="Not configured" /><FutureControl icon={GitBranch} title="Branch rules" detail="Not configured" /></div></div>;
 }
 
+function PublicRepositoryConnection({ repository, source = false }: { repository: ProjectRepository; source?: boolean }) {
+  const url = repository.canonicalUrl ?? undefined;
+  return <Card size="sm">
+    <CardHeader className="border-b">
+      <CardTitle>{source ? "Repository source" : "Public Git repository"}</CardTitle>
+      <CardDescription>{source ? "Browse this repository’s files on GitHub." : "This project uses a public GitHub source."}</CardDescription>
+    </CardHeader>
+    <CardContent className="grid min-w-0 gap-4 sm:grid-cols-2">
+      <Info label="Repository" value={repository.fullName ?? repository.name} href={url} />
+      <Info label="Visibility" value="Public" />
+      <Info label="Selected branch" value={repository.selectedBranch ?? "Unavailable"} mono />
+      <Info label="Default branch" value={repository.defaultBranch ?? "Unavailable"} mono />
+      {repository.importedCommitSha && <Info label="Imported commit" value={repository.importedCommitSha} href={url ? `${url}/commit/${repository.importedCommitSha}` : undefined} mono />}
+      <Info label="Automatic deployments" value="Unavailable for public sources" />
+    </CardContent>
+  </Card>;
+}
+
+function PublicCommits({ project, repository }: { project: Project; repository: ProjectRepository }) {
+  const { activeWorkspace } = useDashboard();
+  const branch = repository.selectedBranch ?? repository.defaultBranch ?? "";
+  const commits = usePublicRepositoryRefs(project.id, activeWorkspace?.id, branch);
+  return <Card size="sm">
+    <CardHeader className="border-b">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0">
+          <CardTitle>Recent commits</CardTitle>
+          <CardDescription className="break-all font-mono">{branch}</CardDescription>
+        </div>
+        <Button variant="outline" size="sm" disabled={commits.isFetching} onClick={() => void commits.refetch()}>
+          <RefreshCw className={commits.isFetching ? "animate-spin" : ""} />{commits.isFetching ? "Loading…" : "Refresh commits"}
+        </Button>
+      </div>
+    </CardHeader>
+    <CardContent>
+      {commits.isError && <p role="alert" className="text-sm text-destructive">{commits.error.message}</p>}
+      {commits.isPending ? <p role="status" className="text-sm text-muted-foreground">Loading commits…</p> :
+        commits.data?.commits.length ? <ul className="divide-y">
+          {commits.data.commits.map(({ sha, message }) => <li key={sha} className="flex min-w-0 items-start gap-2 py-2.5 first:pt-0 last:pb-0">
+            <GitCommitHorizontal aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+            <div className="min-w-0 [overflow-wrap:anywhere]">
+              {repository.canonicalUrl
+                ? <a href={`${repository.canonicalUrl}/commit/${sha}`} target="_blank" rel="noreferrer" className="text-sm font-medium hover:underline">{message.split("\n")[0] || sha.slice(0, 7)}</a>
+                : <p className="text-sm font-medium">{message.split("\n")[0] || sha.slice(0, 7)}</p>}
+              <p className="font-mono text-xs text-muted-foreground" title={sha}>{sha.slice(0, 12)}</p>
+            </div>
+          </li>)}
+        </ul> : !commits.isError && <p className="text-sm text-muted-foreground">No commits found on this branch.</p>}
+    </CardContent>
+  </Card>;
+}
+
 function Info({ label, value, href, mono }: { label: string; value: string; href?: string; mono?: boolean }) {
   return <div className="min-w-0"><p className="text-xs text-muted-foreground">{label}</p>{href ? <a href={href} target="_blank" rel="noreferrer" className={`mt-1 block [overflow-wrap:anywhere] text-sm font-medium underline-offset-4 hover:underline ${mono ? "font-mono" : ""}`}>{value}<ArrowUpRight className="ml-1 inline size-3" /></a> : <p className={`mt-1 [overflow-wrap:anywhere] text-sm font-medium ${mono ? "font-mono" : ""}`} title={value}>{value}</p>}</div>;
 }
@@ -405,15 +468,16 @@ function Settings({ project, onEdit, onDelete }: { project: Project; onEdit: () 
 }
 
 export function ProjectSectionView({ section, project, onEdit, onDelete }: { section: string; project: Project; onEdit: () => void; onDelete: () => void }) {
+  const publicRepository = project.repository?.sourceType === "PUBLIC_GIT" ? project.repository : null;
   switch (section) {
     case "deployments": return <Deployments project={project} />;
     case "build-configuration": return <BuildConfiguration project={project} />;
-    case "source": return <RepositorySource project={project} />;
-    case "commits": return <Commits project={project} />;
+    case "source": return publicRepository ? <PublicRepositoryConnection repository={publicRepository} source /> : <RepositorySource project={project} />;
+    case "commits": return publicRepository ? <PublicCommits project={project} repository={publicRepository} /> : <Commits project={project} />;
     case "environment-variables": return <EnvironmentVariables key={project.id} projectId={project.id} />;
     case "logs": return <Logs />;
     case "monitoring": return <Monitoring />;
-    case "git-integration": return <GitIntegration project={project} />;
+    case "git-integration": return publicRepository ? <PublicRepositoryConnection repository={publicRepository} /> : <GitIntegration project={project} />;
     case "settings": return <Settings project={project} onEdit={onEdit} onDelete={onDelete} />;
     default: return <Overview project={project} />;
   }

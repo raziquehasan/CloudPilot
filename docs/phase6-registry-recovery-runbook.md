@@ -8,9 +8,11 @@ Release `6971d0ebb3feaee4847562572dd2a3e858fea412` has the verifier that tries t
 
 The normal Phase 6 pack, stage and materialize steps require the toolkit and application to have the same reviewed commit. The existing signed recovery toolkit has an exact file allowlist that excludes the backend verifier. The trust-rotation procedure is pinned to a separate interrupted release. A signature over the backend image receipt authorizes image data. It cannot authorize a replacement executable. Under the current supported workflow, collect a fresh signed console release and matching backend receipt from the protected-main commit containing this fix. The backend receipt and attestation both bind the image to that exact application commit. Retain the original release and image through the new cutover.
 
-Use the [signed artifact preparation commands](#prepare-and-sign-the-corrected-release) and the [sealed backend activation commands](#activate-the-corrected-backend-while-sealed) below. Use the full fresh commit in the [signed control-plane runbook](ec2-phase6-release-runbook.md#block-4--preflight-and-cutover). Before creating a fresh transaction, inspect the held transaction at `/var/lib/cloudpilot-release-phase6-6971d0ebb3feaee4847562572dd2a3e858fea412`. If interruption or migration was recorded, follow the [signed reconciliation procedure](phase-6-migration-recovery.md) under owner approval. Preserve the original ledger evidence and all registry and database backups.
+Use the [signed artifact preparation commands](#prepare-and-sign-the-corrected-release) and the [sealed backend activation gate](#activate-the-corrected-backend-while-sealed) below. Use the full fresh commit in the [signed control-plane runbook](ec2-phase6-release-runbook.md#block-4--preflight-and-cutover). Before creating a fresh transaction, inspect the held transaction at `/var/lib/cloudpilot-release-phase6-6971d0ebb3feaee4847562572dd2a3e858fea412`. If interruption or migration was recorded, follow the [signed reconciliation procedure](phase-6-migration-recovery.md) under owner approval. Preserve the original ledger evidence and all registry and database backups.
 
 ## Restore previous read-only availability during maintenance
+
+If restoring availability requires starting or switching a backend, resolve the [backend supervisor gate](#backend-supervisor-gate) before changing either host.
 
 Use this path only under the operator's availability approval. Keep public ingress, backend dispatch, database writes and queue submissions sealed. Keep automatic recovery disabled. Use the originally verified previous release settings and the persisted unit fingerprint and approval records. Confirm the application still returns HTTP 200 and record its container ID, image ID, published binding, Docker start time and restart count.
 
@@ -51,21 +53,17 @@ curl --noproxy '*' --fail --silent --show-error "$APPROVED_PREVIOUS_API_READY_UR
 
 Use the loopback readiness URL from the previous release's recorded listener configuration. Verify authenticated console reads and the sealed external submission probe. Leave the previous Worker stopped if it predates sealed-maintenance supervision. If the API is unhealthy or a fence changes, stop the API and preserve the incident evidence.
 
-On the isolated host, restoring the previous backend is optional for authenticated reads. Use only its previously approved immutable image and recorded secure launch arguments. Set `VERIFIED_BACKUP_IMAGES_JSON` to the file from the incident's private offline backup. Confirm the mounted live registry matches that backup and the independently approved checksum and validation record. If the live file differs, preserve both copies and obtain storage-owner approval before any restore. Keep one backend process per state root. Verify the held candidate is still stopped, the previous supervisor is under operator control and no backend process owns port 18090.
-
-```bash
-[[ $(hostname -s) == ip-172-31-14-213 ]]
-sudo test ! -e /var/lib/cloudpilot-submission/dispatch.open
-sudo sha256sum --check "$APPROVED_REGISTRY_CHECKSUM_FILE"
-sudo cmp --silent "$VERIFIED_BACKUP_IMAGES_JSON" "$ACTIVE_STATE_ROOT/images.json"
-[[ $(sudo docker inspect -f '{{.State.Running}}' "$HELD_BACKEND") == false ]]
-[[ $(sudo docker inspect -f '{{.State.Running}} {{.Image}}' "$PREVIOUS_BACKEND") == "false $PREVIOUS_BACKEND_IMAGE_ID" ]]
-[[ $(sudo docker inspect -f '{{json (index .HostConfig.PortBindings "8090/tcp")}}' "$PREVIOUS_BACKEND") == '[{"HostIp":"127.0.0.1","HostPort":"18090"}]' ]]
-sudo docker start "$PREVIOUS_BACKEND"
-sudo docker port "$PREVIOUS_BACKEND" 8090/tcp | grep -Fx '127.0.0.1:18090'
-```
-
-If the saved container has different port configuration, use the [backend rollback procedure](production-submission-containment.md#rollback) with a separately verified prior release receipt and the approved arguments, subject to the same state-root, loopback and single-writer checks. Confirm both scoped health credentials succeed through the pinned SSH tunnel and mutation probes continue returning the sealed `503`. A previous revision without the release observer can restore read-only availability after direct Docker and HTTP checks of the retained workload. Fresh signed cutover evidence requires the corrected endpoint.
+Restore previous backend availability only through the [backend supervisor gate](#backend-supervisor-gate)
+and the approved sealed rollback for the original container. Require the prior signed
+receipt, exact container ID, approved launch settings and loopback binding. Confirm
+that the held candidate cannot restart while the previous backend owns the registry.
+Compare the live registry with the independently verified offline backup. If its
+contents differ, preserve both copies and obtain separate storage-owner approval
+before any restore. Keep the existing backend and retained workloads running if they
+are available. If the supervisor cannot restore the approved prior backend, record
+NO-GO and keep containment sealed. A prior revision without the release observer
+may serve authenticated reads after verification, but fresh signed cutover evidence
+still requires the approved observer.
 
 ### Verify retired application credentials
 
@@ -89,6 +87,8 @@ Require zero legacy database sessions. Disable a retired application-only login 
 
 ## Prepare and sign the corrected release
 
+Routine human artifact review may use the documented [solo-owner release approval procedure](release-approval-governance.md) when its eligibility and exact-digest conditions are met. Independent trust pins, cryptographic verification, signer-compromise/trust-rotation approval, credential remediation and every production gate retain their existing requirements. An adopted governance amendment may also establish the review decision for an existing exact signed receipt without rebuilding it.
+
 After required review and CI, pin the full merged commit `COMMIT` from protected `main`. Dispatch **Isolated backend release candidate** on that exact revision and record its run ID and image index from the successful run. Dispatch the existing [encrypted console build](ec2-phase6-release-runbook.md#block-1--signed-artifact-transfer-and-verification-windows-powershell--ec2) for the same commit and verify its independently approved envelope digest.
 
 The backend workflow uses the reviewed Docker Official Images Node index in both stages. The `linux/amd64` manifest is `sha256:ffa7e4953a77541cb9a9fc153ef4a55087b4d2c6af82fe8395b95beff5465f91`. Its four registry layers must be the release image's base-layer prefix. Review Docker Hub's authenticated `library/node` content and the upstream [Docker Node source](https://github.com/nodejs/docker-node/tree/b2c4882ec26580c99b471818debd76e04aac40d7/22/alpine3.25) before signing. The upstream trust anchor is the independently approved digest from the official repository. The upstream index contains a platform-linked attestation manifest, which is distinct from CloudPilot's signature. The backend index contains BuildKit provenance and is the subject of a GitHub Actions Sigstore attestation. Verification pins the repository, protected-main source ref, exact commit, workflow path and GitHub-hosted runner. OCI labels supply cross-checkable metadata. The release trust chain depends on the protected workflow, GitHub/Sigstore verification roots, Docker Hub's official repository and the offline CloudPilot release-signing key. [GitHub attestation verification](https://cli.github.com/manual/gh_attestation_verify) · [Docker build attestations](https://docs.docker.com/build/metadata/attestations/)
@@ -102,39 +102,91 @@ set -euo pipefail
 umask 077
 reviewer="$VERIFIED_CHECKOUT/infrastructure/aws/cloudpilot-backend-release.py"
 python3 -I "$reviewer" review "$COMMIT" "$ATTESTED_IMAGE_REF" > "$PRIVATE_STAGE/backend-image.json"
-# Offline after independent review, using the same approved signer as the application manifest.
+# Offline after documented routine release review, using the same approved signer as the application manifest.
 openssl dgst -sha256 -sign "$OFFLINE_SIGNING_KEY" -out "$PRIVATE_STAGE/backend-image.sig" "$PRIVATE_STAGE/backend-image.json"
 openssl dgst -sha256 -verify "$TRUSTED_SIGNING_PUB" -signature "$PRIVATE_STAGE/backend-image.sig" "$PRIVATE_STAGE/backend-image.json"
 ```
 
+## Backend supervisor gate
+
+**NO-GO for backend cutover and rollback until an existing supervisor has been verified and authorized for both directions.**
+Resolve this gate before starting a maintenance window that requires a backend change.
+The documented systemd unit is `cloudpilot-execution-backend-sealed.service`. The
+[tracked drop-in](../infrastructure/isolated-backend/systemd/cloudpilot-execution-backend-sealed.service.d/10-socket-readiness.conf)
+orders the unit after the patched BuildKit service and waits up to 90 seconds for a
+Unix socket. The base unit, its release-selection mechanism and authorization for
+switching pins are not established by the drop-in. A loaded or active unit and a
+ready socket are insufficient evidence for a signed handoff.
+
+Use the authenticated, current operator evidence to verify all of the following
+before authorizing a backend change:
+
+1. **Supervisor identity and authorization.** Review the effective unit, fragment,
+   drop-ins and launch helper from the isolated host, including their reviewed
+   hashes, ownership and permissions, effective service identity, candidate
+   selection inputs and start/stop/retry behavior. Bind the operator approval to
+   the exact candidate and prior signed receipts and full Docker container IDs.
+   Require a reviewed, already authorized method for both selection and restoration.
+   Keep credential values out of the review record.
+2. **Single writer and retained state.** Verify both immutable image references and
+   container identities as applicable with the signed release verifier. Preserve the
+   original container for rollback and prove the old and new backend cannot both
+   run or be restarted against the same state root. Preserve the backend ID, local
+   registry, work and state mounts, private networks, Docker/BuildKit configuration,
+   scoped credentials and tenant containers. A unit name or mutable container name
+   alone is insufficient.
+3. **Readiness and containment.** Before the switch, verify the current closed
+   admission epoch, drains, database and Redis fences, sealed ingress and backend
+   dispatch. Keep them sealed through the switch and rollback. Verify the selected
+   backend's exact container and image, BuildKit socket, private
+   `127.0.0.1:18090` binding, authenticated health for both scoped tunnel clients,
+   isolated capabilities and release observer. Confirm all sealed mutation probes
+   return `503`, that the direct upstream is unreachable from the control plane,
+   and that the reviewed firewall and security groups still enforce isolation.
+   Verify the retained workload's original container ID, start timestamp and
+   private HTTP response before approving the handoff.
+4. **Failure and rollback.** Require evidence that a failed handoff, readiness
+   timeout, repeated or concurrent execution, and an unauthorized request leave
+   dispatch sealed and cannot start an unapproved or second backend. Require a
+   verified restoration of the exact prior backend through the same approved
+   supervisor, with the same health, retained-workload and barrier checks. After an
+   ambiguous outcome, preserve evidence and reconcile the running container and
+   writer before any retry or rollback.
+
+Without that evidence, preserve the current backend, containers and registry and
+stop before changing supervisor selection, container state or proxy routing. If
+maintenance is already sealed, keep it sealed and record the unmet gate. There is
+no direct Docker lifecycle fallback. The signed receipt verifier authenticates
+image and container identity. It supplies neither supervisor authorization nor a
+readiness or rollback decision.
+
 ## Activate the corrected backend while sealed
 
-Transfer the receipt, signature and verified toolkit privately. Use the independently trusted public-key digest and exact signed application commit. Verify registry storage is local and writable by the existing backend runtime identity and supports atomic rename and file and directory fsync. The volume must already be provisioned. Preserve the work root, managed-image registry, backend ID, credentials, Docker/BuildKit settings, tenant networks and containers. Use the previously audited backend arguments with the distinct release observer token. Repeat the checksum, single-writer and fence checks above.
+Use the [signed handoff transaction](signed-backend-handoff.md) with the existing
+supervisor after the
+[backend supervisor gate](#backend-supervisor-gate) passes. Artifact review under
+the solo-owner governance covers the exact receipt. The supervisor handoff and
+rollback require their own scoped approvals. Preserve the original signed receipt
+and detached signature. Verify the existing local registry supports atomic rename
+and file and directory fsync. Registry quarantine, write or sync failure is NO-GO.
+
+Signature and reference verification can be done on the approved review workstation
+without changing the backend. Use the independently trusted signer digest and the
+exact signed application commit.
 
 ```bash
 set -euo pipefail
-[[ $(hostname -s) == ip-172-31-14-213 ]]
-sudo test ! -e /var/lib/cloudpilot-submission/dispatch.open
+receipt_tool="$VERIFIED_TOOL/cloudpilot-backend-release.py"
 receipt_args=("$COMMIT" "$PRIVATE_STAGE/backend-image.json" "$PRIVATE_STAGE/backend-image.sig"
   "$TRUSTED_SIGNING_PUB" "$TRUSTED_SIGNING_KEY_DIGEST")
-receipt_tool="$VERIFIED_TOOL/cloudpilot-backend-release.py"
-reference=$(sudo python3 -I "$receipt_tool" verify "${receipt_args[@]}" --reference-only)
-sudo docker --host unix:///var/run/docker.sock pull --platform linux/amd64 "$reference"
-backend_reference=$(sudo python3 -I "$receipt_tool" verify "${receipt_args[@]}")
-[[ $(sudo stat -c '%u:%a' /etc/cloudpilot/submission-backend.args) == 0:600 ]]
-mapfile -t backend_args < <(sudo cat /etc/cloudpilot/submission-backend.args)
-(( ${#backend_args[@]} > 0 ))
-candidate="cloudpilot-backend-${COMMIT:0:12}"
-sudo docker --host unix:///var/run/docker.sock create --name "$candidate" "${backend_args[@]}" \
-  --publish 127.0.0.1:18090:8090 --platform linux/amd64 --pull never "$backend_reference"
-[[ $(sudo python3 -I "$receipt_tool" verify "${receipt_args[@]}" --container "$candidate") == "$backend_reference" ]]
-# If previous availability was restored, gracefully stop only PREVIOUS_BACKEND using its approved supervisor.
-[[ $(sudo docker inspect -f '{{.State.Running}}' "$PREVIOUS_BACKEND") == false ]]
-sudo docker start "$candidate"
-sudo docker port "$candidate" 8090/tcp | grep -Fx '127.0.0.1:18090'
+python3 -I "$receipt_tool" verify "${receipt_args[@]}" --reference-only
 ```
 
-Require authenticated backend health through the tunnel for both existing scoped clients. Verify the dedicated read-only endpoint, private runtime HTTP 200, original container ID and start time, exact ingress source and actual host firewall snapshot. Verify the AWS security-group policy and the sealed mutation barrier. Include the signed backend receipt and these observations in the private release-provenance attestation. A registry quarantine, write or sync error is a release blocker. Avoid competing backend processes on the state volume and preserve any corrupt data for investigation.
+After a separately authorized supervisor handoff, retain the actual observed
+identity, readiness and containment checks with the signed backend receipt in
+release-provenance evidence. Continue to the control-plane cutover only after
+those checks pass. Keep the existing fences closed until separately authorized
+reopening.
 
 ## Activate, verify and roll back the control plane
 
@@ -149,4 +201,4 @@ sudo "$TOOL/cloudpilot-release.sh" --phase6 "$COMMIT" rollback
 sudo python3 -I "$TOOL/cloudpilot-release-evidence.py" --phase6 "$COMMIT" rollback check-retained-runtimes
 ```
 
-After a verified rollback, restore the prior backend if separately approved, preserving its scoped credentials and the current fence state. Before any new deployment canary, confirm the operator-approved access procedure and the audited epoch. Read-only canaries can run while sealed. A real deployment canary requires a separately approved admission transition and scoped ingress. Verify a fresh Dockerfile-free application build, HTTPS route, logs, metrics and stable retained workload. Keep automatic recovery disabled. Use the [containment reopening commands](production-submission-containment.md#reopen-and-verify-a-real-portfolio-deployment) only under the applicable distinct authorization.
+After a verified control-plane rollback, any backend restoration requires the [backend supervisor gate](#backend-supervisor-gate) and separate approval. Preserve the original prior container, scoped credentials and current fence state. Before any new deployment canary, confirm the operator-approved access procedure and the audited epoch. Read-only canaries can run while sealed. A real deployment canary requires a separately approved admission transition and scoped ingress. Verify a fresh Dockerfile-free application build, HTTPS route, logs, metrics and stable retained workload. Keep automatic recovery disabled. Use the [containment reopening commands](production-submission-containment.md#reopen-and-verify-a-real-portfolio-deployment) only under the applicable distinct authorization.

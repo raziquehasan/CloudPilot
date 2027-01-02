@@ -13,15 +13,8 @@ import { discoverPersonaAgent } from "@/lib/persona/discover-agent";
 
 // --- Simple markdown renderer (no external dependency) ----------------------
 // Handles bold, italic, inline code, fenced code blocks, links, and paragraphs.
-// Escapes HTML to prevent XSS from user-controlled model output.
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
+// All output is rendered as React text nodes, which escape HTML automatically;
+// pre-escaping here would display entities like &#39; literally.
 
 function renderMarkdown(text: string): React.ReactNode {
   // Split into lines to handle block-level constructs.
@@ -45,7 +38,7 @@ function renderMarkdown(text: string): React.ReactNode {
       blocks.push(
         <div key={blocks.length} className="relative my-2">
           <pre className="rounded-lg border border-zinc-200 bg-zinc-950 p-3 text-xs font-mono text-zinc-300 overflow-x-auto dark:bg-zinc-900 dark:border-zinc-800">
-            <code className="language-">{escapeHtml(codeLines.join("\n"))}</code>
+            <code className="language-">{codeLines.join("\n")}</code>
           </pre>
         </div>
       );
@@ -90,7 +83,7 @@ function renderInlineMarkdown(text: string): React.ReactNode {
     if (boldMatch) {
       return (
         <strong key={index} className="font-semibold">
-          {escapeHtml(boldMatch[1] ?? boldMatch[2])}
+          {boldMatch[1] ?? boldMatch[2]}
         </strong>
       );
     }
@@ -100,7 +93,7 @@ function renderInlineMarkdown(text: string): React.ReactNode {
     if (italicMatch) {
       return (
         <em key={index} className="italic">
-          {escapeHtml(italicMatch[1] ?? italicMatch[2])}
+          {italicMatch[1] ?? italicMatch[2]}
         </em>
       );
     }
@@ -113,7 +106,7 @@ function renderInlineMarkdown(text: string): React.ReactNode {
           key={index}
           className="rounded bg-zinc-100 px-[0.2rem] py-[0.1rem] font-mono text-zinc-900 dark:bg-zinc-900 dark:text-zinc-300"
         >
-          {escapeHtml(part.slice(1, -1))}
+          {part.slice(1, -1)}
         </code>
       );
     }
@@ -133,12 +126,12 @@ function renderInlineMarkdown(text: string): React.ReactNode {
           rel="noopener noreferrer"
           className="text-blue-600 underline underline-offset-4 hover:text-blue-500 dark:text-blue-400 dark:hover:text-blue-300"
         >
-          {escapeHtml(linkMatch[1])}
+          {linkMatch[1]}
         </a>
       );
     }
 
-    return <span key={index}>{escapeHtml(part)}</span>;
+    return <span key={index}>{part}</span>;
   });
 }
 

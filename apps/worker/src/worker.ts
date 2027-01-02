@@ -1,3 +1,5 @@
+import { publicGitWorkerConfigured, workerPublicGitPolicyId } from "./authorization/public-git-authorization.js";
+
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -840,6 +842,8 @@ const buildWorker =
               executor: buildExecutor,
 
               workspace: workspaceManager,
+
+              jobToken: _token,
             },
           );
         },
@@ -914,6 +918,8 @@ const runtimeWorker =
             {
               executor: runtimeExecutor,
               bootDispatchAllowed: async () => await redisRuntimeWritesAllowed(),
+              githubAuth: sourceAuth,
+              jobToken: _token,
             },
           );
         },
@@ -1390,8 +1396,10 @@ async function publishHeartbeat(
             isDeploymentWorker,
 
           sourceRetrieval:
-            isDeploymentWorker &&
-            sourceRetrievalConfigured,
+            isDeploymentWorker && sourceRetrievalConfigured,
+          ...(isDeploymentWorker && publicGitWorkerConfigured() && workspaceStorageAvailable &&
+            isBuildAvailable() && isRuntimeAvailable() && (isolatedBuild || isolatedTrustedBuild) &&
+            (isolatedRuntime || isolatedTrustedRuntime) ? { publicGitSource: true, publicGitPolicyId: workerPublicGitPolicyId } : {}),
 
           workspaceStorage:
             isDeploymentWorker &&

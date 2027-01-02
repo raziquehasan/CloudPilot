@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import {
@@ -11,10 +11,13 @@ import {
 import { DashboardPageShell } from "@/components/dashboard/page-shell";
 import { GitHubIcon } from "@/components/shared/github-icon";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError, apiFetch } from "@/lib/api";
+import { usePublicRepositoryRefs } from "@/lib/public-repository";
 import { useBuildConfiguration, useRepository } from "@/lib/repository-intelligence";
 import { useDashboard } from "@/components/dashboard/dashboard-provider";
 import { ProjectSectionView, projectSections } from "./project-section-view";
@@ -38,6 +41,7 @@ interface DeploymentReadiness {
   };
   buildConfiguration: { configured: boolean; autoConfigurable?: boolean };
   execution: { available: boolean };
+  publicGitDeploymentAllowed?: boolean;
 }
 
 const AUTHORIZATION_BLOCKER_MESSAGES: Record<string, string> = {
@@ -53,6 +57,7 @@ const AUTHORIZATION_BLOCKER_MESSAGES: Record<string, string> = {
   GITHUB_RATE_LIMITED: "GitHub rate limit reached. Try again in a few minutes.",
   GITHUB_UNAVAILABLE: "GitHub is temporarily unavailable. Try again shortly.",
   AUTHORIZATION_STALE: "Repository authorization could not be verified. Try again.",
+  PUBLIC_GIT_DEPLOYMENT_DISABLED: "Public repository deployment is disabled by policy.",
 };
 
 type DeployEnvironment = "DEVELOPMENT" | "STAGING" | "PRODUCTION" | "PREVIEW";
@@ -60,21 +65,27 @@ type DeployEnvironment = "DEVELOPMENT" | "STAGING" | "PRODUCTION" | "PREVIEW";
 function DeployControl({ project, branch, canManage }: { project: Project; branch: string; canManage: boolean }) {
   const router = useRouter();
   const queryClient = useQueryClient();
-  const { activeWorkspace } = useDashboard();
+  const { activeWorkspace, switchingWorkspace, workspaceVersion } = useDashboard();
   const workspaceId = activeWorkspace?.id;
+  const publicSource = project.repository?.sourceType === "PUBLIC_GIT";
+  const inputId = useId();
   const build = useBuildConfiguration(project.id, workspaceId);
   const readinessQuery = useQuery({
     queryKey: ["deployment-readiness", workspaceId, project.id, branch, build.data?.configuration?.updatedAt],
     queryFn: ({ signal }) => apiFetch<DeploymentReadiness>(`/projects/${encodeURIComponent(project.id)}/deployment-readiness`, { signal }),
     enabled: Boolean(project.id && workspaceId && canManage && build.isSuccess),
-    refetchInterval: 20_000,
+    refetchInterval: publicSource ? false : 20_000,
+    refetchOnWindowFocus: !publicSource,
   });
   const [open, setOpen] = useState(false);
   const [environment, setEnvironment] = useState<DeployEnvironment>("PRODUCTION");
+  const [publicBranch, setPublicBranch] = useState(branch);
+  const [publicCommit, setPublicCommit] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const inFlight = useRef(false);
   const request = useRef<{ body: string; key: string } | null>(null);
+  const refs = usePublicRepositoryRefs(project.id, workspaceId, branch, open && publicSource);
 
   const readiness = readinessQuery.data;
   const configured = readiness?.buildConfiguration.configured ?? false;
@@ -83,6 +94,7 @@ function DeployControl({ project, branch, canManage }: { project: Project; branc
   const repositoryConnected = readiness?.repository.connected ?? false;
   const repositoryAuthorized = readiness?.repository.authorized ?? false;
   const authorizationBlocker = readiness?.repository.authorizationBlocker ?? null;
+  const policyBlocked = publicSource && readiness?.publicGitDeploymentAllowed === false;
   const configSaved = build.isSuccess && build.data.saved && Boolean(build.data.configuration);
 
   // Eligible when the project is manageable, the repository is
@@ -91,24 +103,27 @@ function DeployControl({ project, branch, canManage }: { project: Project; branc
   // backend reports execution readiness. The server re-validates all of
   // these regardless.
   const buildReady = configured ? configSaved : autoConfigurable;
-  const eligible = canManage && readinessQuery.isSuccess && repositoryConnected && repositoryAuthorized
-    && buildReady && executionAvailable && Boolean(branch);
+  const eligible = canManage && !switchingWorkspace && readinessQuery.isSuccess && repositoryConnected && repositoryAuthorized
+    && buildReady && executionAvailable && !policyBlocked && Boolean(branch);
   const checking = readinessQuery.isPending || build.isPending;
+  const selectionValid = !publicSource || (Boolean(publicBranch.trim()) && (!publicCommit.trim() || /^[0-9a-f]{40}$/i.test(publicCommit.trim())));
 
   const reason = !canManage
     ? "Workspace administrator access is required to deploy."
     : checking
       ? "Checking deployment readiness…"
+      : policyBlocked
+        ? AUTHORIZATION_BLOCKER_MESSAGES.PUBLIC_GIT_DEPLOYMENT_DISABLED
       : readinessQuery.isError || build.isError
         ? "Deployment readiness could not be verified."
       : !repositoryConnected
         ? "Connect an authorized GitHub repository before deploying."
         : !repositoryAuthorized
           ? (authorizationBlocker ? AUTHORIZATION_BLOCKER_MESSAGES[authorizationBlocker] : undefined)
-            ?? "Repository access is not authorized. Reconnect the repository in GitHub."
+            ?? (publicSource ? "Public repository access could not be verified." : "Repository access is not authorized. Reconnect the repository in GitHub.")
           : !branch
             ? "Select a branch before deploying."
-            : !configSaved || !configured
+            : !buildReady
             ? "Save a complete build configuration before deploying."
             : !executionAvailable
               ? "A deployment engine is not available right now."
@@ -118,30 +133,38 @@ function DeployControl({ project, branch, canManage }: { project: Project; branc
     if (!eligible || submitting) return;
     const savedEnvironment = build.data?.configuration?.environment;
     setEnvironment(savedEnvironment ?? "PRODUCTION");
+    setPublicBranch(branch);
+    setPublicCommit("");
     setError("");
     setOpen(true);
   }
 
   async function submit() {
-    if (!eligible || inFlight.current) return;
+    const version = workspaceId ? workspaceVersion(workspaceId) : undefined;
+    if (!workspaceId || version === undefined || !eligible || !selectionValid || inFlight.current) return;
     inFlight.current = true;
     setSubmitting(true);
     setError("");
-    let created = false;
     try {
       const latest = await readinessQuery.refetch({ throwOnError: true });
-      if (!latest.data?.execution.available) {
+      if (workspaceVersion(workspaceId) !== version) return;
+      if (!latest.data?.execution.available || !latest.data.repository.authorized) {
         setError("Deployment readiness changed. Check the project configuration and try again.");
         return;
       }
-      const body = JSON.stringify({ branch, environment });
+      const body = JSON.stringify({
+        branch: publicSource ? publicBranch.trim() : branch,
+        commit: publicSource ? publicCommit.trim() || undefined : undefined,
+        environment,
+      });
       if (request.current?.body !== body) request.current = { body, key: crypto.randomUUID() };
       const result = await apiFetch<{ id: string; status: string; failureMessage?: string | null }>(`/projects/${encodeURIComponent(project.id)}/deployments`, {
         method: "POST",
         headers: { "Idempotency-Key": request.current.key },
         body,
       });
-      created = true;
+      if (workspaceVersion(workspaceId) !== version) return;
+      request.current = null;
       queryClient.setQueryData(["deployment-status", workspaceId, project.id, result.id], {
         status: result.status,
         failureMessage: result.failureMessage ?? null,
@@ -150,16 +173,15 @@ function DeployControl({ project, branch, canManage }: { project: Project; branc
       const query = new URLSearchParams({ deployment: result.id, project: project.id });
       router.push(`/dashboard/logs?${query.toString()}`);
     } catch (cause) {
+      if (workspaceVersion(workspaceId) !== version) return;
       if (cause instanceof ApiError && cause.status === 403) {
         setError(`Deployment request denied. ${cause.message}`);
       } else {
         setError(cause instanceof Error ? cause.message : "The deployment could not be created.");
       }
     } finally {
-      if (!created) {
-        inFlight.current = false;
-        setSubmitting(false);
-      }
+      inFlight.current = false;
+      setSubmitting(false);
     }
   }
 
@@ -169,6 +191,7 @@ function DeployControl({ project, branch, canManage }: { project: Project; branc
     <span title={!eligible ? reason : undefined}>
       <Button variant="outline" size="sm" disabled={!eligible || submitting} onClick={openDialog} aria-label={eligible ? undefined : `Deploy. ${reason}`}><Rocket />Deploy</Button>
     </span>
+    {policyBlocked && <span className="text-xs text-muted-foreground">{AUTHORIZATION_BLOCKER_MESSAGES.PUBLIC_GIT_DEPLOYMENT_DISABLED}</span>}
     <Dialog open={open} onOpenChange={(next) => { if (!submitting) setOpen(next); }}>
       <DialogContent className="max-w-lg">
         <DialogHeader>
@@ -178,19 +201,36 @@ function DeployControl({ project, branch, canManage }: { project: Project; branc
         <dl className="grid gap-3 text-sm sm:grid-cols-[auto_minmax(0,1fr)]">
           <dt className="text-muted-foreground">Repository</dt>
           <dd className="min-w-0 [overflow-wrap:anywhere] font-medium">{project.repository?.fullName ?? "Connected repository"}</dd>
-          <dt className="text-muted-foreground">Branch</dt>
-          <dd className="min-w-0 [overflow-wrap:anywhere] font-mono">{branch}</dd>
+          <dt className="text-muted-foreground">{publicSource ? <Label htmlFor={`${inputId}-branch`}>Branch</Label> : "Branch"}</dt>
+          <dd className="min-w-0 [overflow-wrap:anywhere] font-mono">
+            {publicSource ? <>
+              <Input id={`${inputId}-branch`} list={`${inputId}-branches`} autoComplete="off" spellCheck={false}
+                value={publicBranch} disabled={submitting} maxLength={255}
+                onChange={(event) => { setPublicBranch(event.target.value); setPublicCommit(""); }} />
+              <datalist id={`${inputId}-branches`}>{refs.data?.branches.map(({ name }) => <option key={name} value={name} />)}</datalist>
+              {refs.isError && <p className="mt-1 font-sans text-xs text-muted-foreground">Branch suggestions are unavailable. You can enter the branch name.</p>}
+            </> : branch}
+          </dd>
+          {publicSource && <>
+            <dt className="text-muted-foreground"><Label htmlFor={`${inputId}-commit`}>Commit SHA</Label></dt>
+            <dd className="min-w-0 space-y-1">
+              <Input id={`${inputId}-commit`} className="font-mono" maxLength={40} spellCheck={false} autoComplete="off"
+                placeholder="Latest on selected branch" value={publicCommit} disabled={submitting}
+                aria-describedby={`${inputId}-commit-help`} onChange={(event) => setPublicCommit(event.target.value)} />
+              <p id={`${inputId}-commit-help`} className="text-xs text-muted-foreground">Optional. Enter a full 40-character SHA on the selected branch to pin a specific commit.</p>
+            </dd>
+          </>}
           <dt className="text-muted-foreground">Environment</dt>
           <dd><select aria-label="Deployment environment" value={environment} disabled={submitting} onChange={(event) => setEnvironment(event.target.value as DeployEnvironment)} className="h-9 w-full rounded-md border bg-background px-2 text-sm sm:w-auto">{(["DEVELOPMENT", "STAGING", "PRODUCTION", "PREVIEW"] as const).map((value) => <option key={value} value={value}>{value.charAt(0) + value.slice(1).toLowerCase()}</option>)}</select></dd>
           <dt className="text-muted-foreground">Build configuration</dt>
           <dd className="min-w-0 space-y-1 [overflow-wrap:anywhere]">
-            {configuration ? <><p className="font-medium">{configuration.framework ?? "Custom build"}{configuration.runtime ? ` · ${configuration.runtime}` : ""}</p>{configuration.dockerfilePath ? <p className="text-xs text-muted-foreground">Dockerfile: {configuration.dockerfilePath}</p> : configuration.buildCommand ? <p className="text-xs text-muted-foreground">Build: {configuration.buildCommand}</p> : null}</> : <span className="text-muted-foreground">Saved configuration</span>}
+            {configuration ? <><p className="font-medium">{configuration.framework ?? "Custom build"}{configuration.runtime ? ` · ${configuration.runtime}` : ""}</p>{configuration.dockerfilePath ? <p className="text-xs text-muted-foreground">Dockerfile: {configuration.dockerfilePath}</p> : configuration.buildCommand ? <p className="text-xs text-muted-foreground">Build: {configuration.buildCommand}</p> : null}</> : <span className="text-muted-foreground">Auto-detect on deployment</span>}
           </dd>
         </dl>
         {(error || !eligible) && <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm text-destructive">{error || reason}</p>}
         <DialogFooter>
           <Button type="button" variant="outline" disabled={submitting} onClick={() => setOpen(false)}>Cancel</Button>
-          <Button type="button" disabled={!eligible || submitting} onClick={() => void submit()}>{submitting ? "Deploying…" : "Deploy now"}</Button>
+          <Button type="button" disabled={!eligible || !selectionValid || submitting} onClick={() => void submit()}>{submitting ? "Deploying…" : "Deploy now"}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -260,9 +300,9 @@ export default function ProjectDetailsPage() {
   }
 
   const storedRepository = project?.repository;
-  const liveRepository = useRepository(params.id, storedRepository ? activeWorkspace?.id : undefined);
+  const liveRepository = useRepository(params.id, storedRepository && storedRepository.sourceType !== "PUBLIC_GIT" ? activeWorkspace?.id : undefined);
   const repository = liveRepository.data ?? storedRepository;
-  const repositoryUrl = liveRepository.data?.repositoryUrl ?? (repository?.fullName ? `https://github.com/${repository.fullName}` : null);
+  const repositoryUrl = liveRepository.data?.repositoryUrl ?? storedRepository?.canonicalUrl ?? (repository?.fullName ? `https://github.com/${repository.fullName}` : null);
   const visibleSectionCount = useSyncExternalStore(subscribeToNavigationWidth, () => window.matchMedia(wideNavigation).matches ? 5 : 2, () => 2);
   const currentSection = projectSections.find((item) => item.id === section) ?? projectSections[0];
   const activeSection = currentSection.id;

@@ -313,12 +313,12 @@ export function parseDockerfileInstructions(
 // Instruction flag parsing
 // ==================================================
 
-interface InstructionFlag {
+export interface InstructionFlag {
   name: string;
   value: string | null;
 }
 
-interface ParsedInstructionArguments {
+export interface ParsedInstructionArguments {
   flags: InstructionFlag[];
   arguments: string;
 }
@@ -330,7 +330,7 @@ interface ParsedInstructionArguments {
  * because their interpretation can differ between
  * Dockerfile frontend implementations.
  */
-function parseInstructionFlags(
+export function parseInstructionFlags(
   rest: string,
 ): ParsedInstructionArguments {
   const flags: InstructionFlag[] = [];

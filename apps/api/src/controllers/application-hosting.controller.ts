@@ -52,7 +52,7 @@ async function readHosting(req: Request, res: Response) {
       select: {
         id: true,
         repository: {
-          select: { provider: true, fullName: true, installation: { select: { status: true } } },
+          select: { provider: true, fullName: true, externalId: true, sourceType: true, isArchived: true, installation: { select: { status: true } } },
         },
       },
     }),
@@ -105,7 +105,7 @@ async function requestHosting(req: Request, res: Response, promote: boolean) {
     select: {
       id: true,
       repository: {
-        select: { provider: true, fullName: true, installation: { select: { status: true } } },
+        select: { provider: true, fullName: true, externalId: true, sourceType: true, isArchived: true, installation: { select: { status: true } } },
       },
     },
   });

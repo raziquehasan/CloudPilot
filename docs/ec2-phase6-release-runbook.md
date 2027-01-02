@@ -4,7 +4,7 @@ Use this procedure for a newly signed Phase 6 release on the production control-
 
 ## Pin the release identity
 
-Fill these once from the merged `main` commit and the independently reviewed run. Every later block verifies them.
+Fill these once from the exact merged `main` commit and reviewed run. The [routine release-approval governance](release-approval-governance.md) permits documented solo-owner risk acceptance for eligible human artifact review while preserving independent cryptographic trust pins and every existing verification and activation gate. Every later block verifies the original pins.
 
 ```bash
 PHASE6_COMMIT=<full 40-hex merged commit>
@@ -105,6 +105,23 @@ systemctl list-jobs --no-pager
 ```
 
 The operational manifest and env file must remain root-owned `0600`, the drop-ins must still sort after the release overlay, and no unexpected trailing `EnvironmentFile` may exist. Any drift here fails `record-settings` later — resolve it before requesting the window.
+
+### Worker workspace storage prerequisite
+
+`cloudpilot-worker` (a dedicated non-root user) must be able to traverse `/var/lib` to reach its workspace root. The host keeps `/var/lib` at `0710 root:root` with a traverse-only ACL for the worker; verify it survived any host maintenance before cutover:
+
+```bash
+namei -l /var/lib/cloudpilot-worker/workspaces | tail -3
+sudo -u cloudpilot-worker test -x /var/lib && sudo -u cloudpilot-worker test -d /var/lib/cloudpilot-worker/workspaces
+```
+
+If traversal was lost, restore it without loosening listing permissions:
+
+```bash
+sudo setfacl -m u:cloudpilot-worker:--x /var/lib
+```
+
+The worker heartbeat advertises `workspaceStorage` only while the probe succeeds; while it is false the API rejects public-git deployments and reports the capability as unavailable, so a regression is fail-closed rather than silent.
 
 ## Block 3 — Retained workload approval and network evidence
 

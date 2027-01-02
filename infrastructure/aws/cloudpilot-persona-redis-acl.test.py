@@ -1,5 +1,6 @@
 import importlib.util
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 path = Path("infrastructure/aws/cloudpilot-persona-redis-acl.py")
@@ -72,6 +73,45 @@ class RedisCompatibilityTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             acl.verify_acl(identity, identity)
+
+
+class RedisReplyTests(unittest.TestCase):
+    TARGET = ("127.0.0.1", 6379, "fixture", "fixture-password")
+
+    def reply(self, stdout, stderr=""):
+        result = type("Result", (), {"stdout": stdout, "stderr": stderr})()
+        return patch.object(acl.subprocess, "run", return_value=result)
+
+    def test_json_reply_returned(self):
+        with self.reply('"PONG"\n'):
+            self.assertEqual(acl.redis_call(self.TARGET, "PING"), "PONG")
+
+    def test_bulk_string_reply_returned_as_json(self):
+        with self.reply('"id=1 addr=127.0.0.1:1 name=client\\n"\n'):
+            self.assertIsInstance(
+                acl.redis_call(self.TARGET, "CLIENT", "LIST"), str)
+
+    def test_error_reply_raises_reply_error(self):
+        with self.reply('error:"ERR This user has no permissions to run the '
+                        '\'acl|dryrun\' command"\n'):
+            with self.assertRaises(acl.RedisReplyError) as caught:
+                acl.redis_call(self.TARGET, "ACL", "DRYRUN", "u", "FLUSHALL")
+        self.assertTrue(str(caught.exception).startswith(
+            "ERR This user has no permissions"))
+
+    def test_malformed_reply_fails_closed(self):
+        for stdout in ("", "not json\n", "{"):
+            with self.reply(stdout):
+                with self.assertRaises(acl.RedisReplyError):
+                    acl.redis_call(self.TARGET, "PING")
+
+    def test_stderr_rejected(self):
+        with self.reply('"PONG"\n', stderr="warning\n"):
+            with self.assertRaises(ValueError):
+                acl.redis_call(self.TARGET, "PING")
+
+    def test_reply_error_is_value_error(self):
+        self.assertTrue(issubclass(acl.RedisReplyError, ValueError))
 
 
 if __name__ == "__main__":

@@ -11,8 +11,12 @@ pass. An incomplete pass pauses new runtime-job claims on that worker until a
 subsequent complete pass. In-flight jobs retain their existing leases, deadlines,
 and cancellation handling. Shutdown aborts inspection, stops the loop, and waits
 for its tracked work. Database scan and settlement transactions have their own
-bounded deadlines. An inventory over the configured limit fails closed without
-processing a truncated snapshot. Review capacity before increasing limits.
+bounded deadlines. Ordinary reconciliation fails closed when the inventory
+exceeds the configured limit. With infrastructure boot recovery enabled, the
+limit is the page size. The Worker processes pages in runtime ID order within
+the same pass deadline. It opens the runtime queue only after a complete pass
+across all pages with no unavailable observations. Review capacity before
+increasing limits or the pass deadline.
 
 | Configuration | Default |
 | --- | ---: |

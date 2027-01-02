@@ -342,6 +342,91 @@ test("dockerfile validator rejects a dockerfile without FROM", async () => {
   });
 });
 
+test("dockerfile validator rejects COPY of context-excluded files", async () => {
+  await withTempDir(async (root) => {
+    const path = join(root, "Dockerfile");
+
+    for (const content of [
+      "FROM node:20\nCOPY .npmrc /app/.npmrc",
+      "FROM node:20\nCOPY config/.env.production /app/env",
+      "FROM node:20\nCOPY secrets/api.pem /run/secrets.pem",
+      "FROM node:20\nADD . /app\nCOPY id_rsa /keys",
+    ]) {
+      await writeFile(path, content);
+
+      await assert.rejects(
+        validateDockerfile(path),
+        expectBuildError("BUILD_CONTEXT_FILE_EXCLUDED"),
+      );
+    }
+  });
+});
+
+test("dockerfile validator allows excluded names outside built stages", async () => {
+  await withTempDir(async (root) => {
+    const path = join(root, "Dockerfile");
+
+    // The excluded COPY lives in a stage that is not the
+    // requested target and is not a dependency of it.
+    await writeFile(
+      path,
+      "FROM node:20 AS unused\nCOPY .npmrc /app/.npmrc\n" +
+        "FROM node:20 AS final\nRUN echo ok",
+    );
+
+    await assert.doesNotReject(
+      validateDockerfile(path, { target: "final" }),
+    );
+
+    // Without a target the builder produces the final
+    // stage only, so the unused stage is still skipped.
+    await assert.doesNotReject(validateDockerfile(path));
+
+    // When the excluded COPY is in the stage that is
+    // actually built, validation must reject it.
+    await writeFile(
+      path,
+      "FROM node:20 AS base\nRUN echo ok\n" +
+        "FROM node:20\nCOPY --from=base /app /app\nCOPY .npmrc /app/.npmrc",
+    );
+
+    await assert.rejects(
+      validateDockerfile(path),
+      expectBuildError("BUILD_CONTEXT_FILE_EXCLUDED"),
+    );
+  });
+});
+
+test("dockerfile validator allows --from stage copies of excluded names", async () => {
+  await withTempDir(async (root) => {
+    const path = join(root, "Dockerfile");
+
+    await writeFile(
+      path,
+      "FROM node:20 AS build\nRUN touch .npmrc\n" +
+        "FROM node:20\nCOPY --from=build /app/.npmrc /app/.npmrc",
+    );
+
+    await assert.doesNotReject(validateDockerfile(path));
+  });
+});
+
+test("dockerfile validator ignores non-excluded and wildcard sources", async () => {
+  await withTempDir(async (root) => {
+    const path = join(root, "Dockerfile");
+
+    for (const content of [
+      "FROM node:20\nCOPY package.json .npmrc.example /app/",
+      "FROM node:20\nCOPY src/ /app/src",
+      "FROM node:20\nCOPY *.json /app/",
+    ]) {
+      await writeFile(path, content);
+
+      await assert.doesNotReject(validateDockerfile(path));
+    }
+  });
+});
+
 // --------------------------------------------------
 // Build context tests
 // --------------------------------------------------

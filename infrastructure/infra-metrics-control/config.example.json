@@ -1,0 +1,13 @@
+{
+  "postgres": {
+    "user": "cloudpilot_metrics",
+    "password": "REPLACE_WITH_POSTGRES_METRICS_PASSWORD",
+    "port": 5433,
+    "database": "cloudpilot"
+  },
+  "redis": {
+    "username": "cloudpilot_metrics",
+    "password": "REPLACE_WITH_REDIS_METRICS_PASSWORD",
+    "port": 6379
+  }
+}

@@ -14,6 +14,7 @@ const slugify = (value: string) => value.toLowerCase().normalize("NFKD").replace
 const projectDetailsInclude = {
   repository: { select: {
     id: true, provider: true, externalId: true, name: true, fullName: true, defaultBranch: true,
+    sourceType: true, canonicalUrl: true, importedCommitSha: true,
     selectedBranch: true, language: true, isPrivate: true, createdAt: true, updatedAt: true,
     installation: { select: { accountLogin: true, accountType: true, status: true, repositorySelection: true } },
   } },
@@ -75,7 +76,10 @@ async function overview(req: Request, res: Response) {
   const [projects, deployments, succeeded, failed, recentDeployments, admission, workerAvailable, heartbeats, installations] = await Promise.all([
     prisma.project.count({ where: { workspaceId: member.workspaceId } }),
     prisma.deployment.count({ where: { workspaceId: member.workspaceId } }),
-    prisma.deployment.count({ where: { workspaceId: member.workspaceId, status: "SUCCEEDED" } }),
+    // RUNNING is the steady live state; SUCCEEDED is a terminal status that
+    // no transition currently reaches, so counting only SUCCEEDED always
+    // reports zero for healthy deployments.
+    prisma.deployment.count({ where: { workspaceId: member.workspaceId, status: { in: ["RUNNING", "SUCCEEDED"] } } }),
     prisma.deployment.count({ where: { workspaceId: member.workspaceId, status: "FAILED" } }),
     prisma.deployment.findMany({ where: { workspaceId: member.workspaceId }, orderBy: { createdAt: "desc" }, take: 8, select: { id: true, status: true, environment: true, createdAt: true, project: { select: { name: true } } } }),
     prisma.maintenanceAdmission.findUnique({ where: { singleton: true }, select: { open: true } }).catch(() => null),

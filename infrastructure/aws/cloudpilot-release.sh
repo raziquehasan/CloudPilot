@@ -355,8 +355,8 @@ if len(key) != 32:
 override = sys.argv[2]
 release_roots = set(sys.argv[3:5])
 unit, verify_flags, transition, inputs, phase6, previous_overlay = sys.argv[5:11]
-ops_manifest, ops_policy_path, release_commit = sys.argv[11:14]
-expected = set(sys.argv[14:])
+ops_manifest, ops_policy_path, release_commit, previous_commit = sys.argv[11:15]
+expected = set(sys.argv[15:])
 ops_policy = runpy.run_path(ops_policy_path)
 role = unit.removeprefix("cloudpilot-").removesuffix(".service")
 try:
@@ -489,7 +489,21 @@ if disabled:
     try:
         features = runpy.run_path(os.path.join(os.path.dirname(ops_policy_path),
                                                "cloudpilot-release-features.py"))
-        approved = features["activations"](inputs, release_commit).get(
+        policy_inputs, policy_commit = inputs, release_commit
+        if phase6 == "yes" and transition != "target":
+            if transition not in ("baseline", "legacy"):
+                raise ValueError("invalid feature policy transition")
+            if not re.fullmatch(r"[a-f0-9]{40}", previous_commit):
+                raise ValueError("invalid previous feature policy commit")
+            policy_inputs = os.path.join(os.path.dirname(inputs),
+                                         "release-phase6-" + previous_commit)
+            policy_commit = previous_commit
+        policy_reader = (
+            features["previous_activations"]
+            if phase6 == "yes" and transition != "target"
+            else features["activations"]
+        )
+        approved = policy_reader(policy_inputs, policy_commit).get(
             unit.removeprefix("cloudpilot-").removesuffix(".service"), {})
     except (OSError, ValueError, KeyError) as error:
         raise ValueError("unapproved feature activation policy") from error
@@ -499,7 +513,28 @@ if disabled:
 for name, value in sorted(settings.items()):
     payload = json.dumps([name, value], ensure_ascii=True, separators=(",", ":"))
     print(name, hmac.new(key, payload.encode(), hashlib.sha256).hexdigest())
-' "$state/fingerprint-key" "$(override "$unit")" "$old" "$new" "$unit" "$verify_flags" "$transition" "$inputs" "$phase6" "$previous_overlay" "$ops_manifest" "$toolkit/cloudpilot-release-console-config.py" "$new_sha" "${properties[@]}" "${commands[@]}"
+' "$state/fingerprint-key" "$(override "$unit")" "$old" "$new" "$unit" "$verify_flags" "$transition" "$inputs" "$phase6" "$previous_overlay" "$ops_manifest" "$toolkit/cloudpilot-release-console-config.py" "$new_sha" "$old_sha" "${properties[@]}" "${commands[@]}"
+}
+
+# Verify the candidate feature policy covers the effective gated flags before
+# any interruption. The post-switch overlay is substituted for the previous
+# one so the check sees the configuration the units will run with.
+check_feature_policy() {
+  step='feature-policy-preflight'
+  local unit role old_overlay dump_dir
+  dump_dir=$(mktemp -d /run/cloudpilot-feature-policy.XXXXXX) || return 1
+  chmod 700 "$dump_dir"
+  for unit in "${units[@]}"; do
+    role=${unit#cloudpilot-}
+    role=${role%.service}
+    old_overlay=$(approved_previous_overlay "$unit") || { rm -rf -- "$dump_dir"; return 1; }
+    unit_property_dump "$unit" >"$dump_dir/$role.dump" || { rm -rf -- "$dump_dir"; return 1; }
+    printf '%s\n%s\n' "$old_overlay" "$inputs/$role.env" >"$dump_dir/$role.overlays" ||
+      { rm -rf -- "$dump_dir"; return 1; }
+  done
+  python3 -I "$toolkit/cloudpilot-release-features.py" check-effective \
+    "$inputs" "$new_sha" "$dump_dir" || { rm -rf -- "$dump_dir"; return 1; }
+  rm -rf -- "$dump_dir"
 }
 
 verify_settings() {
@@ -787,6 +822,16 @@ verify_hosting_edge() {
   bounded 10s nginx -t >/dev/null || fail
   [[ -f /etc/nginx/conf.d/cloudpilot-workloads.conf && ! -L /etc/nginx/conf.d/cloudpilot-workloads.conf &&
      $(stat -c '%u:%a' /etc/nginx/conf.d/cloudpilot-workloads.conf) == 0:644 ]] || fail
+}
+
+verify_console_access() {
+  if [[ $phase6 == yes && ( -e /etc/nginx/cloudpilot/console-access || -L /etc/nginx/cloudpilot/console-access ||
+                            -e /etc/systemd/system/nginx.service.d/90-cloudpilot-console-access.conf ) ]]; then
+    local access_manager=/usr/local/libexec/cloudpilot/console-access.py
+    step='console-access-integrity'
+    [[ -f $access_manager && ! -L $access_manager && $(stat -c '%u:%a:%h' "$access_manager") == 0:644:1 ]] || fail
+    bounded 60s python3 -I "$access_manager" verify-live >/dev/null || fail
+  fi
 }
 
 verify_hosting_gateway() {
@@ -1323,6 +1368,10 @@ exec 9</var/lib
 step='transaction-lock'
 flock -n 9 || fail
 
+# The independently approved ingress generation is host state, shared by all
+# application pins. Verify it under the release lock before any transition.
+verify_console_access
+
 # Dedicated Alerts must be deactivated before changing releases.
 step=dedicated-alerts-interlock
 alerts_state=/var/lib/cloudpilot-alerts-activation
@@ -1384,6 +1433,7 @@ elif [[ $mode == recover-migration ]]; then
   verify_migration_recovery_state
   check_evidence release
   check_evidence drain
+  verify_console_access
   step='record-migration-recovery'
   receipt=$(mktemp "$state/.migration-verified.XXXXXXXX")
   recovery_receipt "$toolkit_digest" >"$receipt"
@@ -1407,6 +1457,7 @@ elif [[ $mode != rollback && $mode != resume ]]; then
   step='release-stage-verification'
   check_stage
   if [[ $phase6 == yes ]]; then
+    check_feature_policy || fail
     timed 'Hosting edge verification' verify_hosting_edge
     step='phase6-baseline'
     baseline_started=$SECONDS
@@ -1536,6 +1587,7 @@ elif [[ $mode != rollback && $mode != resume ]]; then
   for unit in "${units[@]}"; do live_unit "$unit" "$new" || fail; done
   no_jobs || fail
   dependencies_unchanged || fail
+  verify_console_access
   printf 'Staged release verified. Keep the transaction directory for rollback. Reopen submissions only as approved.\n'
 elif [[ $mode == resume ]]; then
   transaction=yes
@@ -1663,6 +1715,7 @@ elif [[ $mode == resume ]]; then
 
   no_jobs || fail
   dependencies_unchanged || fail
+  verify_console_access
   printf 'Resumed release verified. Keep submissions blocked until approved.\n'
 else
   step=rollback-preconditions
@@ -1737,6 +1790,7 @@ else
   done
   no_jobs || fail
   dependencies_unchanged || fail
+  verify_console_access
   step=record-verified-rollback
   touch -- "$state/rollback-verified"
   if [[ $phase6 == yes ]]; then printf 'Previous Worker remains stopped under the sealed barrier.\n'; fi
