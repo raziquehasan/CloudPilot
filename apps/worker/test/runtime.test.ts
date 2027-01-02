@@ -39,6 +39,7 @@ import {
   probeTcp,
 } from "../src/runtime/runtime-readiness.js";
 import { managedContainerSecurityArgs, readDockerRuntimeCapabilities } from "../src/runtime/docker-runtime-client.js";
+import { healthPathFromSnapshot } from "../src/health/http-health.js";
 import type { RuntimeExecutor } from "../src/runtime/runtime-executor.js";
 import type { Job } from "bullmq";
 import type { QueueJob } from "@cloudpilot/queue";
@@ -887,4 +888,19 @@ test("probeTcp resolves false for a closed loopback port", async () => {
   );
 
   assert.equal(reachable, false);
+});
+
+test("snapshot health path accepts safe paths and rejects unsafe values", () => {
+  assert.equal(healthPathFromSnapshot({ healthPath: "/api/health" }), "/api/health");
+  assert.equal(healthPathFromSnapshot({ healthPath: "/" }), "/");
+  for (const snapshot of [
+    null, undefined, "health", 42, [], {},
+    { healthPath: null }, { healthPath: 7 },
+    { healthPath: "health" }, { healthPath: "//evil.example/" },
+    { healthPath: "http://evil.example/" }, { healthPath: "/a/../b" },
+    { healthPath: "/a/./b" }, { healthPath: "/health?x=1" },
+    { healthPath: `/${"a".repeat(300)}` },
+  ]) {
+    assert.equal(healthPathFromSnapshot(snapshot), undefined);
+  }
 });

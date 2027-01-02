@@ -12,6 +12,7 @@ export interface HealthRuntime {
   containerPort: number;
   host: string;
   port: number;
+  healthPath?: string | undefined;
 }
 
 export interface RuntimeHealthObservation {

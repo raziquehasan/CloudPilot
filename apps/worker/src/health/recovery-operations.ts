@@ -79,7 +79,7 @@ export async function verifyRecoveryRestart(options: {
   for (let attempt = 0; attempt < 3; attempt++) {
     if (attempt > 0) await delay(1_000 * attempt, undefined, { signal }).catch(() => {});
     if (signal.aborted) return fail("RECOVERY_TIMEOUT");
-    const observation = await probeRuntime(scope, runtime, inspect, undefined, signal);
+    const observation = await probeRuntime(scope, runtime, inspect, runtime.healthPath, signal);
     if (signal.aborted) return fail("RECOVERY_TIMEOUT");
     if (!observation) return fail("RECOVERY_RESTART_UNCERTAIN");
     if (observation.docker?.startedAt !== verifiedEpoch) return fail("RECOVERY_RESTART_UNCERTAIN");

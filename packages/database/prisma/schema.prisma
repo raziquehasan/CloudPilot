@@ -342,6 +342,7 @@ model ProjectBuildConfiguration {
   startCommand         String?                @db.Text
   dockerfilePath       String?                @db.VarChar(500)
   applicationPort      Int?
+  healthPath           String?                @db.VarChar(256)
   buildTimeoutSeconds Int?                   @db.Integer
   environment          DeploymentEnvironment?
   project              Project                @relation(fields: [workspaceId, projectId], references: [workspaceId, id], onDelete: Cascade)
