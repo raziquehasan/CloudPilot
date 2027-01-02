@@ -595,6 +595,13 @@ ALTER TABLE public.github_installations OWNER TO {executor};
             migrate.run("baseline", ROOT, config, True)
             migrate.run("closed", ROOT, config, True)
             migrate.run("settled", ROOT, config, True)
+            ledger_snapshot = "SELECT migration_name, checksum, finished_at FROM public._prisma_migrations ORDER BY migration_name, started_at;"
+            before = sql(ledger_snapshot, database).stdout
+            with (patch.object(migrate, "deploy", side_effect=AssertionError("migration replayed")),
+                  patch.object(migrate, "grant_hosting_access", side_effect=AssertionError("grants replayed"))):
+                migrate.run("deploy", ROOT, config, True)
+                migrate.run("deploy", ROOT, config, True)
+            self.assertEqual(sql(ledger_snapshot, database).stdout, before)
 
             def refuses():
                 with self.assertRaisesRegex(migrate.Refusal, "hosting-containment-mismatch"):
@@ -736,6 +743,10 @@ GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {executor};
         self.assertEqual(sql(f"SELECT has_column_privilege('{worker}', 'public.projects', 'id', 'UPDATE'), "
                              f"has_column_privilege('{worker}', 'public.projects', 'name', 'UPDATE'), "
                              f"has_column_privilege('{worker}', 'public.projects', 'id', 'UPDATE WITH GRANT OPTION');"), "t|f|f")
+        snapshot = "SELECT attname, attacl FROM pg_attribute WHERE attrelid = 'public.projects'::regclass AND attnum > 0 ORDER BY attnum;"
+        granted = sql(snapshot)
+        migrate.grant_hosting_access(target)
+        self.assertEqual(sql(snapshot), granted)
 
 
 if __name__ == "__main__":
