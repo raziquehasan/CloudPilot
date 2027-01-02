@@ -354,9 +354,19 @@ GRANT SELECT, INSERT, UPDATE ON public.application_routes TO {roles};
 -- phase-6 grant verification probe still fails closed if a
 -- production database is missing the privilege.
 DO $$
+DECLARE
+  role_name text;
 BEGIN
   IF to_regclass('public.projects') IS NOT NULL THEN
-    EXECUTE 'GRANT UPDATE (id) ON public.projects TO {roles}';
+    FOREACH role_name IN ARRAY ARRAY['{target["api_db_role"]}', '{target["worker_db_role"]}'] LOOP
+      -- An existing effective privilege needs no grant option on the executor.
+      IF NOT has_column_privilege(role_name, 'public.projects', 'id', 'UPDATE') THEN
+        EXECUTE format('GRANT UPDATE (id) ON public.projects TO %I', role_name);
+        IF NOT has_column_privilege(role_name, 'public.projects', 'id', 'UPDATE') THEN
+          RAISE EXCEPTION 'Missing required project lock privilege';
+        END IF;
+      END IF;
+    END LOOP;
   END IF;
 END $$;
 -- API recovery/readiness probes read the migration ledger;

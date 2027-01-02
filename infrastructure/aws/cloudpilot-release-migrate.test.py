@@ -595,6 +595,13 @@ ALTER TABLE public.github_installations OWNER TO {executor};
             migrate.run("baseline", ROOT, config, True)
             migrate.run("closed", ROOT, config, True)
             migrate.run("settled", ROOT, config, True)
+            ledger_snapshot = "SELECT migration_name, checksum, finished_at FROM public._prisma_migrations ORDER BY migration_name, started_at;"
+            before = sql(ledger_snapshot, database).stdout
+            with (patch.object(migrate, "deploy", side_effect=AssertionError("migration replayed")),
+                  patch.object(migrate, "grant_hosting_access", side_effect=AssertionError("grants replayed"))):
+                migrate.run("deploy", ROOT, config, True)
+                migrate.run("deploy", ROOT, config, True)
+            self.assertEqual(sql(ledger_snapshot, database).stdout, before)
 
             def refuses():
                 with self.assertRaisesRegex(migrate.Refusal, "hosting-containment-mismatch"):
@@ -689,6 +696,57 @@ CREATE ROLE cloudpilot_worker_probe NOLOGIN;
         # not silently applied to a missing relation.
         self.assertEqual(sql(
             "SELECT to_regclass('public.projects');", database).stdout.strip(), "")
+
+    def test_existing_project_lock_privileges_need_no_grant_option(self):
+        port = int(os.environ["FIXTURE_POSTGRES_PORT"])
+        suffix = uuid4().hex[:8]
+        database = f"cloudpilot_project_grant_{suffix}"
+        executor, api, worker = (f"{role}_{suffix}" for role in ("executor", "api", "worker"))
+        env = dict(migrate.ENV, PGHOST="127.0.0.1", PGPORT=str(port))
+
+        def sql(statement, db=database, role="postgres", password="fixture-admin"):
+            return subprocess.run(["/usr/bin/psql", "-XwqAt", "-F", "|", "-v", "ON_ERROR_STOP=1"],
+                                  env=dict(env, PGDATABASE=db, PGUSER=role, PGPASSWORD=password),
+                                  input=statement, text=True, capture_output=True, check=True, timeout=15).stdout.strip()
+
+        for role in (executor, api, worker):
+            sql(f"CREATE ROLE {role} LOGIN PASSWORD 'fixture-grants';", "fixture")
+            self.addCleanup(sql, f"DROP ROLE {role};", "fixture")
+        sql(f"CREATE DATABASE {database};", "fixture")
+        self.addCleanup(sql, f"DROP DATABASE {database};", "fixture")
+        sql(f"""
+CREATE TABLE public.projects (id uuid PRIMARY KEY, name text);
+CREATE TABLE public.application_routes (id uuid PRIMARY KEY);
+ALTER TABLE public.application_routes OWNER TO {executor};
+GRANT UPDATE ON public.projects TO {api};
+GRANT UPDATE (id) ON public.projects TO {worker};
+GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {executor};
+""")
+        oid, system_id = map(int, sql("SELECT oid, (SELECT system_identifier FROM pg_control_system()) "
+                                     "FROM pg_database WHERE datname=current_database();").split("|"))
+        target = dict(database=database, user=executor, password="fixture-grants", port=port,
+                      database_oid=oid, system_identifier=system_id, api_db_role=api, worker_db_role=worker)
+        with self.assertRaises(subprocess.CalledProcessError):
+            sql(f"GRANT UPDATE (id) ON public.projects TO {api}, {worker};",
+                role=executor, password="fixture-grants")
+        migrate.grant_hosting_access(target)
+        self.assertEqual(sql(f"SELECT has_column_privilege('{worker}', 'public.projects', 'id', 'UPDATE'), "
+                             f"has_column_privilege('{worker}', 'public.projects', 'name', 'UPDATE');"), "t|f")
+        sql(f"REVOKE UPDATE (id) ON public.projects FROM {worker}; "
+            f"REVOKE UPDATE ON public.application_routes FROM {worker};")
+        with self.assertRaises(subprocess.CalledProcessError):
+            migrate.grant_hosting_access(target)
+        self.assertEqual(sql(f"SELECT has_column_privilege('{worker}', 'public.projects', 'id', 'UPDATE'), "
+                             f"has_table_privilege('{worker}', 'public.application_routes', 'UPDATE');"), "f|f")
+        sql(f"GRANT UPDATE (id) ON public.projects TO {executor} WITH GRANT OPTION;")
+        migrate.grant_hosting_access(target)
+        self.assertEqual(sql(f"SELECT has_column_privilege('{worker}', 'public.projects', 'id', 'UPDATE'), "
+                             f"has_column_privilege('{worker}', 'public.projects', 'name', 'UPDATE'), "
+                             f"has_column_privilege('{worker}', 'public.projects', 'id', 'UPDATE WITH GRANT OPTION');"), "t|f|f")
+        snapshot = "SELECT attname, attacl FROM pg_attribute WHERE attrelid = 'public.projects'::regclass AND attnum > 0 ORDER BY attnum;"
+        granted = sql(snapshot)
+        migrate.grant_hosting_access(target)
+        self.assertEqual(sql(snapshot), granted)
 
 
 if __name__ == "__main__":
