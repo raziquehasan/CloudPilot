@@ -52,6 +52,7 @@ PHASE6_TOOLKIT = (
     "docs/production-console-access.md",
     "infrastructure/aws/cloudpilot-release-phase6.py",
     "infrastructure/aws/cloudpilot-backend-release.py",
+    "infrastructure/aws/cloudpilot-backend-handoff.py",
     "infrastructure/aws/cloudpilot-firewall-snapshot.sh",
     "infrastructure/aws/cloudpilot-release-hosting-schema.json",
     "infrastructure/aws/workload-hosting",
