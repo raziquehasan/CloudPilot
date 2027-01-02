@@ -10,11 +10,14 @@ import os
 from pathlib import Path
 import re
 import runpy
+import socket
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+from urllib.parse import urlencode
 
 UNIT = "cloudpilot-execution-backend-sealed.service"
 SYSTEMD = Path("/etc/systemd/system")
@@ -134,7 +137,7 @@ def valid_scope(scope):
           "identical-handoff-targets")
 
 
-def authorize(bundle, trust, host, now):
+def signed_authorization(bundle, trust, now):
     directory(bundle, private=True)
     directory(trust.parent)
     directory(trust)
@@ -146,8 +149,7 @@ def authorize(bundle, trust, host, now):
     regular(signature, 8192)
     backend["release"]["verify_signature"](raw, signature, pub, pin)
     doc = read_json(raw)
-    check(isinstance(doc, dict) and set(doc) == {"format", "action", "issued", "expires", "scope", "barrier"}
-          and doc["format"] == "cloudpilot-backend-handoff-v1" and doc["action"] in {"apply", "rollback"},
+    check(isinstance(doc, dict) and set(doc) == {"format", "action", "issued", "expires", "scope", "barrier"},
           "invalid-handoff-authorization")
     barrier = doc["barrier"]
     check(isinstance(barrier, dict) and set(barrier) == {"epoch", "reference"}
@@ -157,15 +159,29 @@ def authorize(bundle, trust, host, now):
     issued, expires = doc["issued"], doc["expires"]
     check(type(issued) is int and type(expires) is int and issued <= now < expires <= issued + 3600,
           "expired-or-invalid-handoff-authorization")
+    return doc, pub, pin
+
+
+def receipt_image(bundle, trust, side, target, *, container=None, reference_only=False):
+    pub, pin = trust
+    receipt, sig = bundle / (side + ".json"), bundle / (side + ".sig")
+    check(sha(regular(receipt, 4096)) == target["receipt_sha256"], "handoff-receipt-digest-mismatch")
+    regular(sig, 8192)
+    if reference_only:
+        return backend["approved_image"](target["commit"], receipt, sig, pub, pin, reference_only=True)
+    return backend["approved_image"](target["commit"], receipt, sig, pub, pin, container=container)
+
+
+def authorize(bundle, trust, host, now):
+    doc, pub, pin = signed_authorization(bundle, trust, now)
+    check(doc["format"] == "cloudpilot-backend-handoff-v1" and doc["action"] in {"apply", "rollback"},
+          "invalid-handoff-authorization")
     scope = doc["scope"]
     valid_scope(scope)
     check(scope["host"] == host, "wrong-handoff-host")
     for side in ("prior", "candidate"):
         target = scope[side]
-        receipt, sig = bundle / (side + ".json"), bundle / (side + ".sig")
-        check(sha(regular(receipt, 4096)) == target["receipt_sha256"], "handoff-receipt-digest-mismatch")
-        regular(sig, 8192)
-        backend["approved_image"](target["commit"], receipt, sig, pub, pin, container=target["container"])
+        receipt_image(bundle, (pub, pin), side, target, container=target["container"])
     return doc
 
 
@@ -245,6 +261,10 @@ class Host:
         check(not exists(OPEN) and regular(BLOCK, 64) == tx.encode(), "dispatch-not-sealed")
         check(probe_http(18094, "GET", "/_cloudpilot/backend-handoff") == (503, BLOCKED),
               "handoff-proxy-gate-inactive")
+        self.dispatch_sealed()
+
+    def dispatch_sealed(self):
+        check(not exists(OPEN), "dispatch-open")
         for method, path in (("POST", "/v1/builds"), ("PUT", "/v1/networks/submission-barrier-probe"),
                              ("DELETE", "/v1/images/submission-barrier-probe")):
             check(probe_http(18094, method, path) == (503, SEAL), "dispatch-probe-unsealed")
@@ -259,14 +279,18 @@ class Host:
         check([row["Id"] for row in rows] == list(ids), "container-id-changed")
         return rows
 
-    def writers(self, allowed):
+    def state_consumers(self):
         ids = command(*DOCKER, "ps", "--all", "--quiet", "--no-trunc").decode().split()
         check(all(matches(HEX, item) for item in ids), "invalid-backend-inventory")
         for index in range(0, len(ids), 100):
             for row in self.inspect(ids[index:index + 100]):
                 if any(m.get("RW") and m.get("Source") and overlap(m["Source"]) for m in row["Mounts"]):
-                    check(row["HostConfig"]["RestartPolicy"]["Name"] == "no", "uncontrolled-backend-restart")
-                    check(not active(row) or row["Id"] in allowed, "another-backend-writer")
+                    yield row
+
+    def writers(self, allowed):
+        for row in self.state_consumers():
+            check(row["HostConfig"]["RestartPolicy"]["Name"] == "no", "uncontrolled-backend-restart")
+            check(not active(row) or row["Id"] in allowed, "another-backend-writer")
 
     def unit(self, scope):
         directory(DROPINS)
@@ -282,7 +306,9 @@ class Host:
               and set(props["DropInPaths"].split()) <= {str(SOCKET_CHECK), str(PIN)}
               and str(SOCKET_CHECK) in props["DropInPaths"].split(), "unapproved-effective-backend-unit")
         if exists(PIN):
-            check(regular(PIN, 8192) in {pin_bytes(scope[k]["container"]) for k in ("prior", "candidate")},
+            permitted = {pin_bytes(target["container"]) for target in (scope["prior"], scope.get("candidate", {}))
+                         if "container" in target}
+            check(regular(PIN, 8192) in permitted,
                   "unapproved-backend-pin")
         start = re.fullmatch(r"\{ path=/usr/bin/docker ; argv\[\]=/usr/bin/docker start -a "
                              r"([a-f0-9]{64}|cloudpilot-backend-[a-f0-9]{7,40}) ; ignore_errors=no ; .* \}", props["ExecStart"])
@@ -290,6 +316,33 @@ class Host:
             r"\{ path=/usr/bin/docker ; argv\[\]=/usr/bin/docker stop -t 30 " + start[1] +
             r" ; ignore_errors=no ; .* \}", props["ExecStop"]), "unapproved-backend-unit-command")
         return start[1], props["ActiveState"], props["MainPID"], props["NeedDaemonReload"]
+
+    def named_candidate(self, name):
+        ids = command(*DOCKER, "ps", "--all", "--quiet", "--no-trunc", "--filter", "name=^/" + name + "$")
+        ids = ids.decode().split()
+        check(not ids or (len(ids) == 1 and matches(HEX, ids[0])), "ambiguous-staged-backend")
+        return ids[0] if ids else None
+
+    def create_stopped(self, name, image, prior):
+        # Keep the Docker configuration in memory and on the privileged local socket.
+        # This endpoint cannot pull an image, start a container or change an existing container.
+        config = portable_config(prior)
+        config.update(Image=image, HostConfig=prior["HostConfig"])
+        path = "/v1.48/containers/create?" + urlencode({"name": name, "platform": "linux/amd64"})
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(60)
+            sock.connect("/var/run/docker.sock")
+            connection = http.client.HTTPConnection("localhost", timeout=60)
+            connection.sock = sock
+            try:
+                connection.request("POST", path, body=json.dumps(config), headers={"Content-Type": "application/json"})
+                response = connection.getresponse()
+                check(response.status == 201, "backend-create-refused")
+                result = read_json(response.read(8193))
+                check(matches(HEX, result.get("Id")), "backend-create-unverified")
+                return result["Id"]
+            finally:
+                connection.close()
 
     def pin(self, scope, permitted, target):
         # Pin contents can only be one of the two authorized exact container IDs.
@@ -421,6 +474,119 @@ def check_start(host, journal, target):
     host.writers(set())
 
 
+def portable_config(row):
+    config = dict(row["Config"])
+    config.pop("Image")
+    if config.get("Hostname") == row["Id"][:12]:
+        config["Hostname"] = ""
+    config["Labels"] = dict(config.get("Labels") or {})
+    config["Labels"].pop("org.opencontainers.image.revision", None)
+    return config
+
+
+def staging_configuration(row):
+    _, host_config, mounts, _ = startup_configuration(row)
+    networks = row["NetworkSettings"]["Networks"]
+    check(host_config.get("NetworkMode") in {"default", "bridge"} and set(networks) == {"bridge"}
+          and not host_config.get("AutoRemove") and not host_config.get("Links")
+          and not host_config.get("VolumesFrom") and not host_config.get("PublishAllPorts")
+          and not any(networks["bridge"].get(key) for key in
+                      ("IPAMConfig", "Links", "Aliases", "DriverOpts", "GwPriority", "DNSNames"))
+          and not any(mount["Type"] != "bind" for mount in row["Mounts"]),
+          "unsupported-backend-staging-topology")
+    env = configured(row)
+    check(all(env.get(key) for key in ("BUILD_TOKEN", "RUNTIME_TOKEN", "RELEASE_OBSERVER_TOKEN")),
+          "missing-scoped-backend-credentials")
+    return portable_config(row), host_config, mounts
+
+
+def launch_pin(row):
+    config, host_config, mounts = staging_configuration(row)
+    # The signed pin can leave the host. The full environment is compared in memory.
+    config["Env"] = list(configured(row))
+    return sha(json.dumps([config, host_config, mounts], sort_keys=True).encode())
+
+
+def authorize_staging(bundle, trust, identity, now):
+    doc, pub, pin = signed_authorization(bundle, trust, now)
+    check(doc["format"] == "cloudpilot-backend-staging-v1" and doc["action"] == "stage",
+          "invalid-staging-authorization")
+    scope = doc["scope"]
+    check(isinstance(scope, dict) and set(scope) == {
+        "transaction", "host", "base_unit_sha256", "socket_dropin_sha256", "prior",
+        "candidate", "rollback", "launch_sha256",
+    } and matches(TX, scope["transaction"]) and all(matches(HEX, scope[k]) for k in
+          ("host", "base_unit_sha256", "socket_dropin_sha256", "rollback", "launch_sha256")),
+          "invalid-staging-scope")
+    check(scope["host"] == identity, "wrong-handoff-host")
+    for side in ("prior", "candidate"):
+        target = scope[side]
+        fields = {"commit", "receipt_sha256"} | ({"container"} if side == "prior" else set())
+        check(isinstance(target, dict) and set(target) == fields and matches(COMMIT, target["commit"])
+              and matches(HEX, target["receipt_sha256"]), "invalid-staging-target")
+        receipt_image(bundle, (pub, pin), side, target, reference_only=True)
+    check(matches(HEX, scope["prior"]["container"]) and scope["prior"]["container"] != scope["rollback"]
+          and scope["prior"]["commit"] != scope["candidate"]["commit"], "invalid-staging-baseline")
+    return doc, (pub, pin)
+
+
+def staging_baseline(host, scope):
+    prior, rollback = host.inspect([scope["prior"]["container"], scope["rollback"]])
+    selected, state, pid, reload = host.unit(scope)
+    check(selected in {prior["Id"], prior["Name"].lstrip("/")} and state == "active" and pid != "0"
+          and reload == "no" and prior["State"]["Running"] and not prior["State"]["Paused"]
+          and not prior["State"]["Restarting"] and not active(rollback), "backend-staging-baseline-mismatch")
+    validate_containers(prior, prior)
+    check(rollback["HostConfig"]["RestartPolicy"]["Name"] == "no", "uncontrolled-rollback-restart")
+    host.writers({prior["Id"]})
+    check(not exists(BLOCK) and probe_http(18094, "GET", "/_cloudpilot/backend-handoff") == (404, IDLE),
+          "handoff-proxy-gate-unavailable")
+    host.dispatch_sealed()
+    return prior
+
+
+def stage(host, journal, doc, bundle, trust):
+    scope = doc["scope"]
+    last = journal.load()["last"]
+    check(last is None or last["complete"], "handoff-transaction-pending")
+    prior = staging_baseline(host, scope)
+    check(launch_pin(prior) == scope["launch_sha256"], "backend-staging-baseline-drift")
+    receipt_image(bundle, trust, "prior", scope["prior"], container=prior["Id"])
+    target = scope["candidate"]
+    image = receipt_image(bundle, trust, "candidate", target)
+    name = "cloudpilot-backend-" + target["commit"]
+    state = journal.root / ("stage-" + target["commit"] + ".json")
+    current = host.named_candidate(name)
+    intent = read_json(regular(state, 8192)) if exists(state) else None
+    check(not any(row["Config"]["Image"] == image and row["Id"] != current
+                  for row in host.state_consumers()), "duplicate-backend-candidate")
+    if intent is None:
+        check(current is None, "untracked-backend-candidate")
+        intent = {"scope": scope, "container": None}
+        atomic(state, json.dumps(intent, sort_keys=True).encode())
+    check(set(intent) == {"scope", "container"} and intent["scope"] == scope
+          and intent["container"] in (None, current), "backend-staging-intent-mismatch")
+    check(time.time() < doc["expires"], "backend-staging-authorization-expired")
+    if current is None:
+        current = host.create_stopped(name, image, prior)
+    check(current == host.named_candidate(name), "backend-staging-container-changed")
+    # Pin the ID before subsequent checks. Retrying a failed verification must inspect this same ID.
+    intent["container"] = current
+    atomic(state, json.dumps(intent, sort_keys=True).encode())
+    receipt_image(bundle, trust, "candidate", target, container=current)
+    prior = staging_baseline(host, scope)
+    candidate, = host.inspect([current])
+    check(current not in {prior["Id"], scope["rollback"]} and candidate["Name"] == "/" + name
+          and candidate["State"]["Status"] == "created" and not active(candidate)
+          and candidate["RestartCount"] == 0, "backend-candidate-not-pristine")
+    validate_containers(prior, candidate)
+    check(staging_configuration(prior) == staging_configuration(candidate)
+          and launch_pin(prior) == scope["launch_sha256"], "backend-staging-launch-settings-changed")
+    check(time.time() < doc["expires"], "backend-staging-authorization-expired")
+    return {"commit": target["commit"], "image": image, "container": current,
+            "receipt_sha256": target["receipt_sha256"], "state": "created"}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="command", required=True)
@@ -428,6 +594,11 @@ def main():
     execute.add_argument("bundle", type=Path)
     start = actions.add_parser("check-start")
     start.add_argument("container")
+    staging = actions.add_parser("stage")
+    staging.add_argument("bundle", type=Path)
+    observe = actions.add_parser("observe-staging")
+    observe.add_argument("prior")
+    observe.add_argument("rollback")
     args = parser.parse_args()
     host, journal = Host(), Journal(STATE)
     try:
@@ -438,6 +609,21 @@ def main():
             check(matches(HEX, args.container), "invalid-start-pin")
             directory(STATE, private=True)
             check_start(host, journal, args.container)
+        elif args.command == "observe-staging":
+            check(matches(HEX, args.prior) and matches(HEX, args.rollback) and args.prior != args.rollback,
+                  "invalid-staging-baseline")
+            scope = {"host": sha(Path("/etc/machine-id").read_bytes().strip()),
+                     "base_unit_sha256": sha(regular(BASE, 8192)),
+                     "socket_dropin_sha256": sha(regular(SOCKET_CHECK, 8192)),
+                     "prior": {"container": args.prior}, "rollback": args.rollback}
+            scope["launch_sha256"] = launch_pin(staging_baseline(host, scope))
+            print(json.dumps(scope, sort_keys=True))
+        elif args.command == "stage":
+            identity = sha(Path("/etc/machine-id").read_bytes().strip())
+            doc, trust = authorize_staging(args.bundle, TRUST, identity, int(time.time()))
+            with journal.locked():
+                result = stage(host, journal, doc, args.bundle, trust)
+            print(json.dumps(result, sort_keys=True))
         else:
             identity = sha(Path("/etc/machine-id").read_bytes().strip())
             # Reject bad signatures, wrong hosts and mixed receipts before creating state.
@@ -449,7 +635,8 @@ def main():
     except Refusal as error:
         print(f"NO-GO [{error}]", file=sys.stderr)
         return 1
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, http.client.HTTPException):
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, http.client.HTTPException,
+            tarfile.TarError):
         print("NO-GO [backend-handoff-evidence-unavailable]", file=sys.stderr)
         return 1
     return 0
