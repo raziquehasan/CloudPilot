@@ -64,6 +64,10 @@ maintenance, rollback or reopening authorization.
 
 ### Independent human residual-risk review
 
+See the [draft solo-owner governance amendment](in-place-recovery-governance-amendment.md)
+for a policy proposal if the reviewer is unavailable. Apply the requirement
+below until a reviewed amendment is adopted.
+
 Razique Hasan (`raziquehasan`) is the sole owner and maintainer. The
 [routine release approval policy](release-approval-governance.md) permits
 documented solo-owner risk acceptance for eligible routine artifact review.
