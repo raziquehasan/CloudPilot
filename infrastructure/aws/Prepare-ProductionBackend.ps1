@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string] $ConfigPath,
-    [ValidateSet('Verify', 'Enroll', 'Stage')] [string] $Action = 'Verify',
+    [ValidateSet('Boot', 'Verify', 'Enroll', 'Stage')] [string] $Action = 'Verify',
     [string] $ActionApproval,
     [switch] $StartStoppedInstances,
     [string] $InstanceStartApproval
@@ -22,6 +22,8 @@ $region = $config.AwsRegion
 $release = $config.ReleaseCommit
 $files = @('cloudpilot-backend-handoff.py', 'cloudpilot-backend-release.py', 'cloudpilot-release-verify.py',
     'submission-backend.nginx.conf', 'cloudpilot-release-evidence.py', 'cloudpilot-release-migrate.py')
+$needsRelease = $Action -ne 'Boot'
+$changesHost = $Action -in @('Enroll', 'Stage')
 
 function Require($Condition, [string] $Message) {
     if (!$Condition) { throw "NO-GO [$Message]" }
@@ -51,8 +53,10 @@ function Invoke-Node([string] $Target, [string] $Alias, [string] $Body, [string[
         '-o', 'GlobalKnownHostsFile=none', '-o', "HostKeyAlias=$Alias", $Target, $command)
 }
 
-Require ($release -cmatch '^[0-9a-f]{40}$' -and $config.ReleaseId -cmatch "^$release-[0-9]+-[0-9]+$") 'invalid release identity'
-Require ($config.PriorCommit -cmatch '^[0-9a-f]{40}$' -and $config.PriorCommit -cne $release) 'invalid running backend commit'
+if ($needsRelease) {
+    Require ($release -cmatch '^[0-9a-f]{40}$' -and $config.ReleaseId -cmatch "^$release-[0-9]+-[0-9]+$") 'invalid release identity'
+    Require ($config.PriorCommit -cmatch '^[0-9a-f]{40}$' -and $config.PriorCommit -cne $release) 'invalid running backend commit'
+}
 Require ($config.AwsAccountId -cmatch '^[0-9]{12}$' -and $region -cmatch '^[a-z]{2}(?:-[a-z]+)+-[0-9]+$') 'invalid AWS account or region pin'
 Require ($controlId -cmatch '^i-[0-9a-f]{17}$' -and $executionId -cmatch '^i-[0-9a-f]{17}$' -and
     $controlId -cne $executionId) 'two distinct existing instance IDs required'
@@ -60,42 +64,48 @@ foreach ($role in @('Control', 'Execution')) {
     Require ($config["${role}InstanceType"] -cmatch '^[a-z0-9-]+\.[a-z0-9]+$') "invalid $role instance type"
     Require ($config["${role}PrivateIp"] -match '^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$') "invalid $role private address"
 }
-Require ($config.TrustEvidenceReference -match $reference) 'independently authenticated signer evidence required'
-foreach ($key in @('SignerSha256', 'ManifestSha256', 'ToolkitArchiveSha256', 'BackendReceiptSha256',
-        'PriorReceiptSha256', 'BackupSha256',
-        'ExecutionMachineSha256', 'PriorContainer', 'RollbackContainer', 'BaseUnitSha256', 'SocketDropinSha256')) {
+$digestKeys = @('ExecutionMachineSha256', 'PriorContainer', 'RollbackContainer', 'BaseUnitSha256', 'SocketDropinSha256')
+$pathKeys = @('BackupPath')
+if ($needsRelease) {
+    Require ($config.TrustEvidenceReference -match $reference) 'independently authenticated signer evidence required'
+    $digestKeys += @('SignerSha256', 'ManifestSha256', 'ToolkitArchiveSha256', 'BackendReceiptSha256',
+        'PriorReceiptSha256', 'BackupSha256')
+    $pathKeys += @('ReleaseStage', 'Materialized', 'ControlTrustKey', 'MigrationConfig', 'ExecutionInputs', 'StageBundle', 'ProxyPath')
+    Require ($config.ProxyPath -match '^/etc/nginx/(?:conf\.d|sites-available)/[A-Za-z0-9_.-]+$') 'unexpected Nginx config path'
+    foreach ($file in $files) {
+        Require ($config.ToolkitSha256[$file] -cmatch $digest) "missing approved digest for $file"
+    }
+} elseif ($config.BackupSha256) {
+    $digestKeys += 'BackupSha256'
+}
+foreach ($key in $digestKeys) {
     Require ($config[$key] -cmatch $digest) "invalid $key"
 }
 Require ($config.PriorContainer -cne $config.RollbackContainer) 'identical production and rollback containers'
-foreach ($key in @('ReleaseStage', 'Materialized', 'ControlTrustKey', 'MigrationConfig', 'BackupPath',
-        'ExecutionInputs', 'StageBundle', 'ProxyPath')) {
+foreach ($key in $pathKeys) {
     Require ($config[$key] -match $remotePath -and $config[$key] -notmatch '(?:^|/)\.{1,2}(?:/|$)') "unsafe $key"
 }
-Require ($config.ProxyPath -match '^/etc/nginx/(?:conf\.d|sites-available)/[A-Za-z0-9_.-]+$') 'unexpected Nginx config path'
 foreach ($key in @('ControlSsh', 'ExecutionSsh')) {
     Require ($config[$key] -match '^[A-Za-z0-9][A-Za-z0-9_.@-]*$') "unsafe $key"
 }
 foreach ($key in @('SshConfig', 'KnownHosts')) {
     Require (Test-Path -LiteralPath $config[$key] -PathType Leaf) "missing pinned $key"
 }
-foreach ($file in $files) {
-    Require ($config.ToolkitSha256[$file] -cmatch $digest) "missing approved digest for $file"
-}
-if ($Action -ne 'Verify') {
+if ($changesHost) {
     Require ($ActionApproval -match $reference) 'specific enrollment or staging approval required'
     Require ($config.BarrierEvidenceReference -match $reference) 'fresh signed barrier evidence reference required'
     Require ([string]$config.BarrierEpoch -match '^[0-9]{1,18}$') 'approved closed epoch required'
 }
 if ($StartStoppedInstances) {
-    Require ($Action -eq 'Verify' -and $InstanceStartApproval -match $reference) 'instance start requires a separate Verify invocation and approval'
+    Require (!$changesHost -and $InstanceStartApproval -match $reference) 'instance start requires a separate Boot or Verify invocation and approval'
 }
 if ($Action -eq 'Enroll') {
     Require ($config.PreviousProxySha256 -cmatch $digest) 'the loaded proxy config must have an approved baseline'
 }
 
 if ($StartStoppedInstances) { "Instance start approval $InstanceStartApproval" }
-if ($Action -ne 'Verify') { "$Action approval $ActionApproval" }
-"Release $($config.ReleaseId) | signer evidence $($config.TrustEvidenceReference)"
+if ($changesHost) { "$Action approval $ActionApproval" }
+if ($needsRelease) { "Release $($config.ReleaseId) | signer evidence $($config.TrustEvidenceReference)" }
 $identity = Invoke-Aws @('sts', 'get-caller-identity', '--output', 'json')
 Require ($identity.Account -ceq $config.AwsAccountId) 'unexpected AWS account'
 $instances = @(Invoke-Aws @('ec2', 'describe-instances', '--instance-ids', $controlId, $executionId, '--query',
@@ -146,6 +156,17 @@ for pid in sys.argv[1:]:
     entries = pathlib.Path('/proc', pid, 'environ').read_bytes().split(b'\0')
     assert [part for part in entries if part.startswith(b'AUTO_RECOVERY_ENABLED=')] == [b'AUTO_RECOVERY_ENABLED=false']
 PY
+if [[ $action == Boot ]]; then
+  [[ -f "$backup" && ! -L "$backup" && -s "$backup" && $(stat -c '%u' -- "$backup") == 0 ]]
+  if [[ $backup_sha == unused ]]; then
+    echo RETAINED_BACKUP_CHECKSUM_REVIEW_REQUIRED
+  else
+    check_file "$backup_sha" "$backup"
+    echo RETAINED_BACKUP_CHECKSUM_PASSED
+  fi
+  echo CONTROL_BOOT_BASELINE_PASSED
+  exit 0
+fi
 tool="$tree/toolkit/infrastructure/aws"
 for name in cloudpilot-backend-handoff.py cloudpilot-backend-release.py cloudpilot-release-verify.py \
   submission-backend.nginx.conf cloudpilot-release-evidence.py cloudpilot-release-migrate.py; do
@@ -162,7 +183,8 @@ python3 -I "$tool/cloudpilot-release-verify.py" verify "$tree/application" \
 if [[ $action != Verify ]]; then
   # The existing approved observer reads the pinned DB/Redis, tunnel, sealed dispatch and workload state.
   python3 -I "$tool/cloudpilot-release-evidence.py" --phase6 "$release" deploy check-submission-barrier
-  python3 -I "$tool/cloudpilot-release-migrate.py" closed "$tree/application" "$migration" --phase6
+  python3 -I "$tool/cloudpilot-release-evidence.py" --phase6 "$release" deploy check-retained-runtimes
+  python3 -I "$tool/cloudpilot-release-migrate.py" baseline "$tree/application" "$migration" --phase6
   [[ $(jq -er '.admission_epoch' "$migration" 2>/dev/null) == "$epoch" ]]
   python3 -I - "$tool/cloudpilot-release-migrate.py" "$migration" <<'PY'
 import pathlib
@@ -171,11 +193,17 @@ import sys
 try:
     module = runpy.run_path(sys.argv[1])
     target, _ = module["config"](pathlib.Path(sys.argv[2]), phase6=True)
-    rows = module["postgres"](target, """
-      SELECT has_column_privilege(current_user, 'public.projects', 'id', 'UPDATE WITH GRANT OPTION');
+    rows = module["postgres"](target, f"""
+      SELECT CASE WHEN to_regclass('public.projects') IS NULL THEN 'NOT_APPLICABLE'
+        WHEN has_column_privilege('{target["api_db_role"]}', 'public.projects', 'id', 'UPDATE')
+         AND has_column_privilege('{target["worker_db_role"]}', 'public.projects', 'id', 'UPDATE')
+        THEN 'PRESENT'
+        WHEN has_column_privilege(current_user, 'public.projects', 'id', 'UPDATE WITH GRANT OPTION')
+        THEN 'EXECUTOR_CAN_GRANT' ELSE 'CUTOVER_REVIEW_REQUIRED' END;
     """)
-    assert rows in (["t"], ["f"])
-    print("PROJECT_LOCK_GRANT_AUTHORITY=" + ("PASS" if rows == ["t"] else "CUTOVER_REVIEW_REQUIRED"))
+    assert len(rows) == 1 and rows[0] in {"NOT_APPLICABLE", "PRESENT", "EXECUTOR_CAN_GRANT",
+                                         "CUTOVER_REVIEW_REQUIRED"}
+    print("PROJECT_LOCK_PRIVILEGES=" + rows[0])
 except Exception:
     raise SystemExit("NO-GO [project lock grant authority check failed]") from None
 PY
@@ -210,7 +238,7 @@ engine=(/usr/bin/docker --host unix:///var/run/docker.sock)
 [[ $("${engine[@]}" container inspect --format '{{.Id}} {{.State.Status}} {{.HostConfig.RestartPolicy.Name}}' "$prior") == "$prior running no" ]]
 [[ $("${engine[@]}" container inspect --format '{{.Id}} {{.State.Status}} {{.HostConfig.RestartPolicy.Name}}' "$rollback") == "$rollback exited no" ]]
 echo EXECUTION_BASELINE_PASSED
-[[ $action != Verify ]] || exit 0
+[[ $action != Verify && $action != Boot ]] || exit 0
 
 [[ $(stat -c '%u:%a' -- "$source") == 0:700 && -d "$source" && ! -L "$source" ]]
 check_file "$signer" "$source/signing.pub"
@@ -332,13 +360,24 @@ fi
 python3 -I "$tools/cloudpilot-backend-handoff.py" stage "$bundle"
 '@
 
-$pins = @($files | ForEach-Object { $config.ToolkitSha256[$_] })
-$epoch = if ($Action -ne 'Verify') { [string]$config.BarrierEpoch } else { 'unused' }
+$pins = if ($needsRelease) { @($files | ForEach-Object { $config.ToolkitSha256[$_] }) } else { @() }
+$epoch = if ($changesHost) { [string]$config.BarrierEpoch } else { 'unused' }
+$barrierRef = if ($changesHost) { $config.BarrierEvidenceReference } else { 'unused' }
+$backupPin = if ($config.BackupSha256) { $config.BackupSha256 } else { 'unused' }
+if (!$needsRelease) {
+    Invoke-Node $config.ControlSsh 'cloudpilot-control' $controlCheck @(
+        'Boot', 'unused', 'unused', 'unused', 'unused', 'unused', 'unused', 'unused', 'unused',
+        $config.BackupPath, $backupPin, 'unused', 'unused', $config.ControlPrivateIp)
+    Invoke-Node $config.ExecutionSsh 'cloudpilot-execution' $executionCheck @(
+        'Boot', 'unused', $config.PriorContainer, $config.RollbackContainer, $config.ExecutionMachineSha256,
+        $config.BaseUnitSha256, $config.SocketDropinSha256, 'unused', 'unused', 'unused', 'unused',
+        'unused', 'unused', 'unused', 'unused', 'unused', 'unused', $config.ExecutionPrivateIp)
+    return
+}
 $controlArgs = @($Action, $release, $config.ReleaseId, $config.ReleaseStage, $config.Materialized, $config.ControlTrustKey,
     $config.SignerSha256, $config.ManifestSha256, $config.MigrationConfig, $config.BackupPath, $config.BackupSha256,
     $epoch, $config.ToolkitArchiveSha256, $config.ControlPrivateIp) + $pins
 $proxyPin = if ($Action -eq 'Enroll') { $config.PreviousProxySha256 } else { 'unused' }
-$barrierRef = if ($Action -ne 'Verify') { $config.BarrierEvidenceReference } else { 'unused' }
 $executionArgs = @($Action, $release, $config.PriorContainer, $config.RollbackContainer, $config.ExecutionMachineSha256,
     $config.BaseUnitSha256, $config.SocketDropinSha256, $config.ExecutionInputs, $config.SignerSha256,
     $config.StageBundle, $config.BackendReceiptSha256, $config.ProxyPath, $proxyPin, $barrierRef, $epoch,

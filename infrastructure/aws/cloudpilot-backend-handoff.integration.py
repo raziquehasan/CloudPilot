@@ -144,9 +144,10 @@ class StagingHost(FixtureHost):
     def named_candidate(self, name):
         return self.candidate["Id"] if self.candidate else None
 
-    def create_stopped(self, name, image, prior):
+    def create_stopped(self, name, image, prior, marker):
         self.creates += 1
         self.candidate = self.candidate_row()
+        self.candidate["Config"]["Labels"] = {module["STAGING_LABEL"]: marker}
         if self.interrupt:
             self.interrupt = False
             raise Interrupted()
@@ -322,6 +323,17 @@ class HandoffIntegration(unittest.TestCase):
         with self.assertRaisesRegex(Refusal, "backend-staging-intent-mismatch"):
             self.stage()
         self.assertEqual(self.host.creates, 1)
+
+    def test_staging_does_not_adopt_a_name_without_the_durable_intent_label(self):
+        self.prepare_staging()
+        self.host.interrupt = True
+        with self.assertRaises(Interrupted):
+            self.stage()
+        self.host.candidate = self.host.candidate_row()
+        with self.assertRaisesRegex(Refusal, "backend-staging-container-untracked"):
+            self.stage()
+        self.assertEqual(self.host.creates, 1)
+        self.assertEqual(self.host.running, {PRIOR})
 
     def test_readiness_failure_stops_target_and_requires_signed_rollback(self):
         self.grant()

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import secrets
 import socket
 import stat
 import subprocess
@@ -42,6 +43,7 @@ TX = r"[a-f0-9]{32}"
 SEAL = b"cloudpilot isolated dispatch sealed\n"
 BLOCKED = b"cloudpilot backend handoff blocked\n"
 IDLE = b"cloudpilot backend handoff idle\n"
+STAGING_LABEL = "io.cloudpilot.backend-staging"
 backend = runpy.run_path(str(TOOL.with_name("cloudpilot-backend-release.py")))
 check, Refusal, matches = (backend[key] for key in ("check", "Refusal", "matches"))
 read_json = backend["read_json"]
@@ -323,10 +325,11 @@ class Host:
         check(not ids or (len(ids) == 1 and matches(HEX, ids[0])), "ambiguous-staged-backend")
         return ids[0] if ids else None
 
-    def create_stopped(self, name, image, prior):
+    def create_stopped(self, name, image, prior, marker):
         # Keep the Docker configuration in memory and on the privileged local socket.
         # This endpoint cannot pull an image, start a container or change an existing container.
         config = portable_config(prior)
+        config["Labels"][STAGING_LABEL] = marker
         config.update(Image=image, HostConfig=prior["HostConfig"])
         path = "/v1.48/containers/create?" + urlencode({"name": name, "platform": "linux/amd64"})
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -481,6 +484,7 @@ def portable_config(row):
         config["Hostname"] = ""
     config["Labels"] = dict(config.get("Labels") or {})
     config["Labels"].pop("org.opencontainers.image.revision", None)
+    config["Labels"].pop(STAGING_LABEL, None)
     return config
 
 
@@ -562,14 +566,18 @@ def stage(host, journal, doc, bundle, trust):
                   for row in host.state_consumers()), "duplicate-backend-candidate")
     if intent is None:
         check(current is None, "untracked-backend-candidate")
-        intent = {"scope": scope, "container": None}
+        intent = {"scope": scope, "container": None, "marker": secrets.token_hex(32)}
         atomic(state, json.dumps(intent, sort_keys=True).encode())
-    check(set(intent) == {"scope", "container"} and intent["scope"] == scope
+    check(isinstance(intent, dict) and set(intent) == {"scope", "container", "marker"}
+          and matches(HEX, intent["marker"]) and intent["scope"] == scope
           and intent["container"] in (None, current), "backend-staging-intent-mismatch")
     check(time.time() < doc["expires"], "backend-staging-authorization-expired")
     if current is None:
-        current = host.create_stopped(name, image, prior)
+        current = host.create_stopped(name, image, prior, intent["marker"])
     check(current == host.named_candidate(name), "backend-staging-container-changed")
+    candidate, = host.inspect([current])
+    check((candidate["Config"].get("Labels") or {}).get(STAGING_LABEL) == intent["marker"],
+          "backend-staging-container-untracked")
     # Pin the ID before subsequent checks. Retrying a failed verification must inspect this same ID.
     intent["container"] = current
     atomic(state, json.dumps(intent, sort_keys=True).encode())
@@ -577,6 +585,7 @@ def stage(host, journal, doc, bundle, trust):
     prior = staging_baseline(host, scope)
     candidate, = host.inspect([current])
     check(current not in {prior["Id"], scope["rollback"]} and candidate["Name"] == "/" + name
+          and (candidate["Config"].get("Labels") or {}).get(STAGING_LABEL) == intent["marker"]
           and candidate["State"]["Status"] == "created" and not active(candidate)
           and candidate["RestartCount"] == 0, "backend-candidate-not-pristine")
     validate_containers(prior, candidate)

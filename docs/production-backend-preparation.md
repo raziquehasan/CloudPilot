@@ -78,8 +78,12 @@ $config = Read-Host 'Private release configuration JSON path'
 $evidence = Read-Host 'Existing private evidence directory'
 if (!(Test-Path -LiteralPath $evidence -PathType Container)) { throw 'Evidence directory required' }
 $boot = Read-Host 'Authenticated owner approval reference for starting the two existing instances'
-& $prepare -ConfigPath $config -Action Verify -StartStoppedInstances -InstanceStartApproval $boot |
+& $prepare -ConfigPath $config -Action Boot -StartStoppedInstances -InstanceStartApproval $boot |
     Tee-Object -FilePath (Join-Path $evidence 'production-verify.txt')
+
+# Verify the exact release after signed materialization on the control host.
+& $prepare -ConfigPath $config -Action Verify |
+    Tee-Object -FilePath (Join-Path $evidence 'signed-release-verify.txt')
 
 # Checkpoint. Complete the separately reviewed containment and drain steps.
 # Confirm the signed observer scope and database acceptance described below.
@@ -94,13 +98,20 @@ $staging = Read-Host 'Authenticated owner stopped-candidate staging approval ref
     Tee-Object -FilePath (Join-Path $evidence 'stopped-backend-candidate.txt')
 ```
 
-Use `Verify` without the start switch when both instances are already running.
+Use `Boot` before materialization to verify the AWS and SSH identities, existing
+services, retained backend identities and retained backup. Boot verifies an
+approved backup hash when supplied. If the digest is unavailable during Boot,
+retain the review-required result and obtain the authenticated backup digest
+before `Verify`. Use `Verify` when the signed release is materialized and both
+instances are running.
 Before `Enroll` and again before `Stage`, complete the approved
 [containment and drain procedure](production-submission-containment.md), with
 fresh `deploy` observer scope for the exact candidate. The script checks
 instance and host identity, existing services, effective automatic recovery
-flags, release pins, backup checksum, live submission barrier and closed
-migration invariants. If the intended control-plane baseline includes a
+flags, release pins, backup checksum, live submission barrier, retained
+runtimes and the signed pre-migration baseline. That baseline allows an
+approved pending migration suffix. Exact final ledger and permissions are
+required after deployment. If the intended control-plane baseline includes a
 stopped API or Worker, stop and use its approved read-only availability and
 stopped-worker checks. The script requires the active service baseline and
 leaves service recovery to the approved runbooks.
@@ -162,7 +173,9 @@ The Stage invocation reuses an available digest-pinned local image and
 can pull the same verified digest through the already approved registry
 access. The signed helper verifies both receipts, checks the effective
 launch configuration, and records intent before Docker creates the named
-container. It sends credential values only through the local privileged Docker
+container. It carries the durable intent identifier into Docker so a resume
+can distinguish its own interrupted create from a conflicting name.
+It sends credential values only through the local privileged Docker
 socket and compares them in memory. Existing production and rollback containers
 stay in their observed states. The local image and the newly created container
 are verified with the signed backend verifier. The output's full Docker ID
@@ -187,12 +200,12 @@ checks, normalized relation and schema ACLs, default ACLs, RLS and migration
 ledger. The `closed` gate checks the pinned live primary, closed epoch, exact
 ledger, route schema, runtime grants and settled work. Resolve any remaining
 restore acceptance or insufficient migration executor privileges before
-cutover. For `projects.id`, the closed migration check verifies both scoped
-roles' effective UPDATE privilege. `PROJECT_LOCK_GRANT_AUTHORITY` reports
-whether the migration executor can issue the toolkit's column grant. A
-`CUTOVER_REVIEW_REQUIRED` outcome blocks cutover while the runner still
-issues the redundant grant. Rebase and review the correction in PR #78
-through the regular signed release workflow. Never apply an ad hoc grant.
+cutover. `PROJECT_LOCK_PRIVILEGES` records whether both scoped roles already
+hold UPDATE on `projects.id` or the executor can establish that privilege.
+Require the reviewed grant handling from PR #78 in the signed release.
+A `CUTOVER_REVIEW_REQUIRED` result blocks cutover until the database owner
+resolves the permission using the approved release procedure. Never apply
+an ad hoc grant.
 
 Stage ends before the signed backend switch, application migration,
 production deployment, Persona activation or admission reopening. Preserve
